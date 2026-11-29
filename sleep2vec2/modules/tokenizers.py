@@ -204,6 +204,55 @@ class SundialTokenizer2(BaseTokenizer):
         return out
 
 
+@register_tokenizer("audio_frame_pool")
+class AudioFramePoolTokenizer(BaseTokenizer):
+    def __init__(
+        self,
+        in_feature_dim: int,
+        out_feature_dim: int,
+        device: str = "cuda",
+        *,
+        frames_per_token: int,
+        num_stacks: int,
+        hidden_dim: int = 256,
+        modality_scale: float = 1.0,
+    ):
+        super().__init__(out_feature_dim=out_feature_dim, device=device)
+        if frames_per_token < 1 or num_stacks < 1:
+            raise ValueError("frames_per_token and num_stacks must be positive.")
+        if in_feature_dim % (frames_per_token * num_stacks):
+            raise ValueError("in_feature_dim must be divisible by frames_per_token * num_stacks.")
+
+        self.frames_per_token = frames_per_token
+        self.num_stacks = num_stacks
+        self.stack_feature_dim = in_feature_dim // (frames_per_token * num_stacks)
+        self.stack_norms = nn.ModuleList(nn.LayerNorm(self.stack_feature_dim) for _ in range(num_stacks))
+        self.stack_logits = nn.Parameter(torch.zeros(num_stacks))
+        self.frame_projection = nn.Linear(self.stack_feature_dim, hidden_dim)
+        self.frame_blocks = nn.ModuleList(
+            nn.Sequential(nn.Conv1d(hidden_dim, hidden_dim, kernel_size=7, padding=3), nn.GELU(), nn.Dropout(0.1))
+            for _ in range(2)
+        )
+        self.output_layer = nn.Linear(2 * hidden_dim, out_feature_dim)
+        self.norm = nn.LayerNorm(out_feature_dim)
+        self.modality_scale = nn.Parameter(torch.tensor(modality_scale, dtype=torch.float32))
+        self._record_parameter_stats(verbose=False)
+
+    def forward(self, x):
+        batch, tokens, _ = x.shape
+        x = x.view(batch, tokens, self.frames_per_token, self.num_stacks, self.stack_feature_dim)
+        weights = self.stack_logits.softmax(dim=0)
+        frames = sum(weight * norm(stack) for weight, norm, stack in zip(weights, self.stack_norms, x.unbind(dim=3)))
+        frames = self.frame_projection(frames).flatten(0, 1).transpose(1, 2)
+        # Breathing rhythms span several frames, so convolve before pooling.
+        for block in self.frame_blocks:
+            frames = frames + block(frames)
+        # The epsilon keeps gradients finite for constant frames in padded tokens.
+        spread = (frames.var(dim=-1, unbiased=False) + 1e-5).sqrt()
+        pooled = torch.cat((frames.mean(dim=-1), spread), dim=-1).unflatten(0, (batch, tokens))
+        return self.norm(self.output_layer(pooled)) * self.modality_scale
+
+
 def build_tokenizer_from_channel(channel: ChannelConfig, *, device: str = "cuda") -> nn.Module:
     """Instantiate a tokenizer for a specific channel config."""
     tokenizer_cfg = channel.tokenizer
@@ -226,6 +275,7 @@ __all__ = [
     "LinearTokenizer",
     "SundialTokenizer",
     "SundialTokenizer2",
+    "AudioFramePoolTokenizer",
     "build_tokenizer_from_channel",
     "build_tokenizer_mapping",
 ]

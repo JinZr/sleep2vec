@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import pytest
+import torch
 import torch.nn as nn
 
+from sleep2vec2 import config as config2
+from sleep2vec2.modules import tokenizers as tokenizers2
 from sleep2vec import registry
 from sleep2vec.config import (
     BackboneConfig,
@@ -104,6 +107,57 @@ def test_build_tokenizer_from_channel_requires_out_dim():
 
     with pytest.raises(ValueError, match="missing tokenizer.out_dim"):
         build_tokenizer_from_channel(channel, device="cpu")
+
+
+@pytest.fixture
+def audio_channel():
+    return config2.ChannelConfig(
+        name="audio",
+        input_dim=6 * 2 * 8,
+        tokenizer=config2.TokenizerConfig(
+            name="audio_frame_pool", out_dim=12, kwargs={"frames_per_token": 6, "num_stacks": 2, "hidden_dim": 16}
+        ),
+    )
+
+
+@pytest.mark.parametrize("frames_per_token", [6, 1])
+def test_audio_frame_pool_with_padded_tokens(audio_channel, frames_per_token):
+    audio_channel.tokenizer.kwargs["frames_per_token"] = frames_per_token
+    audio_channel.input_dim = frames_per_token * 2 * 8
+    tokenizer = tokenizers2.build_tokenizer_from_channel(audio_channel, device="cpu")
+    x = torch.randn(2, 3, audio_channel.input_dim)
+    x[0, 1:] = 0
+
+    output = tokenizer(x)
+    assert output.shape == (2, 3, 12)
+    assert torch.isfinite(output).all()
+
+    output[..., 0].mean().backward()
+    for name, parameter in tokenizer.named_parameters():
+        assert parameter.grad is not None, name
+        assert torch.isfinite(parameter.grad).all(), name
+
+
+def test_audio_frame_pool_uses_frame_stack_feature_order(audio_channel):
+    tokenizer = tokenizers2.build_tokenizer_from_channel(audio_channel, device="cpu").eval()
+    with torch.no_grad():
+        tokenizer.stack_logits.copy_(torch.tensor([50.0, -50.0]))
+        x = torch.zeros(1, 1, 6, 2, 8)
+        baseline = tokenizer(x.flatten(2))
+
+        stack_one = x.clone()
+        stack_one[..., 1, 0] = 1
+        assert torch.allclose(tokenizer(stack_one.flatten(2)), baseline)
+
+        stack_zero = x.clone()
+        stack_zero[..., 0, 0] = 1
+        assert not torch.allclose(tokenizer(stack_zero.flatten(2)), baseline)
+
+
+def test_audio_frame_pool_requires_divisible_input_dim(audio_channel):
+    audio_channel.input_dim += 1
+    with pytest.raises(ValueError, match="divisible"):
+        tokenizers2.build_tokenizer_from_channel(audio_channel, device="cpu")
 
 
 def test_build_projection_head_enabled_disabled_and_unknown_name():
