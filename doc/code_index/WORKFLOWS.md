@@ -174,6 +174,13 @@ Inference reuses finetune config, model, loader, metric, and prediction owners:
 `--results-root` redirects that complete artifact family without changing its
 schema.
 
+For `stage5`, each prediction CSV row includes `prediction_full`, the predicted
+stage for every unpadded epoch in the exported windows, including epochs with
+unknown labels. `token_lengths` gives the length of each window in `token_starts`
+order. Contiguous windows covering a recording yield one stage per epoch for the
+whole night. `prediction`, `groundtruth`, `prob_*`, `logit_*`, and `n_predictions`
+use only labeled epochs.
+
 Checkpoint averaging is a runtime policy and must preserve the task contract.
 AHI and arousal reject averaging when thresholds are checkpoint-specific.
 Arousal inference emits the `arousal_sequence` record family with four-column

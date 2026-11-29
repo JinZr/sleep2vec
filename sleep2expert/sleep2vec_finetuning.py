@@ -1922,9 +1922,15 @@ class Sleep2vecFinetuning(pl.LightningModule):
             self._prediction_records[stage].clear()
             records = self._gather_prediction_records(records)
             episode_rows = build_prediction_rows(records)
-        if preds.size == 0 or gts.size == 0:
-            if stage == "test" and prediction_export_enabled(self.args):
+        if stage == "test" and prediction_export_enabled(self.args):
+            if episode_rows is not None:
+                self.prediction_rows = episode_rows
+            else:
+                records = self._gather_prediction_records(list(self._prediction_records["test"]))
                 self._prediction_records["test"].clear()
+                self.prediction_rows = build_prediction_rows(records)
+
+        if preds.size == 0 or gts.size == 0:
             return None
 
         # Keep unprefixed metrics window-level so historical CSV columns and monitor names
@@ -1999,14 +2005,6 @@ class Sleep2vecFinetuning(pl.LightningModule):
                 ),
                 class_labels=getattr(self.args, "class_labels", None),
             )
-
-        if stage == "test" and prediction_export_enabled(self.args):
-            if episode_rows is not None:
-                self.prediction_rows = episode_rows
-            else:
-                records = self._gather_prediction_records(list(self._prediction_records["test"]))
-                self._prediction_records["test"].clear()
-                self.prediction_rows = build_prediction_rows(records)
 
         return preds, gts
 

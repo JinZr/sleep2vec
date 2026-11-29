@@ -29,7 +29,8 @@ def extract_prediction_records(args, batch, logits, targets) -> list[dict[str, o
     if getattr(args, "is_multilabel", False):
         return _extract_multilabel_prediction_records(sample_ids, paths, starts, labels, logits)
     if args.is_classification:
-        return _extract_classification_prediction_records(sample_ids, paths, starts, labels, logits)
+        lengths = batch["length"].tolist() if getattr(args, "label_name", None) == "stage5" else None
+        return _extract_classification_prediction_records(sample_ids, paths, starts, labels, logits, lengths)
     return _extract_regression_prediction_records(args, sample_ids, paths, starts, labels, logits)
 
 
@@ -59,34 +60,37 @@ def _extract_multilabel_prediction_records(sample_ids, paths, starts, labels, lo
     return records
 
 
-def _extract_classification_prediction_records(sample_ids, paths, starts, labels, logits) -> list[dict[str, object]]:
+def _extract_classification_prediction_records(
+    sample_ids, paths, starts, labels, logits, lengths
+) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     if logits.dim() == 3:
         raw_logits = logits.to(torch.float32)
         probs = torch.softmax(raw_logits, dim=-1)
         for idx, path in enumerate(paths):
-            sample_labels = labels[idx].reshape(-1)
-            sample_probs = probs[idx].reshape(-1, probs.size(-1))
-            sample_logits = raw_logits[idx].reshape(-1, raw_logits.size(-1))
+            length = lengths[idx] if lengths is not None else None
+            sample_labels = labels[idx].reshape(-1)[:length]
+            sample_probs = probs[idx, :length]
+            sample_logits = raw_logits[idx, :length]
             mask = sample_labels != -1
-            if not mask.any():
+            if lengths is None and not mask.any():
                 continue
             valid_probs = sample_probs[mask].numpy()
-            valid_logits = sample_logits[mask].numpy()
-            valid_labels = sample_labels[mask].to(torch.int64).numpy()
-            records.append(
-                {
-                    "sample_id": sample_ids[idx],
-                    "path": str(path),
-                    "token_start": starts[idx],
-                    "kind": "classification",
-                    "groundtruth": valid_labels.tolist(),
-                    "probabilities": valid_probs.tolist(),
-                    "logits": valid_logits.tolist(),
-                    "prediction": valid_probs.argmax(axis=-1).astype(np.int64).tolist(),
-                    "is_sequence": True,
-                }
-            )
+            record = {
+                "sample_id": sample_ids[idx],
+                "path": str(path),
+                "token_start": starts[idx],
+                "kind": "classification",
+                "groundtruth": sample_labels[mask].to(torch.int64).tolist(),
+                # Keep the class dimension for windows without any scored epochs.
+                "probabilities": valid_probs,
+                "logits": sample_logits[mask].numpy(),
+                "prediction": valid_probs.argmax(axis=-1).tolist(),
+                "is_sequence": True,
+            }
+            if lengths is not None:
+                record["prediction_full"] = sample_probs.argmax(dim=-1).tolist()
+            records.append(record)
         return records
 
     raw_logits = logits.to(torch.float32)
@@ -224,6 +228,10 @@ def _build_classification_prediction_row(path: str, items: list[dict[str, object
             "n_windows": len(items),
             "token_starts": token_starts,
         }
+        if "prediction_full" in items[0]:
+            windows = [item["prediction_full"] for item in items]
+            row["prediction_full"] = [stage for window in windows for stage in window]
+            row["token_lengths"] = [len(window) for window in windows]
         for class_idx in range(probs.shape[1]):
             row[f"prob_{class_idx}"] = probs[:, class_idx].tolist()
             row[f"logit_{class_idx}"] = logits[:, class_idx].tolist()
