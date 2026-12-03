@@ -54,6 +54,9 @@ def get_pretrain_dataloader(args):
     min_channels = int(getattr(args, "min_channels", 6))
     bucket_by_available_channels = bool(getattr(args, "bucket_by_available_channels", True))
     train_pair_probs = getattr(args, "train_pair_probs", None)
+    stage1_pairs = None
+    if getattr(args, "phase", None) == "stage1":
+        stage1_pairs = [pair for pair, prob in train_pair_probs.items() if prob > 0]
     train_pair_track_unique_samples = bool(getattr(args, "train_pair_track_unique_samples", False))
     val_num_workers = getattr(args, "val_num_workers", None)
     if val_num_workers is None:
@@ -80,7 +83,8 @@ def get_pretrain_dataloader(args):
             )
     else:
         logging.info("allow_missing_channels disabled: requiring all configured channels.")
-        train_pair_track_unique_samples = False
+        if stage1_pairs is None:
+            train_pair_track_unique_samples = False
 
     kwargs = {
         "batch_size": args.batch_size,
@@ -128,7 +132,7 @@ def get_pretrain_dataloader(args):
         train_pair_track_unique_samples_override=False,
         is_train_set,
     ):
-        return dataset_cls(
+        dataset = dataset_cls(
             **base_dataset_kwargs,
             split=split,
             pair_selector=pair_selector,
@@ -137,6 +141,8 @@ def get_pretrain_dataloader(args):
             is_train_set=is_train_set,
             **dataloader_kwargs,
         )
+        dataset.candidate_pairs = stage1_pairs
+        return dataset
 
     train_loader = build_pretrain_dataset(
         split=["train"],
@@ -163,6 +169,7 @@ def get_pretrain_dataloader(args):
         channel_names=args.channel_names,
         batch_size=args.batch_size,
         min_channels=min_channels,
+        candidate_pairs=stage1_pairs,
     )
     val_dataset.dataloader_config["batch_sampler"] = val_batch_sampler
     val_loader = val_dataset.dataloader(device=args.device)

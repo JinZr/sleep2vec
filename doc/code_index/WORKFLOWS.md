@@ -103,7 +103,9 @@ Adaptation reuses the pretrain model and data path while applying staged
 freezing and modality-pair schedules.
 
 - Stage 1 introduces configured new channels while preserving the pretrained
-  feature path.
+  feature path. Training and validation each build pools from their own windows,
+  using pairs that include at least one channel from `adapt.new_channels`.
+  Each split must support at least one such pair.
 - Stage 2 changes the trainable groups and pair schedule according to the
   explicit adapt config.
 - A checkpoint path resumes the same phase; a pretrained-backbone path
