@@ -258,6 +258,7 @@ jobs:
             tests/variants/test_sleep2expert_moe_config.py \
             tests/config/test_registries_and_builders.py \
             tests/data/test_bmi_covariates.py \
+            tests/data/test_stage1_pair_sampling.py \
             tests/models/test_survival_covariates.py \
             tests/models/test_ukb_clinical_covariates.py \
             tests/sex_age_baseline/test_config.py \

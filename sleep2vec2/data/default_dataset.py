@@ -101,6 +101,7 @@ class DefaultDataset(BaseDataset):
         """
         self.split = split
         self.data = data
+        self.candidate_pairs: t.Sequence[tuple[str, str]] | None = None
         self.seed = seed
         self.meta_data_names = meta_data_names or []
         self.meta_data_regression_names = meta_data_regression_names or []
@@ -624,7 +625,7 @@ class DefaultDataset(BaseDataset):
                 **dl_kwargs,
             )
 
-        if allow_missing_channels and self.is_train_set:
+        if self.is_train_set and (allow_missing_channels or self.candidate_pairs is not None):
             if sampler is not None:
                 raise ValueError("Pair-first sampling is incompatible with metadata weighted sampler.")
 
@@ -643,6 +644,7 @@ class DefaultDataset(BaseDataset):
                 pair_sampling="uniform",
                 pair_probs=train_pair_probs,
                 track_unique_sample_counts=train_pair_track_unique_samples,
+                candidate_pairs=self.candidate_pairs,
             )
 
             return DataLoader(

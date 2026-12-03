@@ -71,11 +71,16 @@ def _build_pair_index_pools(
     *,
     channel_names: t.Sequence[str],
     min_channels: int,
+    candidate_pairs: t.Sequence[Pair] | None,
 ) -> tuple[list[Pair], dict[Pair, array], int]:
-    all_pairs: list[Pair] = list(itertools.combinations([str(ch) for ch in channel_names], 2))
+    pairs = (
+        list(candidate_pairs)
+        if candidate_pairs is not None
+        else list(itertools.combinations([str(ch) for ch in channel_names], 2))
+    )
     max_index = max(0, len(data) - 1)
     index_typecode = "I" if max_index <= 0xFFFFFFFF else "Q"
-    pair_to_indices: dict[Pair, array] = {pair: array(index_typecode) for pair in all_pairs}
+    pair_to_indices: dict[Pair, array] = {pair: array(index_typecode) for pair in pairs}
     eligible_indices: set[int] = set()
     allowed = {str(ch) for ch in channel_names}
 
@@ -85,28 +90,31 @@ def _build_pair_index_pools(
             continue
 
         matched = False
-        for pair in all_pairs:
+        for pair in pairs:
             if pair[0] in avail_set and pair[1] in avail_set:
                 pair_to_indices[pair].append(i)
                 matched = True
         if matched:
             eligible_indices.add(i)
 
-    empty_pairs = [pair for pair in all_pairs if not pair_to_indices[pair]]
-    if empty_pairs:
+    empty_pairs = [pair for pair in pairs if not pair_to_indices[pair]]
+    if empty_pairs and candidate_pairs is None:
         preview = ", ".join(f"{a}__{b}" for a, b in empty_pairs[:8])
         suffix = " ..." if len(empty_pairs) > 8 else ""
         raise ValueError(
             "Configured pairs have empty sample pools. "
-            f"empty_pairs={len(empty_pairs)}/{len(all_pairs)} [{preview}{suffix}]. "
+            f"empty_pairs={len(empty_pairs)}/{len(pairs)} [{preview}{suffix}]. "
             "Check channel_names, payload['available_channels'], and min_channels consistency."
         )
+
+    for pair in empty_pairs:
+        del pair_to_indices[pair]
 
     eligible_size = len(eligible_indices)
     if eligible_size == 0:
         raise ValueError("Pair samplers found 0 eligible samples.")
 
-    return all_pairs, pair_to_indices, eligible_size
+    return list(pair_to_indices), pair_to_indices, eligible_size
 
 
 class DistributedShardedBatchSampler(Sampler[list[int]]):
@@ -307,6 +315,7 @@ class PairFirstBatchSampler(DistributedShardedBatchSampler):
         pair_sampling: str = "uniform",
         pair_probs: dict[Pair, float] | None = None,
         track_unique_sample_counts: bool = False,
+        candidate_pairs: t.Sequence[Pair] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
@@ -336,6 +345,7 @@ class PairFirstBatchSampler(DistributedShardedBatchSampler):
             data,
             channel_names=self._channel_names,
             min_channels=self._min_channels,
+            candidate_pairs=candidate_pairs,
         )
         self._pair_to_indices = pair_to_indices
         self._pairs = list(all_pairs)
@@ -476,6 +486,7 @@ class SequentialPairEvalBatchSampler(BatchSampler):
         batch_size: int,
         min_channels: int = 2,
         drop_last: bool = False,
+        candidate_pairs: t.Sequence[Pair] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError(f"batch_size must be > 0, got {batch_size}")
@@ -493,6 +504,8 @@ class SequentialPairEvalBatchSampler(BatchSampler):
             channel_names = getattr(dataset, "channel_names", None) if dataset is not None else None
         if channel_names is None:
             raise ValueError("channel_names must be provided when source is not a dataset sampler.")
+        if candidate_pairs is None and dataset is not None:
+            candidate_pairs = getattr(dataset, "candidate_pairs", None)
 
         if dataset is not None and min_channels == 2:
             min_channels = int(getattr(dataset, "min_channels", min_channels))
@@ -516,6 +529,7 @@ class SequentialPairEvalBatchSampler(BatchSampler):
             resolved_data,
             channel_names=channel_names,
             min_channels=int(min_channels),
+            candidate_pairs=candidate_pairs,
         )
         self._pair_to_index_sets = {pair: set(indices) for pair, indices in self._pair_to_indices.items()}
 

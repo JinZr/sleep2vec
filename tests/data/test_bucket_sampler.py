@@ -39,6 +39,7 @@ def _make_dataset(
     dataset.min_channels = 2
     dataset.bucket_by_available_channels = True
     dataset.train_pair_probs = None
+    dataset.candidate_pairs = None
     dataset.train_pair_track_unique_samples = False
     dataset.pair_selector = None
     dataset.weighted_random_sampler = weighted_random_sampler
