@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,11 +24,20 @@ from sleep2stat.analyzers.yasa import (
     YasaStageAnalyzer,
     _sex_to_male,
 )
-from sleep2stat.config import AnalyzerConfig, ChannelSpec, DataConfig, SignalsConfig
+from sleep2stat.config import (
+    AnalyzerConfig,
+    ChannelSpec,
+    DataConfig,
+    OutputsConfig,
+    RunConfig,
+    SignalsConfig,
+    Sleep2statConfig,
+)
 from sleep2stat.core.artifacts import AnalyzerResult
 from sleep2stat.core.context import Sleep2statContext
 from sleep2stat.core.stage_sources import StageSourceResolver
 from sleep2stat.io.records import SleepRecord, load_records, records_to_frame
+from sleep2stat.registry import create_analyzer
 
 
 def _record() -> SleepRecord:
@@ -1175,6 +1185,181 @@ def test_yasa_hrv_stage_uses_single_channel_sample_level_hypno(monkeypatch, tmp_
     assert night["yasa_hrv_stage_N2_hrv_rmssd"] == pytest.approx(50.0)
     assert night["yasa_hrv_stage_REM_hr_mean"] == pytest.approx(80.0)
     assert not any(key.endswith(("_start", "_duration", "_epoch")) for key in night)
+
+
+def _run_ibi_resp(tmp_path: Path, ibi: np.ndarray, resp: np.ndarray, scale: float = 1.0) -> AnalyzerResult:
+    path = tmp_path / "synthetic.npz"
+    np.savez(path, ibi=ibi, resp=resp)
+    analyzer_config = AnalyzerConfig(
+        name="features",
+        type="ibi_resp_features",
+        input_channels=["resp", "ibi"],
+        artifact={
+            "ibi_valid_min_sec": 0.3,
+            "ibi_valid_max_sec": 2.0,
+            "rr_valid_min_bpm": 4,
+            "rr_valid_max_bpm": 40,
+            "min_valid_fraction": 0.8,
+        },
+        postprocess={"hr_rolling_window_sec": 300, "hrv_window_sec": 300, "welch_segment_sec": 64},
+    )
+    config = Sleep2statConfig(
+        path=tmp_path / "sleep2stat.yaml",
+        run=RunConfig(name="unit", output_dir=tmp_path / "results"),
+        data=DataConfig(
+            backend="npz",
+            index=tmp_path / "index.csv",
+            split=["test"],
+            path_column="path",
+            duration_column="duration",
+            split_column="split",
+            token_sec=30,
+            max_tokens=120,
+        ),
+        signals=SignalsConfig(
+            channels={
+                "ibi": ChannelSpec(source="ibi", sfreq=4, kind="ibi", input_dim=120, unit="s", scale=scale),
+                "resp": ChannelSpec(source="resp", sfreq=4, kind="resp", input_dim=120),
+            }
+        ),
+        analyzers=[analyzer_config],
+        reducers=[],
+        outputs=OutputsConfig(),
+    )
+    context = Sleep2statContext(config=config, device="cpu", num_workers=0)
+    record = replace(_record(), path=path, duration_sec=max(ibi.size, resp.size) / 4, max_tokens=config.data.max_tokens)
+    return create_analyzer(analyzer_config).run([record], context)[0]
+
+
+@pytest.fixture
+def ibi_resp_time() -> np.ndarray:
+    return np.arange(3600 * 4) / 4
+
+
+@pytest.mark.parametrize(("ibi_hz", "dominant", "other"), [(0.25, "hf", "lf"), (0.1, "lf", "hf")])
+def test_ibi_resp_features_rates_and_hrv_bands(tmp_path: Path, ibi_resp_time: np.ndarray, ibi_hz, dominant, other):
+    t = ibi_resp_time
+    result = _run_ibi_resp(tmp_path, 1 + 0.05 * np.sin(2 * np.pi * ibi_hz * t), np.sin(2 * np.pi * 0.25 * t))
+
+    epoch = result.epoch
+    assert epoch.columns.tolist() == [
+        "record_id",
+        "path",
+        "token_idx",
+        "start_sec",
+        "end_sec",
+        "is_padding",
+        "features_ibi_valid_ratio",
+        "features_resp_valid_ratio",
+        "features_hr_bpm",
+        "features_ibi_sd_sec",
+        "features_rr_bpm",
+    ]
+    assert epoch["token_idx"].tolist() == list(range(120))
+    assert epoch["start_sec"].tolist() == list(range(0, 3600, 30))
+    assert epoch["end_sec"].tolist() == list(range(30, 3601, 30))
+    assert not epoch["is_padding"].any()
+    # A 30 s segment spans 7.5 cycles at 0.25 Hz, shifting 60 / mean(IBI) by up to 0.13 bpm.
+    np.testing.assert_allclose(epoch["features_hr_bpm"], 60, atol=0.15, rtol=0)
+    # Allow about two peak-grid bins (60 * 4 / 4096 bpm) for finite-window peak location.
+    np.testing.assert_allclose(epoch["features_rr_bpm"], 15, atol=0.12, rtol=0)
+
+    night = result.night
+    assert all(key.startswith("features_") for key in night)
+    assert night["features_ibi_valid_hours"] == night["features_resp_valid_hours"] == 1.0
+    assert night["features_hrv_window_count"] == 12
+    assert night["features_sdnn_index_sec"] == pytest.approx(0.05 / np.sqrt(2))
+    assert night[f"features_{dominant}_power_sec2"] > night[f"features_{other}_power_sec2"]
+    assert night["features_lf_hf_ratio"] == pytest.approx(
+        night["features_lf_power_sec2"] / night["features_hf_power_sec2"]
+    )
+
+
+def test_ibi_resp_features_scale_milliseconds_to_seconds(tmp_path: Path, ibi_resp_time: np.ndarray):
+    t = ibi_resp_time
+    ibi = 1 + 0.05 * np.sin(2 * np.pi * 0.25 * t)
+    resp = np.sin(2 * np.pi * 0.25 * t)
+    seconds = _run_ibi_resp(tmp_path, ibi, resp)
+    milliseconds = _run_ibi_resp(tmp_path, ibi * 1000, resp, scale=0.001)
+
+    assert milliseconds.night == pytest.approx(seconds.night)
+
+
+def test_ibi_resp_features_coverage_and_flat_respiration(tmp_path: Path, ibi_resp_time: np.ndarray):
+    t = ibi_resp_time
+    ibi = np.ones_like(t)
+    ibi[: 2 * 120] = np.nan
+    ibi[10 * 120 : 11 * 120] = 2.1
+    ibi[20 * 120 : 20 * 120 + 24] = np.nan
+    resp = np.sin(2 * np.pi * 0.25 * t)
+    resp[4 * 120 : 6 * 120] = 0.1
+    result = _run_ibi_resp(tmp_path, ibi, resp)
+
+    epoch = result.epoch
+    assert epoch.loc[[0, 1, 10], "features_ibi_valid_ratio"].eq(0).all()
+    assert epoch.loc[[0, 1, 10], ["features_hr_bpm", "features_ibi_sd_sec"]].isna().all().all()
+    assert epoch.loc[20, "features_ibi_valid_ratio"] == 0.8
+    assert epoch.loc[20, "features_hr_bpm"] == 60
+    assert epoch.loc[[4, 5], "features_resp_valid_ratio"].eq(1).all()
+    assert epoch["features_rr_bpm"].isna().to_numpy().nonzero()[0].tolist() == [4, 5]
+    assert result.night["features_ibi_coverage_ratio"] == 117 / 120
+    assert result.night["features_resp_coverage_ratio"] == 118 / 120
+    assert result.night["features_hrv_window_count"] == 12
+    assert np.isnan(result.night["features_lf_hf_ratio"])
+
+
+def test_ibi_resp_features_rolling_hr_requires_consecutive_valid_segments(tmp_path: Path, ibi_resp_time: np.ndarray):
+    ibi = np.ones_like(ibi_resp_time)
+    ibi[20 * 120 : 30 * 120] = 1.5
+    ibi[50 * 120 : 60 * 120] = 2.0
+    ibi[55 * 120 : 56 * 120] = np.nan
+    result = _run_ibi_resp(tmp_path, ibi, np.sin(2 * np.pi * 0.25 * ibi_resp_time))
+
+    assert result.night["features_hr_min_rolling_mean_bpm"] == pytest.approx(40)
+
+
+def test_ibi_resp_features_uses_longer_channel_and_drops_partial_segment(tmp_path: Path, ibi_resp_time: np.ndarray):
+    ibi = np.ones_like(ibi_resp_time)[: -120 - 25]
+    resp = np.sin(2 * np.pi * 0.25 * ibi_resp_time[:-1])
+    result = _run_ibi_resp(tmp_path, ibi, resp)
+
+    assert result.night["features_n_segments"] == 119
+    assert result.night["features_ibi_coverage_ratio"] == 118 / 119
+    assert result.night["features_resp_coverage_ratio"] == 1.0
+    assert result.night["features_hrv_window_count"] == 11
+    assert result.epoch.iloc[-1]["features_ibi_valid_ratio"] == 95 / 120
+    assert np.isnan(result.epoch.iloc[-1]["features_hr_bpm"])
+
+
+@pytest.mark.parametrize("samples", [119, 3600 * 4])
+def test_ibi_resp_features_all_invalid_returns_zero_coverage(tmp_path: Path, samples: int):
+    result = _run_ibi_resp(tmp_path, np.full(samples, np.nan), np.full(samples, np.inf))
+
+    night = result.night
+    assert night["features_n_segments"] == len(result.epoch) == samples // 120
+    for metric in (
+        "ibi_valid_hours",
+        "ibi_coverage_ratio",
+        "resp_valid_hours",
+        "resp_coverage_ratio",
+        "hrv_window_count",
+    ):
+        assert night[f"features_{metric}"] == 0
+    for metric in (
+        "hr_mean_bpm",
+        "hr_median_bpm",
+        "hr_p10_bpm",
+        "hr_min_rolling_mean_bpm",
+        "sdnn_index_sec",
+        "lf_power_sec2",
+        "hf_power_sec2",
+        "lf_hf_ratio",
+        "rr_mean_bpm",
+        "rr_cv_ratio",
+    ):
+        assert np.isnan(night[f"features_{metric}"])
+    for column in ("hr_bpm", "ibi_sd_sec", "rr_bpm"):
+        assert result.epoch[f"features_{column}"].isna().all()
 
 
 def test_spo2_summary_handles_artifact_and_threshold_time(tmp_path: Path):

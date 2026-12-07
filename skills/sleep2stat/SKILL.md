@@ -18,6 +18,8 @@ For enabled `sleep2vec_downstream` analyzers, require concrete downstream config
 
 For AHI `sleep2vec_downstream` analyzers, `postprocess.min_event_duration_sec`, `postprocess.merge_tolerance_sec`, `postprocess.output_second_alignment`, and `postprocess.output_event_alignment` must be explicit. For `spo2_desaturation`, `drop_thresholds` and `min_duration_sec` must be explicit. For `yasa_bandpower`, `outputs.by_epoch`, `outputs.by_stage`, `outputs.by_night`, and `outputs.relative` must be explicit. Do not duplicate these schema checks in agent tooling.
 
+For `ibi_resp_features`, set `data.backend: npz` and specify `input_channels` with one `ibi` and one `resp` channel. Set an explicit IBI `scale` and declare `unit: s` for `stored_value * scale` (`scale: 0.001` for millisecond storage). The `artifact` fields `ibi_valid_min_sec`, `ibi_valid_max_sec`, `rr_valid_min_bpm`, `rr_valid_max_bpm`, and `min_valid_fraction` and the `postprocess` fields `hr_rolling_window_sec`, `hrv_window_sec`, and `welch_segment_sec` must be explicit. HRV features approximate beat-to-beat HRV using a 4 Hz resampled interval series.
+
 ## First information-gathering commands
 - `python -m agent_tools config-summary --config <config> --json`
 - `python -m sleep2stat validate-config --config <config>`
