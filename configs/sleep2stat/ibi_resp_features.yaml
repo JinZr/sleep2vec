@@ -1,0 +1,58 @@
+run:
+  name: ibi_resp_features
+  output_dir: results/sleep2stat/ibi_resp_features
+  seed: 4523
+
+data:
+  backend: npz
+  index: index/ibi_resp.csv
+  split: [test]
+  path_column: path
+  duration_column: duration
+  split_column: split
+  record_id_columns: [record_id]
+  token_sec: 30
+  max_tokens: 1535
+
+signals:
+  channels:
+    ibi:
+      source: ibi
+      sfreq: 4
+      kind: ibi
+      input_dim: 120
+      # Unit of stored_value * scale. Use scale: 0.001 for millisecond storage.
+      unit: s
+      scale: 1.0
+    resp:
+      source: resp
+      sfreq: 4
+      kind: resp
+      input_dim: 120
+
+analyzers:
+  - name: ibi_resp
+    type: ibi_resp_features
+    input_channels: [ibi, resp]
+    artifact:
+      ibi_valid_min_sec: 0.3
+      ibi_valid_max_sec: 2.0
+      rr_valid_min_bpm: 4
+      rr_valid_max_bpm: 40
+      min_valid_fraction: 0.8
+    postprocess:
+      hr_rolling_window_sec: 300
+      hrv_window_sec: 300
+      welch_segment_sec: 64
+
+reducers: []
+
+outputs:
+  write_global_tables: true
+  write_per_record: true
+  compression: gzip
+  global_tables:
+    epoch_alignment: true
+    second_alignment: false
+    event_alignment: false
+    night_stats: true

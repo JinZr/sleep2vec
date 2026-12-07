@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ SUPPORTED_ANALYZER_TYPES = {
     "spo2_summary",
     "spo2_desaturation",
     "event_related_hypoxic_burden",
+    "ibi_resp_features",
 }
 SUPPORTED_REDUCER_TYPES = {
     "hypnogram_stats",
@@ -220,6 +222,9 @@ def load_config(path: str | Path) -> Sleep2statConfig:
     signals_cfg = _build_signals_config(raw["signals"])
     analyzers = _build_analyzers(raw["analyzers"], signals_cfg)
     _validate_backend_analyzer_support(data_cfg, analyzers)
+    for analyzer in analyzers:
+        if analyzer.type == "ibi_resp_features":
+            _validate_ibi_resp_analyzer(analyzer, signals_cfg, data_cfg, raw["signals"]["channels"])
     reducers = _build_reducers(raw["reducers"])
     _validate_reducer_references(analyzers, reducers)
     outputs = _build_outputs(raw["outputs"])
@@ -553,6 +558,64 @@ def _validate_backend_analyzer_support(data_cfg: DataConfig, analyzers: list[Ana
             "YASA analyzers require data.backend=npz in sleep2stat v0.1 because Kaldi inputs are token matrices, "
             f"not raw continuous PSG signals: {yasa_analyzers}"
         )
+    ibi_resp_analyzers = [analyzer.name for analyzer in analyzers if analyzer.type == "ibi_resp_features"]
+    if ibi_resp_analyzers:
+        raise ValueError(
+            "ibi_resp_features analyzers require data.backend=npz because Kaldi inputs are token matrices "
+            f"instead of continuous signals: {ibi_resp_analyzers}"
+        )
+
+
+def _validate_ibi_resp_analyzer(
+    analyzer: AnalyzerConfig, signals: SignalsConfig, data: DataConfig, raw_channels: dict[str, Any]
+) -> None:
+    name = f"Analyzer {analyzer.name!r}"
+    specs = [signals.channels[channel] for channel in analyzer.input_channels]
+    if sorted(spec.kind.lower() for spec in specs) != ["ibi", "resp"]:
+        raise ValueError(f"{name} requires exactly one ibi and one resp input channel.")
+    declared_channels = {str(channel): spec for channel, spec in raw_channels.items()}
+    for channel, spec in zip(analyzer.input_channels, specs):
+        if spec.kind.lower() == "ibi":
+            if spec.unit != "s":
+                raise ValueError(f"{name} IBI channel {channel!r} requires unit: s for stored_value * scale.")
+            if "scale" not in declared_channels[channel]:
+                raise ValueError(f"{name} IBI channel {channel!r} requires an explicit scale.")
+        if not (data.token_sec * spec.sfreq).is_integer():
+            raise ValueError(f"{name} requires data.token_sec * sfreq to be an integer for channel {channel!r}.")
+
+    artifact_keys = {
+        "ibi_valid_min_sec",
+        "ibi_valid_max_sec",
+        "rr_valid_min_bpm",
+        "rr_valid_max_bpm",
+        "min_valid_fraction",
+    }
+    rolling_keys = {"hr_rolling_window_sec", "hrv_window_sec"}
+    for block, values, keys in (
+        ("artifact", analyzer.artifact, artifact_keys),
+        ("postprocess", analyzer.postprocess, rolling_keys | {"welch_segment_sec"}),
+    ):
+        _reject_unknown_keys(values, keys, f"{name} {block}")
+        missing = sorted(keys - values.keys())
+        if missing:
+            raise ValueError(f"{name} {block} missing required field(s): {missing}")
+        for key, value in values.items():
+            if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"{name} {block}.{key} must be a positive number.")
+
+    artifact = analyzer.artifact
+    for lower, upper in (("ibi_valid_min_sec", "ibi_valid_max_sec"), ("rr_valid_min_bpm", "rr_valid_max_bpm")):
+        if artifact[lower] >= artifact[upper]:
+            raise ValueError(f"{name} artifact.{lower} must be less than {upper}.")
+    if artifact["min_valid_fraction"] > 1:
+        raise ValueError(f"{name} artifact.min_valid_fraction must be at most 1.")
+
+    postprocess = analyzer.postprocess
+    for key in sorted(rolling_keys):
+        if postprocess[key] % data.token_sec != 0:
+            raise ValueError(f"{name} postprocess.{key} must be an integer multiple of data.token_sec.")
+    if postprocess["welch_segment_sec"] > postprocess["hrv_window_sec"]:
+        raise ValueError(f"{name} postprocess.welch_segment_sec must be at most hrv_window_sec.")
 
 
 def _build_outputs(raw: Any) -> OutputsConfig:

@@ -94,6 +94,103 @@ def test_supported_sleep2stat_types_match_runtime_registries():
     assert SUPPORTED_REDUCER_TYPES == set(REDUCER_REGISTRY)
 
 
+def test_load_config_accepts_ibi_resp_example():
+    config = load_config("configs/sleep2stat/ibi_resp_features.yaml")
+
+    assert config.analyzers[0].type == "ibi_resp_features"
+    assert config.outputs.global_tables["epoch_alignment"]
+    assert config.outputs.global_tables["night_stats"]
+
+
+@pytest.fixture
+def ibi_resp_payload() -> dict:
+    return yaml.safe_load(Path("configs/sleep2stat/ibi_resp_features.yaml").read_text())
+
+
+@pytest.mark.parametrize(
+    ("block", "field"),
+    [
+        ("artifact", "ibi_valid_min_sec"),
+        ("artifact", "ibi_valid_max_sec"),
+        ("artifact", "rr_valid_min_bpm"),
+        ("artifact", "rr_valid_max_bpm"),
+        ("artifact", "min_valid_fraction"),
+        ("postprocess", "hr_rolling_window_sec"),
+        ("postprocess", "hrv_window_sec"),
+        ("postprocess", "welch_segment_sec"),
+    ],
+)
+def test_load_config_rejects_ibi_resp_missing_field(tmp_path: Path, ibi_resp_payload: dict, block: str, field: str):
+    del ibi_resp_payload["analyzers"][0][block][field]
+
+    with pytest.raises(ValueError, match=rf"{block} missing required field\(s\).*{field}"):
+        load_config(_write_yaml(tmp_path, ibi_resp_payload))
+
+
+@pytest.mark.parametrize("block", ["artifact", "postprocess"])
+def test_load_config_rejects_ibi_resp_unknown_field(tmp_path: Path, ibi_resp_payload: dict, block: str):
+    ibi_resp_payload["analyzers"][0][block]["extra"] = 1
+
+    with pytest.raises(ValueError, match=rf"Unknown sleep2stat config field.*{block}.*extra"):
+        load_config(_write_yaml(tmp_path, ibi_resp_payload))
+
+
+@pytest.mark.parametrize(
+    ("block", "field", "value", "error"),
+    [
+        ("artifact", "ibi_valid_min_sec", "0.3", "positive number"),
+        ("artifact", "rr_valid_min_bpm", True, "positive number"),
+        ("artifact", "rr_valid_min_bpm", -1, "positive number"),
+        ("artifact", "ibi_valid_min_sec", 2.0, "less than"),
+        ("artifact", "rr_valid_min_bpm", 41, "less than"),
+        ("artifact", "min_valid_fraction", 0, "positive number"),
+        ("artifact", "min_valid_fraction", 1.1, "at most 1"),
+        ("postprocess", "welch_segment_sec", 0, "positive number"),
+        ("postprocess", "hr_rolling_window_sec", 301, "integer multiple of data.token_sec"),
+        ("postprocess", "hrv_window_sec", 301, "integer multiple of data.token_sec"),
+        ("postprocess", "welch_segment_sec", 301, "at most hrv_window_sec"),
+    ],
+)
+def test_load_config_rejects_ibi_resp_invalid_value(
+    tmp_path: Path, ibi_resp_payload: dict, block: str, field: str, value, error: str
+):
+    ibi_resp_payload["analyzers"][0][block][field] = value
+
+    with pytest.raises(ValueError, match=rf"{block}\.{field}.*{error}"):
+        load_config(_write_yaml(tmp_path, ibi_resp_payload))
+
+
+@pytest.mark.parametrize("channels", [["ibi"], ["ibi", "ibi"], ["ibi", "resp", "resp"]])
+def test_load_config_rejects_ibi_resp_wrong_input_channels(tmp_path: Path, ibi_resp_payload: dict, channels: list[str]):
+    ibi_resp_payload["analyzers"][0]["input_channels"] = channels
+
+    with pytest.raises(ValueError, match="requires exactly one ibi and one resp input channel"):
+        load_config(_write_yaml(tmp_path, ibi_resp_payload))
+
+
+@pytest.mark.parametrize(("field", "error"), [("unit", "requires unit: s"), ("scale", "requires an explicit scale")])
+def test_load_config_rejects_ibi_resp_missing_ibi_field(tmp_path: Path, ibi_resp_payload: dict, field: str, error: str):
+    del ibi_resp_payload["signals"]["channels"]["ibi"][field]
+
+    with pytest.raises(ValueError, match=error):
+        load_config(_write_yaml(tmp_path, ibi_resp_payload))
+
+
+@pytest.mark.parametrize("channel", ["ibi", "resp"])
+def test_load_config_rejects_ibi_resp_noninteger_token_samples(tmp_path: Path, ibi_resp_payload: dict, channel: str):
+    ibi_resp_payload["signals"]["channels"][channel]["sfreq"] = 4.01
+
+    with pytest.raises(ValueError, match=rf"token_sec \* sfreq to be an integer for channel '{channel}'"):
+        load_config(_write_yaml(tmp_path, ibi_resp_payload))
+
+
+def test_load_config_rejects_ibi_resp_kaldi_backend(tmp_path: Path, ibi_resp_payload: dict):
+    ibi_resp_payload["data"].update(backend="kaldi", kaldi_data_root="index/kaldi", kaldi_manifest="manifest.json")
+
+    with pytest.raises(ValueError, match="ibi_resp_features analyzers require data.backend=npz"):
+        load_config(_write_yaml(tmp_path, ibi_resp_payload))
+
+
 def test_load_config_rejects_duplicate_record_id_override(tmp_path: Path):
     payload = _minimal_payload()
     payload["data"]["allow_duplicate_record_ids"] = True
