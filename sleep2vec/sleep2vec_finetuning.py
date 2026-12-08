@@ -1749,6 +1749,11 @@ class Sleep2vecFinetuning(pl.LightningModule):
 
         return preds, gts
 
+    def on_train_start(self):
+        super().on_train_start()
+        if self.model_averager is not None:
+            self.model_averager.on_train_start(self.trainer)
+
     def on_train_batch_end(self, outputs, batch, batch_idx):
         super().on_train_batch_end(outputs, batch, batch_idx)
         if self.model_averager is not None:
