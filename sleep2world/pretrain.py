@@ -13,12 +13,34 @@ from sleep2world.checkpoints import load_pretrain_init_weights
 from sleep2world.common import apply_model_config_args, persist_run_config_and_args
 from sleep2world.config import load_pretrain_config
 from sleep2world.data.loaders import build_pretrain_dataloaders
+from sleep2world.distributed import is_rank_zero_process
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
 
 def sleep2world_pretrain(args):
     config = load_pretrain_config(args.config)
     apply_model_config_args(args, config.model, set_backbone_arch=True)
+
+    if args.ckpt_path is not None:
+        if not args.ckpt_path.is_file():
+            raise FileNotFoundError(args.ckpt_path)
+        save_path = args.ckpt_path.parent
+        run_name = save_path.parent.name
+    else:
+        tag = args.exp_info.strip().replace(" ", "_")
+        run_name = "-".join(filter(None, [args.version_name, args.backbone_arch, tag, "unsupervised"]))
+        save_path = Path("log-pretrain") / run_name / "checkpoints"
+        # Run directories are single-use: refuse to write into a previous run before any expensive work.
+        # Only rank zero checks, because spawned DDP ranks re-enter after rank zero has populated it; files
+        # (not directories) are checked because concurrently launched ranks may already have run makedirs.
+        run_dir = save_path.parent
+        if is_rank_zero_process() and any(path.is_file() for path in run_dir.rglob("*")):
+            raise FileExistsError(
+                f"Pretraining run directory {run_dir} already contains files. Resume it with --ckpt-path, "
+                "or choose a new run name (--version-name / --exp-info)."
+            )
+    exp_dir = save_path.parent
+    persist_run_config_and_args(args, exp_dir)
 
     pl.seed_everything(12345)
     torch.set_float32_matmul_precision("high")
@@ -34,17 +56,6 @@ def sleep2world_pretrain(args):
         num_workers=args.num_workers,
         val_num_workers=args.val_num_workers,
     )
-    if args.ckpt_path is not None:
-        if not args.ckpt_path.is_file():
-            raise FileNotFoundError(args.ckpt_path)
-        save_path = args.ckpt_path.parent
-        run_name = save_path.parent.name
-    else:
-        tag = args.exp_info.strip().replace(" ", "_")
-        run_name = "-".join(filter(None, [args.version_name, args.backbone_arch, tag, "unsupervised"]))
-        save_path = Path("log-pretrain") / run_name / "checkpoints"
-    exp_dir = save_path.parent
-    persist_run_config_and_args(args, exp_dir)
     model = Sleep2worldPretraining(args, config)
     if args.pretrained_backbone_path and args.ckpt_path is None:
         result = load_pretrain_init_weights(model.model, args.pretrained_backbone_path, device="cpu", strict=False)
