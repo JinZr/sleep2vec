@@ -164,13 +164,23 @@ class NightDataset(Dataset):
                 lengths = [len(self._tokens(npz, name, record.end)) for name in channels]
                 targets = self._sequence_targets(npz, record)
                 lengths.extend(len(target) for target in targets.values())
-                if self.label_channel == "ahi" and not (targets["labels"][: min(lengths)] != -1.0).any():
-                    logging.info(
-                        "[Skip] Built-in AHI sample %s has no valid ah_event labels. Meta: %s",
-                        record.id,
-                        record.metadata,
-                    )
-                    return None
+                if self.label_channel == "ahi":
+                    event_tokens = len(npz["ah_event"]) // 30
+                    if event_tokens > record.end:
+                        logging.info(
+                            "[Skip] Built-in AHI sample %s has %d complete ah_event tokens but its window ends at %d.",
+                            record.id,
+                            event_tokens,
+                            record.end,
+                        )
+                        return None
+                    if not (targets["labels"][: min(lengths)] != -1.0).any():
+                        logging.info(
+                            "[Skip] Built-in AHI sample %s has no valid ah_event labels. Meta: %s",
+                            record.id,
+                            record.metadata,
+                        )
+                        return None
         except Exception as exc:
             logging.info("[Skip] Error loading %s: %s", record.path, exc)
             return None

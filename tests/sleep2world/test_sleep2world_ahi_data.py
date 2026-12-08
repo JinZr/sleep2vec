@@ -11,13 +11,13 @@ from sleep2world.data.collate import collate_nights
 from sleep2world.data.night_dataset import NightDataset
 
 
-def _ahi_dataset(*, index=None, load_preset_path=None):
+def _dataset(*, index=None, load_preset_path=None, label_name="ahi"):
     return NightDataset(
         channel_names=["ppg", "ecg"],
         channel_input_dims={"ppg": 2, "ecg": 1},
         channel_aliases={},
         input_channels=["ppg"],
-        label_name="ahi",
+        label_name=label_name,
         is_seq=True,
         is_classification=True,
         max_tokens=10,
@@ -62,14 +62,14 @@ def test_ahi_batch_uses_event_frames_stages_and_npz_scalars(tmp_path, caplog, fr
             ]
             preset = tmp_path / "preset.pkl"
             preset.write_bytes(pickle.dumps(records))
-            dataset = _ahi_dataset(load_preset_path=preset)
+            dataset = _dataset(load_preset_path=preset)
         else:
             index = tmp_path / "index.csv"
             with index.open("w", newline="") as stream:
                 writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
                 writer.writeheader()
                 writer.writerows(rows)
-            dataset = _ahi_dataset(index=index)
+            dataset = _dataset(index=index)
     assert f"[Skip] Built-in AHI sample {rows[2]['path']} has no valid ah_event labels. Meta:" in caplog.text
     assert len(dataset) == 2
     assert dataset[0]["metadata"]["ahi"] == 0.0
@@ -99,4 +99,40 @@ def test_invalid_ahi_npz_scalar_rejects_only_night(tmp_path, field, value):
     preset = tmp_path / "preset.pkl"
     preset.write_bytes(pickle.dumps([row]))
     with pytest.raises(ValueError, match="No valid samples remain for the Built-in AHI contract"):
-        _ahi_dataset(load_preset_path=preset)
+        _dataset(load_preset_path=preset)
+
+
+@pytest.mark.parametrize("from_preset", [False, True])
+def test_ahi_excludes_recordings_beyond_indexed_window(tmp_path, caplog, from_preset):
+    capped = tmp_path / "long.npz"
+    fits = tmp_path / "fits.npz"
+    for path, seconds in [(capped, 330), (fits, 329)]:
+        np.savez(path, ppg=np.ones(22), stage5=np.ones(11), ah_event=np.zeros(seconds), ahi=3.0, tst=2.0)
+    if from_preset:
+        preset = tmp_path / "nights.pkl"
+        records = [ForeignIndex(path.stem, str(path), 0, 10, {}, {"split": "val"}) for path in (capped, fits)]
+        preset.write_bytes(pickle.dumps(records))
+        source = {"load_preset_path": preset}
+        long_id = capped.stem
+    else:
+        index = tmp_path / "index.csv"
+        with index.open("w", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["path", "split", "duration"])
+            writer.writerows([(capped, "val", 300), (fits, "val", 330)])
+        source = {"index": index}
+        long_id = str(capped)
+
+    with caplog.at_level(logging.INFO):
+        ahi = _dataset(**source)
+    assert [record.path for record in ahi.data] == [str(fits)]
+    assert ahi[0]["length"] == 10
+    assert (
+        f"[Skip] Built-in AHI sample {long_id} has 11 complete ah_event tokens but its window ends at 10."
+        in caplog.text
+    )
+
+    stage = _dataset(**source, label_name="stage5")
+    assert stage.data[0].path == str(capped)
+    assert stage[0]["length"] == 10
+    torch.testing.assert_close(stage[0]["labels"], torch.ones(10, dtype=torch.long))
