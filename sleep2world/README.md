@@ -1,6 +1,6 @@
 # sleep2world
 
-This standalone package provides the configuration, whole-night data loader, view generator, and RoFormer backbone for pretraining. The training model and CLI are planned for Stage 3. Finetuning, inference, downstream tasks for the fused encoder, and `agent_tools` routing are not implemented.
+This standalone package trains a fused RoFormer encoder on whole nights. Finetuning, inference, downstream tasks for the fused encoder, and `agent_tools` routing are not implemented.
 
 ## Paradigm
 
@@ -22,3 +22,20 @@ The [large pretraining config](../configs/sleep2world/sleep2world_large_pretrain
 - `data` sets the night length cap and view sampling parameters, including channel groups and the validation seed.
 - `loss` defines the prediction and contrastive terms, their weights, and the contrastive sampling budget.
 - `model_averaging` enables the EMA teacher and sets its momentum schedule. The large config evaluates the live student against the teacher.
+
+## Run pretraining
+
+From the repository root, supply an index with train and val splits and choose a batch size that fits the whole nights and their student views on each device.
+
+```bash
+python -m sleep2world.pretrain \
+  --config configs/sleep2world/sleep2world_large_pretrain.yaml \
+  --pretrain-data-index /path/to/night_index.csv \
+  --version-name whole-night --devices 0 --batch-size 2
+```
+
+Use `--pretrain-preset-path` for a whole-night preset. To initialize matching student weights from a pretrain checkpoint, use `--pretrained-backbone-path`. The teacher then starts from the initialized student. Use `--ckpt-path` to resume Lightning's full training state. W&B logs to `sleep2world-pretrain`, and checkpoints go to `log-pretrain/<run_name>/checkpoints`.
+
+Checkpoint selection and early stopping maximize `val_pred_skill`. For each sampled future horizon, validation compares the predictor with a persistence baseline that copies the teacher state at the crop's last time step. Both losses use the same teacher, targets, and per-night scale. Skill is one minus the ratio of their loss sums across all validation targets and ranks for that horizon. The monitor averages the skills of horizons with observations. A positive skill means the predictor improves on persistence, a comparison that stays interpretable as the EMA target changes.
+
+An unobserved horizon has undefined skill. If every horizon is unobserved, the monitor is NaN. When persistence has zero error, a tie scores zero and a positive prediction error scores below zero, using float32 machine epsilon for that denominator.

@@ -1,0 +1,261 @@
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch.nn import functional as F
+import yaml
+
+from sleep2vec2.config import load_model_config
+from sleep2vec2.pretrain_model import Sleep2vecPretrainModel
+from sleep2world.checkpoints import load_pretrain_init_weights
+from sleep2world.config import load_pretrain_config
+from sleep2world.data.collate import collate_nights
+from sleep2world.data.views import ViewGenerator
+from sleep2world.modules.channel_fusion import ChannelSetFusion
+from sleep2world.pretrain_model import Sleep2worldPretrainModel
+from sleep2world.sleep2world_modelling import Sleep2worldPretraining
+
+
+@pytest.fixture
+def bundle(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_pretrain.yaml"
+    raw = yaml.safe_load(source.read_text())
+    model = raw["model"]
+    model["channels"] = model["channels"][:2]
+    for ch in model["channels"]:
+        ch.update(input_dim=4, tokenizer={"name": "linear", "out_dim": 8})
+    model["backbone"].update(
+        hidden_size=12,
+        num_hidden_layers=1,
+        num_attention_heads=3,
+        config_overrides={"max_position_embeddings": 32, "intermediate_size": 24},
+    )
+    model["projection"].update(hidden_dim=12, out_dim=6)
+    model["predictor"].update(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16)
+    raw["data"]["views"].update(
+        channel_groups={"both": ["breath", "heartbeat"]},
+        single_channel_view_ratio=0,
+        num_crops=2,
+        crop_tokens=[4, 4],
+        hidden_block_tokens=[1, 1],
+        crop_start_at_zero_ratio=1,
+        crop_hidden_ratio=[0.25, 0.25],
+        whole_night_hidden_ratio=[0.25, 0.25],
+        future_tokens=[2, 6],
+    )
+    raw["loss"]["contrastive"].update(
+        anchors_per_night=4, within_night_negatives=2, cross_night_negatives=3, guard_band_tokens=1
+    )
+    path = tmp_path / "small.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return load_pretrain_config(path)
+
+
+def _batch(bundle, lengths=(11, 9)):
+    names = [ch.name for ch in bundle.model.channels]
+    dims = {ch.name: ch.input_dim for ch in bundle.model.channels}
+    rng = torch.Generator().manual_seed(17)
+    samples = [
+        {
+            "id": f"night-{i}",
+            "length": length,
+            "tokens": {name: torch.randn(length, dims[name], generator=rng) for name in names},
+        }
+        for i, length in enumerate(lengths)
+    ]
+    # Keep horizon 6 unobserved so the epoch aggregate exercises an empty horizon.
+    views = ViewGenerator(replace(bundle.data.views, future_tokens=[2]), names)
+    return collate_nights(samples, names, dims, views, deterministic=True)
+
+
+@pytest.fixture
+def module(bundle):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        return Sleep2worldPretraining(SimpleNamespace(lr=0.003, weight_decay=0.01, warmup_steps=0), bundle)
+
+
+def test_fusion_uses_only_visible_channels():
+    fusion = ChannelSetFusion(feature_dim=8, num_channels=2).eval()
+    x = torch.randn(1, 3, 2, 8)
+    mask = torch.tensor([[True, False]])
+    expected = fusion(x, mask)
+    assert expected.isfinite().all()
+    x[:, :, 1] += torch.arange(8) * 100
+    torch.testing.assert_close(fusion(x, mask), expected, rtol=0, atol=0)
+    x[:, :, 0] += torch.arange(8) * 100
+    assert not torch.allclose(fusion(x, mask), expected)
+    with pytest.raises(ValueError):
+        fusion(x, torch.zeros_like(mask))
+
+
+@torch.no_grad()
+def test_encoder_and_predictor_ignore_hidden_times_channels_and_padding(bundle):
+    model = Sleep2worldPretrainModel(bundle.model).eval()
+    batch = _batch(bundle)
+    views = batch["views"]
+    row = 1
+    views["channel_mask"][row] = torch.tensor([False, True])
+    positions = views["visible_pos"][row, : views["visible_len"][row]]
+    hidden = torch.ones(batch["length"][0], dtype=torch.bool)
+    hidden[positions] = False
+
+    def outputs():
+        h = model.encode_views(batch)
+        pred = model.predictor(h, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"])
+        return h[row, : views["visible_len"][row]], pred[row, : views["target_len"][row]]
+
+    before = outputs()
+    for tokens in batch["tokens"].values():
+        tokens[0, hidden] += 100 * torch.arange(1, 5)
+    batch["tokens"]["heartbeat"][0] += 200 * torch.arange(1, 5)
+    for actual, expected in zip(outputs(), before):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    h = model.encode_views(batch)
+    n = views["visible_len"][row]
+    assert n < h.shape[1]
+    h[row, n:] += 400 * torch.arange(h.shape[-1])
+    pred = model.predictor(h, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"])
+    torch.testing.assert_close(pred[row, : views["target_len"][row]], before[1], rtol=0, atol=0)
+
+
+def test_optimizer_step_updates_student_and_ema(module, bundle):
+    module.trainer = SimpleNamespace(estimated_stepping_batches=10, global_step=1)
+    module.on_fit_start()
+    optimizers, _ = module.configure_optimizers()
+    optimizer = optimizers[0]
+    student = module.model
+    assert {id(p) for group in optimizer.param_groups for p in group["params"]} == {
+        id(p) for p in student.parameters() if p.requires_grad
+    }
+    module.train()
+    batch = _batch(bundle)
+    before = module.ema_model.embedding_projection.weight.detach().clone()
+    loss, metrics = module.shared_step(batch, 0, "train")
+    assert torch.isfinite(loss)
+    assert not module.ema_model.training
+    assert {
+        "train_pred_loss",
+        "train_contrastive_loss",
+        "train_contrastive_acc",
+        "train_loss",
+        "train_teacher_sigma_mean",
+        "train_teacher_sigma_floor_frac",
+        "train_pred_skill_h2",
+    } <= metrics.keys()
+    torch.testing.assert_close(loss, metrics["train_pred_loss"] + 0.25 * metrics["train_contrastive_loss"])
+    loss.backward()
+    for part in (
+        *student.tokenizer_mapping.values(),
+        student.fusion,
+        student.embedding_projection,
+        student.encoder,
+        student.predictor,
+        student.proj_head,
+    ):
+        assert any(p.grad is not None and p.grad.isfinite().all() and p.grad.abs().sum() > 0 for p in part.parameters())
+    assert all(p.grad is None and not p.requires_grad for p in module.ema_model.parameters())
+    optimizer.step()
+    module.on_train_batch_end(loss, batch, 0)
+    updated = module.ema_model.embedding_projection.weight
+    assert not torch.equal(updated, before)
+    assert not torch.equal(updated, student.embedding_projection.weight)
+
+
+@torch.no_grad()
+def test_projection_batchnorm_ignores_padding_and_validation_sampling_is_repeatable(module, bundle, monkeypatch):
+    batch = _batch(bundle)
+    module.train()
+    encode_views = module.model.encode_views
+
+    def perturb_padding(batch):
+        hidden = encode_views(batch)
+        pad = torch.arange(hidden.size(1)) >= batch["views"]["visible_len"][:, None]
+        hidden[pad] += 200 * torch.arange(hidden.size(-1))
+        return hidden
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(15)
+        _, before = module.shared_step(batch, 0, "train")
+        monkeypatch.setattr(module.model, "encode_views", perturb_padding)
+        torch.manual_seed(15)
+        _, after = module.shared_step(batch, 0, "train")
+    torch.testing.assert_close(after["train_contrastive_loss"], before["train_contrastive_loss"], rtol=0, atol=0)
+
+    module.eval()
+    first, first_metrics = module.shared_step(batch, 4, "val")
+    second, second_metrics = module.shared_step(batch, 4, "val")
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+    torch.testing.assert_close(first_metrics, second_metrics, rtol=0, atol=0, equal_nan=True)
+
+
+def test_disabled_ema_rejected(bundle):
+    bundle.averaging.params["enabled"] = False
+    with pytest.raises(ValueError, match="EMA"):
+        Sleep2worldPretraining(SimpleNamespace(), bundle)
+
+
+def test_sleep2vec2_checkpoint_initializes_shared_components(bundle, tmp_path):
+    old_config = asdict(bundle.model)
+    del old_config["predictor"]
+    old_config["cls"] = {"embedding_type": None, "downstream": "tokens"}
+    path = tmp_path / "sleep2vec2.yaml"
+    path.write_text(yaml.safe_dump({"model": old_config}))
+    source = Sleep2vecPretrainModel(load_model_config(path), device="cpu")
+    checkpoint = tmp_path / "source.ckpt"
+    torch.save({"state_dict": {f"model.{key}": value for key, value in source.state_dict().items()}}, checkpoint)
+
+    dest = Sleep2worldPretrainModel(bundle.model)
+    local = {
+        key: value.clone() for key, value in dest.state_dict().items() if key.startswith(("fusion.", "predictor."))
+    }
+    result = load_pretrain_init_weights(dest, checkpoint, strict=False)
+    assert set(result.missing_keys) == local.keys()
+    assert set(result.unexpected_keys) == {f"mask_embed.{ch.name}" for ch in bundle.model.channels}
+    for name in ("encoder", "tokenizer_mapping", "embedding_projection", "proj_head"):
+        torch.testing.assert_close(getattr(dest, name).state_dict(), getattr(source, name).state_dict(), rtol=0, atol=0)
+    for key, value in local.items():
+        torch.testing.assert_close(dest.state_dict()[key], value, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_persistence_and_validation_epoch_skill_use_target_position_sums(module, bundle, monkeypatch):
+    module.eval()
+    batches = [_batch(bundle, lengths=[5]), _batch(bundle, lengths=[11])]
+    width = bundle.model.backbone.hidden_size
+    monkeypatch.setattr(
+        module.ema_model,
+        "encode_night",
+        lambda batch: torch.arange(batch["length"][0], dtype=torch.float32)[None, :, None].expand(1, -1, width),
+    )
+    monkeypatch.setattr(
+        module.model.predictor,
+        "forward",
+        lambda hidden, visible_pos, visible_len, target_pos, target_len: hidden.new_zeros((*target_pos.shape, width)),
+    )
+    logged = {}
+    monkeypatch.setattr(module, "log", lambda name, value, **kwargs: logged.update({name: value}))
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    pred_sum = persist_sum = 0.0
+    n_future = 0
+    module.on_validation_epoch_start()
+    for i, batch in enumerate(batches):
+        length = batch["length"][0].item()
+        # Two crops start at 0, end at 4. The last teacher token is 3 in every dimension.
+        future = torch.arange(4, min(length, 6), dtype=torch.float32)
+        sigma = torch.arange(length, dtype=torch.float32).std(unbiased=False)
+        pred = F.smooth_l1_loss(future / sigma, torch.zeros_like(future))
+        persist = F.smooth_l1_loss((future - 3) / sigma, torch.zeros_like(future))
+        pred_sum += len(future) * pred
+        persist_sum += len(future) * persist
+        n_future += len(future)
+        module.validation_step(batch, i)
+    module.on_validation_epoch_end()
+    assert logged["val_persist_loss_h2"].item() == pytest.approx((persist_sum / n_future).item())
+    assert logged["val_pred_loss_h2"].item() == pytest.approx((pred_sum / n_future).item())
+    assert logged["val_pred_skill_h2"].item() == pytest.approx((1 - pred_sum / persist_sum).item())
+    torch.testing.assert_close(logged["val_pred_skill"], logged["val_pred_skill_h2"])
+    assert torch.isnan(logged["val_pred_skill_h6"])

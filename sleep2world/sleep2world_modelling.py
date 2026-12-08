@@ -1,0 +1,174 @@
+from dataclasses import asdict
+
+import pytorch_lightning as pl
+import torch
+import yaml
+
+from sleep2world.averagings import build_model_averager
+from sleep2world.distributed import is_torch_distributed_ready
+from sleep2world.losses import latent_prediction_loss, sample_contrastive_pairs, teacher_sigma, token_info_nce
+from sleep2world.pretrain_model import Sleep2worldPretrainModel
+from sleep2world.schedulers import build_warmup_cosine_scheduler
+
+
+def _prediction_skill(prediction_loss, persistence_loss):
+    # Perfect persistence gives zero skill for a tie and negative skill for any prediction error.
+    denominator = torch.where(persistence_loss == 0, torch.finfo(torch.float32).eps, persistence_loss)
+    return (persistence_loss - prediction_loss) / denominator
+
+
+class Sleep2worldPretraining(pl.LightningModule):
+    def __init__(self, args, config_bundle):
+        super().__init__()
+        self.args = args
+        self.model_config = config_bundle.model
+        self.loss_config = config_bundle.loss
+        self.val_seed = config_bundle.data.views.val_seed
+        self.horizons = tuple(dict.fromkeys(config_bundle.data.views.future_tokens))
+        self.model = Sleep2worldPretrainModel(self.model_config)
+        self.model_averager = build_model_averager(config_bundle.averaging, self.model)
+        if self.model_averager is None or not self.model_averager.enabled:
+            raise ValueError("sleep2world pretraining requires an enabled EMA teacher.")
+        self.model_averager.attach_to_module(self)
+
+    def on_save_checkpoint(self, checkpoint):
+        super().on_save_checkpoint(checkpoint)
+        checkpoint["model_config"] = asdict(self.model_config)
+        checkpoint["model_config_yaml"] = yaml.safe_dump(checkpoint["model_config"], sort_keys=True)
+
+    def on_fit_start(self):
+        super().on_fit_start()
+        self.model_averager.on_fit_start(self.trainer)
+
+    def on_load_checkpoint(self, checkpoint):
+        super().on_load_checkpoint(checkpoint)
+        self.model_averager.on_load_checkpoint(checkpoint)
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        super().on_train_batch_end(outputs, batch, batch_idx)
+        self.model_averager.on_train_batch_end(trainer=self.trainer, global_step=self.global_step)
+
+    def shared_step(self, batch, batch_idx, prefix):
+        views = batch["views"]
+        night = views["night"]
+        prediction_cfg = self.loss_config.prediction
+        contrastive_cfg = self.loss_config.contrastive
+        with torch.no_grad():
+            teacher = self.model_averager.averaged_model
+            teacher.eval()
+            full_target = teacher.encode_night(batch)
+            raw_sigma = teacher_sigma(full_target, batch["length"])
+            sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)[night, None]
+            target = full_target[night[:, None], views["target_pos"]]
+
+        hidden = self.model.encode_views(batch)
+        prediction = self.model.predictor(
+            hidden, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"]
+        )
+        target_mask = torch.arange(target.shape[1], device=target.device) < views["target_len"][:, None]
+        beta = prediction_cfg.smooth_l1_beta
+        pred_loss = latent_prediction_loss(prediction, target, sigma, target_mask, beta)
+
+        visible_mask = torch.arange(hidden.shape[1], device=hidden.device) < views["visible_len"][:, None]
+        # The projection head uses BatchNorm. Only real tokens contribute to its statistics.
+        projected = self.model.proj_head(hidden[visible_mask])
+        z = projected.new_zeros((*visible_mask.shape, projected.shape[-1]))
+        z[visible_mask] = projected
+        generator = None
+        if prefix == "val":
+            generator = torch.Generator().manual_seed((self.val_seed + batch_idx) % (2**64))
+        sample = sample_contrastive_pairs(
+            views["visible_pos"],
+            views["visible_len"],
+            night,
+            views["is_crop"],
+            anchors_per_night=contrastive_cfg.anchors_per_night,
+            within_night_negatives=contrastive_cfg.within_night_negatives,
+            cross_night_negatives=contrastive_cfg.cross_night_negatives,
+            guard_band_tokens=contrastive_cfg.guard_band_tokens,
+            generator=generator,
+        )
+        contrastive_loss, contrastive_acc = token_info_nce(z, sample, contrastive_cfg.temperature)
+        total_loss = prediction_cfg.weight * pred_loss + contrastive_cfg.weight * contrastive_loss
+        metrics = {
+            "loss": total_loss.detach(),
+            "pred_loss": pred_loss.detach(),
+            "contrastive_loss": contrastive_loss.detach(),
+            "contrastive_acc": contrastive_acc.detach(),
+            "teacher_sigma_mean": raw_sigma.mean(),
+            "teacher_sigma_floor_frac": (raw_sigma < prediction_cfg.sigma_floor).float().mean(),
+        }
+        with torch.no_grad():
+            persistence = full_target[night, views["crop_end"] - 1][:, None].expand_as(target)
+            for k in self.horizons:
+                mask = target_mask & (views["target_horizon"] == k)
+                pred = latent_prediction_loss(prediction, target, sigma, mask, beta)
+                persist = latent_prediction_loss(persistence, target, sigma, mask, beta)
+                has_target = mask.any()
+                metrics[f"pred_loss_h{k}"] = pred.masked_fill(~has_target, float("nan"))
+                metrics[f"persist_loss_h{k}"] = persist.masked_fill(~has_target, float("nan"))
+                if prefix == "train":
+                    metrics[f"pred_skill_h{k}"] = _prediction_skill(pred, persist).masked_fill(
+                        ~has_target, float("nan")
+                    )
+        return total_loss, {f"{prefix}_{key}": value for key, value in metrics.items()}
+
+    def training_step(self, batch, batch_idx):
+        loss, metrics = self.shared_step(batch, batch_idx, "train")
+        self.log_dict(metrics, on_step=True, on_epoch=False, batch_size=len(batch["length"]))
+        return loss
+
+    def on_validation_epoch_start(self):
+        self._val_horizon_totals = torch.zeros(len(self.horizons), 3, device=self.device, dtype=torch.float64)
+
+    def validation_step(self, batch, batch_idx):
+        loss, metrics = self.shared_step(batch, batch_idx, "val")
+        for i, k in enumerate(self.horizons):
+            count = (batch["views"]["target_horizon"] == k).sum()
+            pred = metrics.pop(f"val_pred_loss_h{k}").double()
+            persist = metrics.pop(f"val_persist_loss_h{k}").double()
+            if count > 0:
+                self._val_horizon_totals[i] += torch.stack((pred * count, persist * count, count))
+        self.log_dict(metrics, on_step=False, on_epoch=True, sync_dist=True, batch_size=len(batch["length"]))
+        return loss
+
+    def on_validation_epoch_end(self):
+        totals = self._val_horizon_totals
+        if is_torch_distributed_ready():
+            torch.distributed.all_reduce(totals)
+        pred_sum, persist_sum, count = totals.unbind(dim=1)
+        pred = pred_sum / count
+        persist = persist_sum / count
+        skill = _prediction_skill(pred, persist)
+        metrics = {"val_pred_skill": skill[count > 0].mean()}
+        for i, k in enumerate(self.horizons):
+            metrics[f"val_pred_loss_h{k}"] = pred[i]
+            metrics[f"val_persist_loss_h{k}"] = persist[i]
+            metrics[f"val_pred_skill_h{k}"] = skill[i]
+        self.log_dict(metrics)
+
+    def configure_optimizers(self):
+        decay, no_decay = [], []
+        for name, param in self.model.named_parameters():
+            if param.requires_grad:
+                if param.ndim >= 2 and "norm" not in name.lower() and "bias" not in name.lower():
+                    decay.append(param)
+                else:
+                    no_decay.append(param)
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": decay, "weight_decay": self.args.weight_decay},
+                {"params": no_decay, "weight_decay": 0.0},
+            ],
+            lr=self.args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+        )
+        scheduler = build_warmup_cosine_scheduler(
+            optimizer,
+            total_steps=self.trainer.estimated_stepping_batches,
+            warmup_steps=getattr(self.args, "warmup_steps", None),
+            decay_floor=getattr(self.args, "lr_decay_floor", 0.1),
+            decay_shape=getattr(self.args, "lr_decay_shape", "cosine"),
+        )
+        return [optimizer], [{"scheduler": scheduler, "interval": "step"}]
