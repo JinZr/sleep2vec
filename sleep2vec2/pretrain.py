@@ -25,6 +25,7 @@ from sleep2vec2.checkpoints import load_pretrain_init_weights
 from sleep2vec2.common import apply_data_backend_args, apply_model_config_args, persist_run_config_and_args
 from sleep2vec2.config import load_pretrain_config
 from sleep2vec2.data.samplers import handles_distributed_sharding
+from sleep2vec2.distributed import is_rank_zero_process
 from sleep2vec2.sleep2vec_modelling import Sleep2vecPretraining
 from sleep2vec2.utils import get_pretrain_dataloader
 
@@ -46,16 +47,6 @@ def sleep2vec_pretrain(args):
     apply_model_config_args(args, model_config, set_backbone_arch=True)
     apply_data_backend_args(args, config_bundle.data, preset_attr="pretrain_preset_path")
 
-    # get data loaders
-    train_loader, val_loader = get_pretrain_dataloader(args)
-    # Disable Lightning's distributed sampler injection only when our custom
-    # batch sampler already shards across ranks.
-    train_batch_sampler = getattr(train_loader, "batch_sampler", None)
-    val_batch_sampler = getattr(val_loader, "batch_sampler", None)
-    use_distributed_sampler = not handles_distributed_sharding(
-        train_batch_sampler
-    ) and not handles_distributed_sharding(val_batch_sampler)
-
     # ========= 目录与 logger =========
     if args.ckpt_path is not None and os.path.isfile(args.ckpt_path):  # NEW
         # 1. 用旧目录继续
@@ -73,6 +64,15 @@ def sleep2vec_pretrain(args):
         exp_bits.append("unsupervised")
         run_name = "-".join(filter(None, exp_bits))
         save_path = f"log-pretrain/{run_name}/checkpoints"
+        # Run directories are single-use: refuse to write into a previous run before any expensive work.
+        # Only rank zero checks, because spawned DDP ranks re-enter after rank zero has populated it; files
+        # (not directories) are checked because concurrently launched ranks may already have run makedirs.
+        run_dir = Path(save_path).parent
+        if is_rank_zero_process() and any(path.is_file() for path in run_dir.rglob("*")):
+            raise FileExistsError(
+                f"Pretraining run directory {run_dir} already contains files. Resume it with --ckpt-path, "
+                "or choose a new run name (--version-name / --exp-info)."
+            )
         os.makedirs(save_path, exist_ok=True)
         wandb_id = None  # 让 wandb 自动分配
         args.ckpt_path = None  # 防止误传
@@ -80,6 +80,16 @@ def sleep2vec_pretrain(args):
     # Always stash the YAML used for this run alongside checkpoints.
     exp_dir = Path(save_path).parent
     persist_run_config_and_args(args, exp_dir)
+
+    # get data loaders
+    train_loader, val_loader = get_pretrain_dataloader(args)
+    # Disable Lightning's distributed sampler injection only when our custom
+    # batch sampler already shards across ranks.
+    train_batch_sampler = getattr(train_loader, "batch_sampler", None)
+    val_batch_sampler = getattr(val_loader, "batch_sampler", None)
+    use_distributed_sampler = not handles_distributed_sharding(
+        train_batch_sampler
+    ) and not handles_distributed_sharding(val_batch_sampler)
 
     model = Sleep2vecPretraining(args, model_config, loss_config, averaging_config=averaging_config)
     if args.pretrained_backbone_path and args.ckpt_path is None:
