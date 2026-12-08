@@ -2,29 +2,23 @@ import argparse
 import logging
 from pathlib import Path
 
+import pytorch_lightning as pl
+from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
+from pytorch_lightning.loggers import CSVLogger, WandbLogger
+from pytorch_lightning.strategies import DDPStrategy, DeepSpeedStrategy
+import torch
+import wandb
+
 from sleep2world.checkpoints import load_pretrain_init_weights
 from sleep2world.common import apply_model_config_args, persist_run_config_and_args
 from sleep2world.config import load_pretrain_config
 from sleep2world.data.loaders import build_pretrain_dataloaders
-
-
-def _optional_path(value):
-    return None if value.lower() in {"null", "none"} else Path(value)
+from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
 
 def sleep2world_pretrain(args):
-    import pytorch_lightning as pl
-    from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
-    from pytorch_lightning.loggers import CSVLogger, WandbLogger
-    from pytorch_lightning.strategies import DDPStrategy, DeepSpeedStrategy
-    import torch
-
-    from sleep2world.sleep2world_modelling import Sleep2worldPretraining
-
     config = load_pretrain_config(args.config)
     apply_model_config_args(args, config.model, set_backbone_arch=True)
-    if args.pretrain_data_index is None and args.pretrain_preset_path is None:
-        args.pretrain_data_index = Path("index/hsp_psg_pretrain.csv")
 
     pl.seed_everything(12345)
     torch.set_float32_matmul_precision("high")
@@ -104,6 +98,8 @@ def sleep2world_pretrain(args):
 
 
 if __name__ == "__main__":
+    wandb.login()
+
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--config",
@@ -161,17 +157,18 @@ if __name__ == "__main__":
         help="version name used for logging and checkpoint directory",
     )
     parser.add_argument("--patience", type=int, default=20, help="early stopping patience in epochs")
-    source = parser.add_mutually_exclusive_group()
+    source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument(
         "--pretrain-data-index",
         type=Path,
-        help="Whole-night CSV index (default when no preset is supplied: index/hsp_psg_pretrain.csv)",
+        metavar="PATH",
+        help="Whole-night CSV index.",
     )
     source.add_argument(
         "--pretrain-preset-path",
-        type=_optional_path,
-        default=None,
-        help="Whole-night preset pickle; use null/none to disable",
+        type=Path,
+        metavar="PATH",
+        help="Whole-night preset pickle.",
     )
     parser.add_argument(
         "--exp-info",
