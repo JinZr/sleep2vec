@@ -81,10 +81,16 @@ def _infer_slurm_recipe(tmp_path: Path, *, variant: str, task: str, runtime_comm
     workdir.mkdir()
     preset_input = {}
     if variant == "sleep2world":
-        config = REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml"
+        config_values = yaml.safe_load(
+            (REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml").read_text()
+        )
         preset_path = inputs_dir / "nights.pickle"
         preset_path.write_bytes(b"preset")
-        preset_input["inference_preset_path"] = str(preset_path)
+        config_values["data"]["finetune_preset_path"] = str(preset_path)
+        config = write_yaml(inputs_dir / "config.yaml", config_values)
+        override = inputs_dir / "external-nights.pickle"
+        override.write_bytes(b"external preset")
+        preset_input["inference_preset_path"] = str(override)
         label = "ahi"
     elif variant == "sex_age_baseline":
         index = inputs_dir / "index.csv"

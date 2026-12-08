@@ -586,17 +586,7 @@ def path_issues(
         preset_field, preset_path = _effective_preset_path(
             task, recipe, config_summary, preset_path_recipe_field, uses_finetune_config=uses_finetune_config
         )
-        index_path = data.get("finetune_data_index")
-        if recipe.get("variant") == "sleep2world" and preset_field == "finetune_preset_path" and index_path:
-            issues.append(
-                DecisionIssue(
-                    DecisionStatus.FAIL,
-                    "data_input",
-                    "Specify exactly one of data.finetune_data_index and data.finetune_preset_path.",
-                    evidence={"finetune_data_index": index_path, "finetune_preset_path": preset_path},
-                )
-            )
-        elif preset_path not in (None, ""):
+        if preset_path not in (None, ""):
             issue = validate_input_path(
                 recipe,
                 preset_field,
@@ -606,20 +596,12 @@ def path_issues(
             )
             if issue is not None:
                 issues.append(issue)
-        elif index_path:
-            issue = validate_input_path(recipe, "finetune_data_index", index_path, configured=True, require_file=True)
-            if issue is not None:
-                issues.append(issue)
-        elif recipe.get("variant") == "sleep2world" and task == "infer":
-            issues.append(
-                DecisionIssue(
-                    DecisionStatus.NEEDS_USER_INPUT,
-                    "data_input",
-                    "Whole-night inference requires an index or preset.",
-                    "Which index or whole-night preset should this evaluation use?",
-                    {"config": data},
-                )
-            )
+        else:
+            value = data.get("finetune_data_index")
+            if value:
+                issue = validate_input_path(recipe, "finetune_data_index", value, configured=True, require_file=True)
+                if issue is not None:
+                    issues.append(issue)
     if validates_dataset_paths and config_summary and config_summary.get("data_backend") == "kaldi":
         data = _config_data(config_summary)
         preset_field, preset_path = _effective_preset_path(

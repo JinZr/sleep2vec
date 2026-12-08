@@ -388,11 +388,6 @@ def hparam_yaml_override_issues(recipe: dict, *, config_bytes: bytes) -> list[De
                     data.get("input_channels"),
                     "data.input_channels",
                 )
-                if bool(data.get("finetune_data_index")) == bool(data.get("finetune_preset_path")):
-                    raise ValueError(
-                        f"hparam candidate {combo} requires exactly one of "
-                        "data.finetune_data_index and data.finetune_preset_path."
-                    )
             for field, (decision_value, config_value, config_field) in config_contract.items():
                 if decision_value not in (None, "") and decision_value != config_value:
                     return [

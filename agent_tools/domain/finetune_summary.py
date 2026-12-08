@@ -6,7 +6,6 @@ shape-specific family claims.
 
 from __future__ import annotations
 
-from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -117,12 +116,18 @@ def finetune_summary_body(
     blocking_issues: list[str] = []
 
     if sleep2world_finetune:
-        config_module = import_module("sleep2world.config")
-        try:
-            data_channel_names = config_module.load_finetune_config(resolved).data.input_channels
-        except (TypeError, ValueError) as exc:
-            blocking_issues.append(str(exc))
-            data_channel_names = []
+        input_channels = data_block.get("input_channels")
+        data_channel_names = []
+        if "input_channels" not in data_block:
+            blocking_issues.append("data.input_channels is missing; the sleep2world config loader requires it.")
+        elif (
+            isinstance(input_channels, list)
+            and input_channels
+            and all(isinstance(name, str) and name in model_channel_names for name in input_channels)
+        ):
+            data_channel_names = input_channels
+        else:
+            blocking_issues.append("data.input_channels must be a non-empty list of sensor names from model.channels.")
     elif data_channel_names and model_channel_names and list(data_channel_names) != model_channel_names:
         blocking_issues.append("data.data_channel_names differs from model.channels.")
     if backend == "kaldi":
@@ -133,15 +138,19 @@ def finetune_summary_body(
         if data_block.get("finetune_preset_path"):
             blocking_issues.append("data.backend=kaldi does not support data.finetune_preset_path.")
     if (
-        not sleep2world_finetune
-        and backend == "npz"
+        backend == "npz"
         and is_finetune
         and not data_block.get("finetune_data_index")
         and not data_block.get("finetune_preset_path")
     ):
         blocking_issues.append("data.backend=npz but both finetune_data_index and finetune_preset_path are missing.")
+    if sleep2world_finetune and data_block.get("finetune_data_index") and data_block.get("finetune_preset_path"):
+        blocking_issues.append(
+            "sleep2world requires exactly one of data.finetune_data_index and data.finetune_preset_path."
+        )
     if is_finetune and not isinstance(finetune.get("tuning"), dict):
-        # The tuning policy must be explicit before publishing a plan.
+        # Every variant loader requires this block, and agent_tools cannot call those loaders
+        # (enforced forks). Without the check, `plan` emits a command that dies at config load.
         blocking_issues.append("finetune.tuning is missing; the config loader requires it.")
     elif is_finetune and not (type(tuning.get("preset")) is str and tuning["preset"]):
         # A block that names no preset states no policy, so it is the same gap as an absent

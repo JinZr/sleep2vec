@@ -302,7 +302,7 @@ def test_variant_controls_generated_finetune_module(tmp_path: Path, variant: str
 
 def test_sleep2world_consults_sensor_subset_and_detects_config_conflict(tmp_path: Path):
     recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
-    config = _use_sleep2world_ahi_config(tmp_path)
+    _use_sleep2world_ahi_config(tmp_path)
     _, summary, report = plans.evaluate_recipe(recipe)
     decision = report.decisions["required_channels"]
     assert decision.value == ["ppg"] and decision.source == "explicit_config"
@@ -328,10 +328,28 @@ def test_sleep2world_consults_sensor_subset_and_detects_config_conflict(tmp_path
     assert report.exit_code == 1
     assert any(issue.field == "variant" and "requires variant=sleep2world" in issue.message for issue in report.issues)
 
-    invalid = yaml.safe_load(config.read_text())
-    invalid["model"]["head"]["channel_agg"] = {"name": "mean"}
-    write_yaml(config, invalid)
-    assert "Unknown key model.head.channel_agg." in configs.config_summary(config)["blocking_issues"]
+
+@pytest.mark.parametrize("input_channels", [None, "ppg", [], [7], ["ppg", "unknown"]])
+def test_sleep2world_summary_blocks_invalid_input_channels(tmp_path: Path, input_channels, monkeypatch):
+    config = _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(config.read_text())
+    payload["data"]["input_channels"] = input_channels
+    write_yaml(config, payload)
+    monkeypatch.setitem(sys.modules, "sleep2world.config", None)
+
+    assert any("data.input_channels" in issue for issue in configs.config_summary(config)["blocking_issues"])
+
+
+def test_sleep2world_recipe_variant_requires_input_channels_when_the_marker_is_absent(tmp_path: Path):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    config = _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(config.read_text())
+    del payload["data"]["input_channels"]
+    write_yaml(config, payload)
+
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert "data.input_channels is missing; the sleep2world config loader requires it." in summary["blocking_issues"]
+    assert report.blocking_issues()
 
 
 def test_sleep2world_hparam_cannot_change_consulted_input_channels(tmp_path: Path):
@@ -351,18 +369,28 @@ def test_sleep2world_hparam_cannot_change_consulted_input_channels(tmp_path: Pat
     assert not (output_dir / "plan.json").exists()
 
 
-def test_sleep2world_finetune_requires_exactly_one_night_source(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("both_set", "blocker"),
+    [
+        (False, "data.backend=npz but both finetune_data_index and finetune_preset_path are missing."),
+        (True, "sleep2world requires exactly one of data.finetune_data_index and data.finetune_preset_path."),
+    ],
+)
+def test_sleep2world_finetune_requires_exactly_one_night_source(tmp_path: Path, both_set: bool, blocker: str):
     recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
     config = _use_sleep2world_ahi_config(tmp_path)
-    preset_path = tmp_path / "nights.pickle"
-    preset_path.write_bytes(b"preset")
     payload = yaml.safe_load(config.read_text())
-    payload["data"]["finetune_preset_path"] = str(preset_path)
+    if both_set:
+        preset_path = tmp_path / "nights.pickle"
+        preset_path.write_bytes(b"preset")
+        payload["data"]["finetune_preset_path"] = str(preset_path)
+    else:
+        payload["data"]["finetune_data_index"] = None
     write_yaml(config, payload)
 
-    _, _, report = plans.evaluate_recipe(recipe)
-    assert report.exit_code == 1
-    assert any(issue.field == "data_input" for issue in report.blocking_issues())
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert blocker in summary["blocking_issues"]
+    assert any(issue.field == "config" and issue.message == blocker for issue in report.blocking_issues())
 
 
 @pytest.mark.parametrize("misleading_dir", ["sleep2vec2", "sleep2world", "sex_age_baseline"])
