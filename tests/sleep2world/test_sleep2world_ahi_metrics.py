@@ -2,12 +2,14 @@ from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from torch.nn import functional as F
 import yaml
 
 from sleep2world.common import apply_finetune_config
+from sleep2world.metrics import ahi as ahi_module
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
 
@@ -127,3 +129,67 @@ def test_validation_threshold_persists_and_scores_test_without_search(module, ni
     assert metrics["test_ahi_opt_threshold"] == 0.7
     assert metrics["test_ahi_mae"] == pytest.approx(0.5)
     assert all(row["pred_ahi"] == 0 and row["ahi_threshold"] == 0.7 for row in module.prediction_rows)
+
+
+def test_ahi_events_do_not_merge_across_unscored_gap():
+    # Two scored stretches (seconds 0-19 and 40-59) around an unscored gap; each holds one 12 s event.
+    second_valid_mask = np.zeros(60, dtype=np.bool_)
+    second_valid_mask[:20] = True
+    second_valid_mask[40:] = True
+    truth = np.zeros(40, dtype=np.int64)
+    truth[8:32] = 1  # Compressed view: seconds 8-19 and 40-51 look like one 24 s event.
+    score = np.where(truth == 1, 0.9, 0.05).astype(np.float32)
+    tst_hours = 4.0
+    record = {
+        "path": "rec_a.npz",
+        "token_start": 0,
+        "truth": truth,
+        "score": score,
+        "true_ahi": np.float32(2 / tst_hours),
+        "tst_hours": np.float32(tst_hours),
+        "stage5": np.array([2, 2], dtype=np.int64),
+        "second_valid_mask": second_valid_mask,
+    }
+
+    prepared = ahi_module._prepare_ahi_record(record)
+    assert prepared.gt_segments == [[8, 19], [40, 51]]
+    assert not prepared.sleep_mask[20:40].any()
+
+    metrics, threshold = ahi_module.compute_ahi_event_metrics([record], threshold=0.5)
+
+    assert threshold == 0.5
+    assert metrics["ahi_event_precision"] == 1.0
+    assert metrics["ahi_event_recall"] == 1.0
+    # Two predicted runs over four hours match the scalar AHI; a merged run would halve the prediction.
+    assert metrics["ahi_mae"] == pytest.approx(0.0)
+
+
+def test_merge_intervals_never_bridges_unscored_seconds():
+    scored_mask = np.ones(20, dtype=np.bool_)
+    scored_mask[4:6] = False
+    # A two-second unscored gap stays a boundary; a two-second scored gap is still bridged.
+    assert ahi_module.merge_intervals([[0, 3], [6, 10]], scored_mask=scored_mask) == [[0, 3], [6, 10]]
+    assert ahi_module.merge_intervals([[10, 12], [15, 18]], scored_mask=scored_mask) == [[10, 18]]
+
+
+def test_ahi_short_unscored_gap_does_not_create_qualifying_event():
+    # Positives at seconds 0-3 and 6-10 around unscored seconds 4-5: merging would yield an 11 s event.
+    second_valid_mask = np.ones(30, dtype=np.bool_)
+    second_valid_mask[4:6] = False
+    full_truth = np.zeros(30, dtype=np.int64)
+    full_truth[0:4] = 1
+    full_truth[6:11] = 1
+    truth = full_truth[second_valid_mask]
+    record = {
+        "truth": truth,
+        "score": np.where(truth == 1, 0.9, 0.05).astype(np.float32),
+        "true_ahi": np.float32(0.0),
+        "tst_hours": np.float32(4.0),
+        "stage5": np.array([2], dtype=np.int64),
+        "second_valid_mask": second_valid_mask,
+    }
+
+    prepared = ahi_module._prepare_ahi_record(record)
+    assert prepared.gt_segments == []
+    (tp, fp, fn), _, _ = ahi_module._evaluate_prepared_ahi_record(prepared, threshold=0.5)
+    assert (tp, fp, fn) == (0, 0, 0)
