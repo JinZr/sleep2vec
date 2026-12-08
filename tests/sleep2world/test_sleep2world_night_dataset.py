@@ -10,6 +10,7 @@ from torch.utils.data import RandomSampler, SequentialSampler
 
 from sleep2vec2.data.default_dataset import SampleIndex as ForeignSampleIndex
 from sleep2world.config import load_pretrain_config
+from sleep2world.data.collate import collate_nights
 from sleep2world.data.loaders import build_pretrain_dataloaders
 from sleep2world.data.night_dataset import NightDataset, SampleIndex
 
@@ -100,22 +101,33 @@ def test_loaders_collate_mixed_nights(night_index):
     assert sorted(batch["length"].tolist()) == [3, 5]
     expected = {sample["id"]: sample for sample in train.dataset}
     assert set(batch["id"]) == expected.keys()
-    for i, sample_id in enumerate(batch["id"]):
-        sample = expected[sample_id]
-        for c, name in enumerate(DATA_ARGS["channel_names"]):
-            length = sample["length"]
-            present = name in sample["tokens"]
-            assert batch["length"][i] == length
-            assert batch["available_channel_mask"][i, c].item() == present
-            tokens = batch["tokens"][name]
-            assert tokens.shape == (2, 5, DATA_ARGS["channel_input_dims"][name])
-            if present:
-                torch.testing.assert_close(tokens[i, :length], sample["tokens"][name])
-            assert not tokens[i, length if present else 0 :].any()
+    samples = [expected[sample_id] for sample_id in batch["id"]]
+    assert batch["length"].tolist() == [sample["length"] for sample in samples]
+    assert list(batch["tokens"]) == DATA_ARGS["channel_names"]
+    for c, name in enumerate(DATA_ARGS["channel_names"]):
+        assert batch["available_channel_mask"][:, c].tolist() == [name in sample["tokens"] for sample in samples]
+        assert torch.equal(
+            batch["tokens"][name], torch.cat([sample["tokens"][name] for sample in samples if name in sample["tokens"]])
+        )
     heldout = next(iter(val))
+    assert list(heldout["tokens"]) == ["breath"]
     assert heldout["available_channel_mask"].tolist() == [[False, True]]
     assert heldout["length"].tolist() == [4]
     assert heldout["views"]["night"].tolist() == [0] * (1 + views_cfg.num_crops)
+
+
+def test_collate_casts_each_present_channel_to_float32():
+    first = torch.tensor([[100_001], [100_003]], dtype=torch.int64)
+    second = torch.tensor([[0.125]], dtype=torch.float16)
+    samples = [
+        {"id": i, "length": len(signal), "tokens": {"ecg": signal}, "labels": torch.tensor(i), "metadata": {"path": i}}
+        for i, signal in enumerate((first, second))
+    ]
+    batch = collate_nights(samples, ["breath", "ecg"])
+    assert list(batch) == ["id", "length", "tokens", "available_channel_mask", "labels", "path", "source"]
+    assert list(batch["tokens"]) == ["ecg"]
+    assert batch["tokens"]["ecg"].dtype == torch.float32
+    assert torch.equal(batch["tokens"]["ecg"], torch.cat((first.float(), second.float())))
 
 
 def test_persistent_workers_redraw_training_views_and_repeat_validation_views(tmp_path):

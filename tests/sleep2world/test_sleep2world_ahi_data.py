@@ -75,11 +75,13 @@ def test_ahi_batch_uses_event_frames_stages_and_npz_scalars(tmp_path, caplog, fr
     assert dataset[0]["metadata"]["ahi"] == 0.0
     assert dataset[1]["metadata"]["tst"] == 2.0
 
-    batch = collate_nights(list(dataset), ["ppg", "ecg"], {"ppg": 2, "ecg": 1})
+    samples = list(dataset)
+    batch = collate_nights(samples, ["ppg", "ecg"])
     assert batch["length"].tolist() == [4, 2]
     assert batch["path"] == [row["path"] for row in rows[:2]]
     assert batch["source"] == ["clinic", "clinic"]
-    assert set(batch["tokens"]) == {"ppg", "ecg"}
+    assert list(batch["tokens"]) == ["ppg"]
+    assert torch.equal(batch["tokens"]["ppg"], torch.cat([sample["tokens"]["ppg"] for sample in samples]))
     assert batch["available_channel_mask"].tolist() == [[True, False]] * 2
     expected = torch.full((2, 4, 30), -1.0)
     expected[0] = torch.from_numpy(signals["first"][1]).reshape(4, 30)

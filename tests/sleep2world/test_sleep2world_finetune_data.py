@@ -81,9 +81,9 @@ def test_labelled_nights_trim_remap_and_batch(tmp_path, use_preset):
     assert batch["length"].tolist() == [5, 3]
     torch.testing.assert_close(batch["labels"], torch.tensor([[0, 1, 1, 2, 3], [3, -1, 1, -1, -1]]))
     assert batch["available_channel_mask"].tolist() == [[True, True, False]] * 2
-    assert set(batch["tokens"]) == set(CHANNELS["channel_names"])
-    assert not batch["tokens"]["ecg"].any()
-    assert not batch["tokens"]["ppg"][1, 3:].any()
+    assert list(batch["tokens"]) == CHANNELS["input_channels"]
+    for name in CHANNELS["input_channels"]:
+        assert torch.equal(batch["tokens"][name], torch.cat([sample["tokens"][name] for sample in val.dataset]))
     assert "views" not in batch
 
 
@@ -133,7 +133,7 @@ def test_binary_csv_column_uses_numeric_labels(tmp_path):
             np.savez(path, pulse=np.arange(4), accel=np.arange(2))
             writer.writerow([path, "train", 60, value])
     dataset = NightDataset(**CHANNELS, split="train", index=index, label_name="condition", is_classification=True)
-    batch = collate_nights(list(dataset), CHANNELS["channel_names"], CHANNELS["channel_input_dims"])
+    batch = collate_nights(list(dataset), CHANNELS["channel_names"])
     torch.testing.assert_close(batch["labels"], torch.tensor([1, 0]))
     assert batch["source"] == [str(index), str(index)]
 

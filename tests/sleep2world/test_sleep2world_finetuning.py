@@ -66,7 +66,7 @@ def _batch(labels, input_channels=("heartbeat", "breath")):
         }
         for i, (length, target) in enumerate(zip((3, 2), labels))
     ]
-    return collate_nights(samples, ["heartbeat", "breath"], {"heartbeat": 4, "breath": 4})
+    return collate_nights(samples, ["heartbeat", "breath"])
 
 
 @pytest.mark.parametrize(
@@ -237,21 +237,15 @@ def test_strict_resume_uses_current_yaml_class_weights(tmp_path, weighted_resume
         torch.testing.assert_close(resumed.training_step(batch, 0), expected)
 
 
-def test_absent_trainable_tokenizer_gets_no_gradient_and_masked_values_do_not_affect_gradients(tmp_path):
+def test_absent_trainable_tokenizer_is_skipped_and_gets_no_gradient(tmp_path):
     args, bundle = _module_inputs(tmp_path, "age", input_channels=["heartbeat"])
     bundle.finetune.tuning.groups["tokenizers"].train = True
     module = Sleep2worldFinetuning(args, bundle).eval()
     batch = _batch([torch.tensor(40.0), torch.tensor(50.0)], input_channels=args.input_channels)
     tokenizers = module.model.backbone.tokenizer_mapping
-    with patch.object(module, "log"):
-        loss = module.training_step(batch, 0)
-        loss.backward()
-        assert all(p.requires_grad and p.grad is None for p in tokenizers["breath"].parameters())
-        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in tokenizers["heartbeat"].parameters())
-        grads = [p.grad for p in module.model.parameters()]
-        module.zero_grad(set_to_none=True)
-        batch["tokens"]["breath"] = torch.randn_like(batch["tokens"]["breath"])
-        changed = module.training_step(batch, 0)
-        torch.testing.assert_close(changed, loss, rtol=0, atol=0)
-        changed.backward()
-    torch.testing.assert_close([p.grad for p in module.model.parameters()], grads, rtol=0, atol=0)
+    assert "breath" not in batch["tokens"]
+    with patch.object(module, "log"), patch.object(tokenizers["breath"], "forward") as absent:
+        module.training_step(batch, 0).backward()
+        absent.assert_not_called()
+    assert all(p.requires_grad and p.grad is None for p in tokenizers["breath"].parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in tokenizers["heartbeat"].parameters())

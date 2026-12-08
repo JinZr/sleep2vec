@@ -24,13 +24,18 @@ class Sleep2worldEncoder(nn.Module):
         self.encoder, hidden_size = build_encoder_factory(backbone_config).build()
         self.embedding_projection = nn.Linear(feature_dim, hidden_size)
 
-    def _tokenize(self, tokens, channel_mask, time_mask):
+    def _tokenize(self, batch, time_mask):
+        channel_mask = batch["available_channel_mask"]
+        counts = batch["length"][:, None] * channel_mask
+        starts = counts.cumsum(dim=0) - counts
         by_channel = {}
         for i, (name, tokenizer) in enumerate(self.tokenizer_mapping.items()):
             nights, times = (channel_mask[:, i, None] & time_mask).nonzero(as_tuple=True)
             if nights.numel() == 0:
                 continue
-            encoded = tokenizer(tokens[name][nights, times].unsqueeze(0)).squeeze(0)
+            # Each channel concatenates only the nights that have it, in batch order.
+            raw = batch["tokens"][name][starts[nights, i] + times]
+            encoded = tokenizer(raw.unsqueeze(0)).squeeze(0)
             dense = encoded.new_zeros((*time_mask.shape, encoded.size(-1)))
             dense[nights, times] = encoded
             by_channel[name] = dense
@@ -48,15 +53,12 @@ class Sleep2worldEncoder(nn.Module):
             attention_mask=attention_mask,
         ).last_hidden_state
 
-    def encode(self, tokens, channel_mask, position_ids, attention_mask):
-        channel_tokens = self._tokenize(tokens, channel_mask, attention_mask)
-        return self._fuse_and_encode(channel_tokens, channel_mask, position_ids, attention_mask)
-
     def encode_night(self, batch):
         length = batch["length"]
-        width = next(iter(batch["tokens"].values())).size(1)
-        positions = torch.arange(width, device=length.device).expand(len(length), -1)
-        return self.encode(batch["tokens"], batch["available_channel_mask"], positions, positions < length[:, None])
+        positions = torch.arange(int(length.max()), device=length.device).expand(len(length), -1)
+        attention_mask = positions < length[:, None]
+        channel_tokens = self._tokenize(batch, attention_mask)
+        return self._fuse_and_encode(channel_tokens, batch["available_channel_mask"], positions, attention_mask)
 
 
 class Sleep2worldPretrainModel(Sleep2worldEncoder):
@@ -77,9 +79,10 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
         attention_mask = torch.arange(positions.size(1), device=positions.device) < views["visible_len"][:, None]
         rows, slots = attention_mask.nonzero(as_tuple=True)
         night = views["night"]
-        time_mask = attention_mask.new_zeros(next(iter(batch["tokens"].values())).shape[:2])
+        length = batch["length"]
+        time_mask = attention_mask.new_zeros((len(length), int(length.max())))
         time_mask[night[rows], positions[rows, slots]] = True
-        channel_tokens = self._tokenize(batch["tokens"], batch["available_channel_mask"], time_mask)
+        channel_tokens = self._tokenize(batch, time_mask)
         hidden = None
         for rows, pos, _ in _view_groups(views):
             width = pos.size(1)

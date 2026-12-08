@@ -4,23 +4,19 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 
-def collate_nights(
-    samples, channel_names, channel_input_dims, view_generator=None, *, deterministic: bool = False
-) -> dict:
+def collate_nights(samples, channel_names, view_generator=None, *, deterministic: bool = False) -> dict:
     ids = [sample["id"] for sample in samples]
     length = torch.tensor([sample["length"] for sample in samples], dtype=torch.long)
-    batch_size = len(samples)
-    max_length = int(length.max())
-    tokens = {
-        name: torch.zeros(batch_size, max_length, channel_input_dims[name], dtype=torch.float32)
-        for name in channel_names
-    }
-    available = torch.zeros(batch_size, len(channel_names), dtype=torch.bool)
-    for row, sample in enumerate(samples):
-        for col, name in enumerate(channel_names):
+    tokens = {}
+    available = torch.zeros(len(samples), len(channel_names), dtype=torch.bool)
+    for col, name in enumerate(channel_names):
+        parts = []
+        for row, sample in enumerate(samples):
             if name in sample["tokens"]:
-                tokens[name][row, : sample["length"]] = sample["tokens"][name]
+                parts.append(sample["tokens"][name].to(torch.float32))
                 available[row, col] = True
+        if parts:
+            tokens[name] = torch.cat(parts)
     batch = {
         "id": ids,
         "length": length,

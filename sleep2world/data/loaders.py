@@ -40,7 +40,6 @@ def build_pretrain_dataloaders(
     collate = partial(
         collate_nights,
         channel_names=channel_names,
-        channel_input_dims=channel_input_dims,
         view_generator=ViewGenerator(views_cfg, channel_names),
     )
     train_loader = DataLoader(
@@ -108,7 +107,7 @@ def build_finetune_loader(
         pin_memory=torch.cuda.is_available(),
         persistent_workers=num_workers > 0,
         worker_init_fn=_seed_worker,
-        collate_fn=partial(collate_nights, channel_names=channel_names, channel_input_dims=channel_input_dims),
+        collate_fn=partial(collate_nights, channel_names=channel_names),
     )
 
 

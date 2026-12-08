@@ -39,17 +39,19 @@ def test_downstream_predictions_use_only_input_channels_and_valid_tokens(models,
     _, config = models
     model = Sleep2worldDownstreamModel(config, output_dim=output_dim, is_seq=is_seq).eval()
     first, second = (ch.name for ch in config.channels)
+    dense = {name: torch.randn(2, 5, 4) for name in (first, second)}
+    length = torch.tensor([5, 2])
+    positions = torch.arange(5).expand(2, -1)
+    valid = positions < length[:, None]
     batch = {
-        "tokens": {name: torch.randn(2, 5, 4) for name in (first, second)},
+        "tokens": {second: dense[second][valid]},
         "available_channel_mask": torch.tensor([[False, True], [False, True]]),
-        "length": torch.tensor([5, 2]),
+        "length": length,
     }
     backbone = model.backbone
-    positions = torch.arange(5).expand(2, -1)
-    valid = positions < batch["length"][:, None]
     channel_mask = batch["available_channel_mask"]
     channel_tokens = [
-        tokenizer(batch["tokens"][name].masked_fill(~channel_mask[:, i, None, None], 0))
+        tokenizer(dense[name].masked_fill(~channel_mask[:, i, None, None], 0))
         for i, (name, tokenizer) in enumerate(backbone.tokenizer_mapping.items())
     ]
     fused = backbone.fusion(torch.stack(channel_tokens, dim=2), channel_mask)
@@ -65,15 +67,6 @@ def test_downstream_predictions_use_only_input_channels_and_valid_tokens(models,
     else:
         means = torch.stack([hidden[0].mean(dim=0), hidden[1, :2].mean(dim=0)])
         torch.testing.assert_close(result, model.head(means))
-
-    batch["tokens"][first] = torch.randn_like(batch["tokens"][first])
-    torch.testing.assert_close(model(batch), result, rtol=0, atol=0)
-    batch["tokens"][second][1, 2:] = torch.randn_like(batch["tokens"][second][1, 2:])
-    changed = model(batch)
-    if is_seq:
-        torch.testing.assert_close(changed[valid], result[valid], rtol=0, atol=0)
-    else:
-        torch.testing.assert_close(changed, result, rtol=0, atol=0)
 
 
 def test_pretraining_state_names_survive_encoder_split(models):

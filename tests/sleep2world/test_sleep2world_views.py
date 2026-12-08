@@ -95,15 +95,14 @@ def test_validation_views_follow_night_across_batches(views_cfg):
     generator = ViewGenerator(views_cfg, CHANNELS)
     night = {"id": "night-12", "length": 15, "tokens": {"ecg": torch.ones(15, 1), "ppg": torch.ones(15, 1)}}
     other = {"id": "night-33", "length": 60, "tokens": {"breath": torch.ones(60, 1)}}
-    dims = dict.fromkeys(CHANNELS, 1)
-    solo = collate_nights([night], CHANNELS, dims, generator, deterministic=True)["views"]
+    solo = collate_nights([night], CHANNELS, generator, deterministic=True)["views"]
     seed = views_cfg.val_seed + zlib.crc32(night["id"].encode())
     expected = generator.generate(
         torch.tensor([15]), torch.tensor([[True, True, False]]), [torch.Generator().manual_seed(seed)]
     )
     for key in expected:
         assert torch.equal(solo[key], expected[key])
-    mixed = collate_nights([other, night], CHANNELS, dims, generator, deterministic=True)["views"]
+    mixed = collate_nights([other, night], CHANNELS, generator, deterministic=True)["views"]
     v = 1 + views_cfg.num_crops
     for key in ("is_crop", "crop_start", "crop_end", "visible_len", "target_len", "channel_mask"):
         assert torch.equal(solo[key], mixed[key][v:])

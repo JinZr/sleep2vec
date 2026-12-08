@@ -13,11 +13,18 @@ from sleep2vec2.config import load_model_config
 from sleep2vec2.pretrain_model import Sleep2vecPretrainModel
 from sleep2world.averagings.ema import EmaModelAverager
 from sleep2world.checkpoints import load_pretrain_init_weights
-from sleep2world.config import ModelAveragingConfig, load_pretrain_config
+from sleep2world.config import (
+    FinetuneModelConfig,
+    HeadConfig,
+    ModelAveragingConfig,
+    TemporalAggConfig,
+    load_pretrain_config,
+)
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
+from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.modules.channel_fusion import ChannelSetFusion
-from sleep2world.pretrain_model import Sleep2worldPretrainModel
+from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
 
@@ -56,25 +63,29 @@ def bundle(tmp_path):
     return load_pretrain_config(path)
 
 
-def _batch(bundle, lengths=(11, 9), available=None):
-    names = [ch.name for ch in bundle.model.channels]
-    dims = {ch.name: ch.input_dim for ch in bundle.model.channels}
+def _samples(bundle, lengths=(11, 9), available=None):
     rng = torch.Generator().manual_seed(17)
-    samples = [
+    return [
         {
             "id": f"night-{i}",
             "length": length,
             "tokens": {
-                name: torch.randn(length, dims[name], generator=rng)
-                for name in names
-                if available is None or name in available[i]
+                ch.name: torch.randn(length, ch.input_dim, generator=rng)
+                for ch in bundle.model.channels
+                if available is None or ch.name in available[i]
             },
         }
         for i, length in enumerate(lengths)
     ]
+
+
+def _batch(bundle, samples=None):
+    names = [ch.name for ch in bundle.model.channels]
+    if samples is None:
+        samples = _samples(bundle)
     # Keep horizon 6 unobserved so the epoch aggregate exercises an empty horizon.
     views = ViewGenerator(replace(bundle.data.views, future_tokens=[2]), names)
-    return collate_nights(samples, names, dims, views, deterministic=True)
+    return collate_nights(samples, names, views, deterministic=True)
 
 
 @pytest.fixture
@@ -115,9 +126,10 @@ def test_encoder_and_predictor_ignore_hidden_times_channels_and_padding(bundle):
         return h[row, : views["visible_len"][row]], pred[row, : views["target_len"][row]]
 
     before = outputs()
+    hidden_times = torch.where(hidden)[0]
     for tokens in batch["tokens"].values():
-        tokens[0, hidden] += 100 * torch.arange(1, 5)
-    batch["tokens"]["heartbeat"][0] += 200 * torch.arange(1, 5)
+        tokens[hidden_times] += 100 * torch.arange(1, 5)
+    batch["tokens"]["heartbeat"][: len(hidden)] += 200 * torch.arange(1, 5)
     for actual, expected in zip(outputs(), before):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -129,10 +141,19 @@ def test_encoder_and_predictor_ignore_hidden_times_channels_and_padding(bundle):
     torch.testing.assert_close(pred[row, : views["target_len"][row]], before[1], rtol=0, atol=0)
 
 
-def _raw_encode(model, batch, night, positions, channels):
+def _dense_tokens(samples, channels):
+    width = max(sample["length"] for sample in samples)
+    dense = {ch.name: torch.zeros(len(samples), width, ch.input_dim, dtype=torch.float32) for ch in channels}
+    for row, sample in enumerate(samples):
+        for name, raw in sample["tokens"].items():
+            dense[name][row, : sample["length"]] = raw
+    return dense
+
+
+def _raw_encode(model, dense, night, positions, channels):
     features = []
     for index, (name, tokenizer) in enumerate(model.tokenizer_mapping.items()):
-        raw = batch["tokens"][name][night, positions]
+        raw = dense[name][night, positions]
         features.append(tokenizer(raw.masked_fill(~channels[index], 0)))
     fused = model.fusion(torch.stack(features, dim=2), channels[None])
     return model.encoder(
@@ -142,17 +163,63 @@ def _raw_encode(model, batch, night, positions, channels):
     ).last_hidden_state
 
 
+def test_compact_batch_matches_dense_gather_outputs_and_gradients(bundle, monkeypatch):
+    config = bundle.model
+    samples = _samples(bundle, lengths=(7, 11, 5), available=[["heartbeat"], ["breath"], ["heartbeat", "breath"]])
+    inputs = [raw.requires_grad_() for sample in samples for raw in sample["tokens"].values()]
+    batch = _batch(bundle, samples)
+    dense_batch = {**batch, "tokens": _dense_tokens(samples, config.channels)}
+    student = Sleep2worldPretrainModel(config).eval()
+    head = HeadConfig("regression", None, 0.1, TemporalAggConfig("mean"))
+    downstream = Sleep2worldDownstreamModel(
+        FinetuneModelConfig(config.channels, config.backbone, head), output_dim=1, is_seq=False
+    ).eval()
+    parameters = [*student.parameters(), *downstream.parameters()]
+
+    def forward_and_gradients(batch):
+        night = student.encode_night(batch)
+        views = student.encode_views(batch)
+        predictions = student.predict_views(views, batch["views"])
+        outputs = (night, views, predictions, downstream(batch))
+        loss = sum(output.square().sum() for output in outputs)
+        return outputs, torch.autograd.grad(loss, parameters + inputs, allow_unused=True)
+
+    def dense_tokenize(self, batch, time_mask):
+        channels = []
+        for i, (name, tokenizer) in enumerate(self.tokenizer_mapping.items()):
+            nights, times = (batch["available_channel_mask"][:, i, None] & time_mask).nonzero(as_tuple=True)
+            features = torch.zeros(*time_mask.shape, tokenizer.feature_dim)
+            if nights.numel():
+                raw = batch["tokens"][name][nights, times]
+                features[nights, times] = tokenizer(raw.unsqueeze(0)).squeeze(0)
+            channels.append(features)
+        return torch.stack(channels, dim=2)
+
+    actual, actual_grads = forward_and_gradients(batch)
+    monkeypatch.setattr(Sleep2worldEncoder, "_tokenize", dense_tokenize)
+    expected, expected_grads = forward_and_gradients(dense_batch)
+    for output, reference in zip(actual, expected, strict=True):
+        assert torch.equal(output, reference)
+    for grad, reference in zip(actual_grads, expected_grads, strict=True):
+        if reference is None:
+            assert grad is None
+        else:
+            assert torch.equal(grad, reference)
+
+
 @torch.no_grad()
 def test_shared_step_and_encodings_match_raw_token_reference(module, bundle, monkeypatch):
     module.eval()
-    batch = _batch(bundle, available=[["heartbeat", "breath"], ["breath"]])
+    samples = _samples(bundle, available=[["heartbeat", "breath"], ["breath"]])
+    batch = _batch(bundle, samples)
+    dense = _dense_tokens(samples, bundle.model.channels)
     views = batch["views"]
     views["channel_mask"][1, 1] = False
     raw_nights = []
     teacher_hidden = module.ema_model.encode_night(batch)
     for night, n in enumerate(batch["length"].tolist()):
         pos = torch.arange(n)[None]
-        ref = _raw_encode(module.ema_model, batch, night, pos, batch["available_channel_mask"][night])
+        ref = _raw_encode(module.ema_model, dense, night, pos, batch["available_channel_mask"][night])
         torch.testing.assert_close(teacher_hidden[night, :n], ref[0])
         raw_nights.append(ref[0])
 
@@ -163,7 +230,7 @@ def test_shared_step_and_encodings_match_raw_token_reference(module, bundle, mon
     for row, night in enumerate(views["night"].tolist()):
         n, t = views["visible_len"][row], views["target_len"][row]
         pos = views["visible_pos"][row, :n][None]
-        ref = _raw_encode(student, batch, night, pos, views["channel_mask"][row])
+        ref = _raw_encode(student, dense, night, pos, views["channel_mask"][row])
         pred = student.predictor(ref, pos, n[None], views["target_pos"][row, :t][None], t[None])
         torch.testing.assert_close(hidden[row, :n], ref[0])
         torch.testing.assert_close(predictions[row, :t], pred[0])
@@ -192,7 +259,7 @@ def test_shared_step_and_encodings_match_raw_token_reference(module, bundle, mon
 @torch.no_grad()
 def test_student_encoder_and_predictor_use_group_widths(module, bundle, groups):
     # Whole-night rows have both more visible slots and more targets than crops.
-    batch = _batch(bundle, lengths=(20, 13))
+    batch = _batch(bundle, _samples(bundle, lengths=(20, 13)))
     views = batch["views"]
     if groups != "both":
         selected = views["is_crop"] == (groups == "crop")
@@ -226,7 +293,8 @@ def test_student_encoder_and_predictor_use_group_widths(module, bundle, groups):
 @pytest.mark.parametrize("available", [[["breath"], ["heartbeat", "breath"]], [["breath"], ["breath"]]])
 @torch.no_grad()
 def test_tokenizers_receive_only_requested_night_tokens(module, bundle, available):
-    batch = _batch(bundle, available=available)
+    samples = _samples(bundle, available=available)
+    batch = _batch(bundle, samples)
     model = module.model.eval()
     views = batch["views"]
     for encode in (model.encode_night, model.encode_views):
@@ -249,21 +317,22 @@ def test_tokenizers_receive_only_requested_night_tokens(module, bundle, availabl
                 )
             encode(batch)
         for name in model.tokenizer_mapping:
-            expected = [batch["tokens"][name][i, pos] for i, pos in enumerate(times) if name in available[i]]
+            expected = [
+                sample["tokens"][name][pos]
+                for sample, pos in zip(samples, times, strict=True)
+                if name in sample["tokens"]
+            ]
             if not expected:
                 assert calls[name] == []
             else:
                 (actual,) = calls[name]
-                # The input rows are unique, so sorting on their first feature compares sets irrespective of packing.
-                expected = torch.cat(expected)
-                actual = actual.reshape(-1, actual.size(-1))
-                torch.testing.assert_close(actual[actual[:, 0].argsort()], expected[expected[:, 0].argsort()])
+                assert torch.equal(actual.squeeze(0), torch.cat(expected))
 
 
 @torch.no_grad()
 def test_encode_night_and_views_under_cpu_autocast(module, bundle):
     model = module.model.eval()
-    batch = _batch(bundle, available=[["breath"], ["breath"]])
+    batch = _batch(bundle, _samples(bundle, available=[["breath"], ["breath"]]))
 
     def encode_and_predict():
         night = model.encode_night(batch)
@@ -419,7 +488,7 @@ def test_sleep2vec2_checkpoint_initializes_shared_components(bundle, tmp_path):
 @torch.no_grad()
 def test_persistence_and_validation_epoch_skill_use_target_position_sums(module, bundle, monkeypatch):
     module.eval()
-    batches = [_batch(bundle, lengths=[5]), _batch(bundle, lengths=[11])]
+    batches = [_batch(bundle, _samples(bundle, lengths=[n])) for n in (5, 11)]
     width = bundle.model.backbone.hidden_size
     monkeypatch.setattr(
         module.ema_model,

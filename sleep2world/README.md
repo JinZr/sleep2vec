@@ -6,6 +6,8 @@ This standalone package trains a fused RoFormer encoder on whole nights. The dow
 
 One sample represents one night, loaded once with all available channels and capped at the first `data.max_tokens` 30-second tokens. Each time step produces one encoder input. Masked attention pools the visible channels’ tokenizer outputs, using learned channel IDs in the keys, and a linear projection maps the result to the backbone width.
 
+For each channel present in the batch, `tokens[name]` concatenates the real float32 tokens of the nights that have it, in batch order, with shape `[total_tokens_for_channel, input_dim]`. The night lengths and channel availability mask locate each night's rows.
+
 The teacher tracks the student’s parameters by exponential moving average. It encodes the entire night once per batch in eval mode with gradients disabled. Its detached final hidden states are the targets. The student sees a block-masked whole night and several contiguous crops, each with a subset of available channels. For each available channel, the student tokenizes the union of visible time steps once per night. Views gather those outputs at their visible positions, sharing tokenizer dropout at positions they have in common. A smaller RoFormer predictor combines these representations with mask tokens to predict hidden positions and, for crops, the immediately following block.
 
 The prediction loss averages smooth L1 over target positions after scaling residuals by the teacher’s per-night, per-dimension standard deviation, with a configured floor. An auxiliary InfoNCE loss pairs projected outputs at the same visible time in two views, at least one of them a crop. Negatives are sampled from times outside the guard band in the same night and from other nights in the batch.
@@ -34,7 +36,7 @@ python -m sleep2world.pretrain \
   --version-name whole-night --devices 0 --batch-size 2
 ```
 
-The data loaders pin batches in host memory when CUDA is available and keep workers alive across epochs whenever the worker count is positive. For full PSG, prefetched batches use about `num_workers × 2 × batch_size × 122 MB` of host memory per loader, so reduce `--num-workers` as you increase `--batch-size`.
+The data loaders pin batches in host memory when CUDA is available and keep workers alive across epochs whenever the worker count is positive. Each night contributes four bytes times its token count times the sum of its available channels’ input dimensions. At 1,535 tokens with all 11 channels, the upper bound is about 122 MB per night, or `num_workers × 2 × batch_size × 122 MB` for prefetched raw inputs per loader. Reduce `--num-workers` as you increase `--batch-size` to limit host memory use.
 
 Use `--pretrain-preset-path` for a whole-night preset. To initialize matching student weights from a pretrain checkpoint, use `--pretrained-backbone-path`. The teacher then starts from the initialized student. Use `--ckpt-path` to resume Lightning's full training state. W&B logs to `sleep2world-pretrain`, and checkpoints go to `log-pretrain/<run_name>/checkpoints`. A fresh run requires a run directory containing no files.
 
