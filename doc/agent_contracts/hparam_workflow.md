@@ -299,9 +299,9 @@ commit, module origin, explicit-environment digest, normalized supported-option
 digest, and exact validated argv digest in `execution_snapshot.json` before a
 new hparam plan is published. The verified target records its current commit;
 a difference from the planned/baseline commit is warning provenance, not a
-publication blocker. The target must have no tracked worktree changes and no
-untracked or ignored importable Python or extension-module code. Untracked
-experiment artifacts and data remain allowed.
+publication blocker. The runtime identity check rejects tracked worktree changes,
+including changes to importable tracked code hidden by Git index flags. It skips
+enumeration of untracked and ignored paths at registration and launch.
 The runtime module must resolve inside that repository, and every frozen argv
 must pass its actual `argparse` implementation; rendered CLI text is not evidence.
 The snapshot stores the explicit execution environment, normalized supported
@@ -315,8 +315,8 @@ scheduler then checks each run it starts against its canonical frozen row. A
 direct launch does not re-probe the target from the manager: each run's launch
 command carries the frozen `execution_snapshot.json`, and before the managed
 child is spawned, one short lock covers the embedded launch verification
-of Python/version, repository root, hostname, module origin, tracked and
-untracked or ignored importable code, and frozen launch-script/config hashes,
+of Python/version, repository root, hostname, module origin, tracked worktree
+changes, and frozen launch-script/config hashes,
 then the frozen argv against the live parser, followed by HEAD capture and
 `Popen`. A failure there commits `launch_failed` with the verifier's message in
 `scheduler_reason` and is not retried. The lock is released after spawn;

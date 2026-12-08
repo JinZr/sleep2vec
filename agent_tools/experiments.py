@@ -153,7 +153,7 @@ def launch_preset_run(plan_dir: str | Path, *, dry_run: bool = True) -> managed_
         def preflight(*_scheduler_state: object) -> execution_snapshot.ExecutionSnapshotResult:
             # The scheduler passes the manifest state read under this same lock, which is previous for this run.
             # Script-based preset runs freeze no module execution snapshot. The launch command itself runs the
-            # runtime_identity check (planned commit, clean runtime, frozen artifacts) right before process start,
+            # runtime_identity check (planned commit, tracked changes, frozen artifacts) right before process start,
             # and its failure is recorded as launch_failed.
             if previous["status"] not in managed_scheduler.LAUNCHABLE_STATUSES:
                 return None, False
