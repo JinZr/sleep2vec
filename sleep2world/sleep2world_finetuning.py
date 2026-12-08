@@ -1,0 +1,246 @@
+from dataclasses import asdict
+
+import numpy as np
+import pytorch_lightning as pl
+import torch
+import torch.distributed as dist
+from torch.nn import functional as F
+import yaml
+
+from sleep2world.averagings import build_model_averager
+from sleep2world.distributed import is_torch_distributed_ready
+from sleep2world.downstream_model import Sleep2worldDownstreamModel
+from sleep2world.metrics.core import compute_downstream_metrics
+from sleep2world.schedulers import build_warmup_cosine_scheduler, validate_finetune_scheduler_args
+
+
+class Sleep2worldFinetuning(pl.LightningModule):
+    def __init__(self, args, finetune_bundle):
+        super().__init__()
+        self.args = args
+        self.model_config = finetune_bundle.model
+        self.finetune_config = finetune_bundle.finetune
+        self.tuning_config = self.finetune_config.tuning
+        self.model = Sleep2worldDownstreamModel(self.model_config, output_dim=args.output_dim, is_seq=args.is_seq).to(
+            args.device
+        )
+        if args.pretrained_backbone_path and not args.ckpt_path:
+            self.model.load_pretrained_backbone(args.pretrained_backbone_path)
+        self._apply_finetune_tuning_policy()
+
+        weights = self.finetune_config.loss.class_weights
+        self.register_buffer(
+            "_class_weights",
+            None if weights is None else torch.tensor(weights, dtype=torch.float32, device=args.device),
+            persistent=False,
+        )
+        self._stage_outputs = {"train": [], "val": [], "test": []}
+        self.model_averager = build_model_averager(finetune_bundle.averaging, self.model)
+        if self.model_averager is not None:
+            self.model_averager.attach_to_module(self)
+        self.train()
+
+    def on_save_checkpoint(self, checkpoint):
+        super().on_save_checkpoint(checkpoint)
+        checkpoint["model_config"] = asdict(self.model_config)
+        checkpoint["model_config_yaml"] = yaml.safe_dump(checkpoint["model_config"], sort_keys=True)
+        checkpoint["finetune_config"] = asdict(self.finetune_config)
+        checkpoint["finetune_config_yaml"] = yaml.safe_dump(checkpoint["finetune_config"], sort_keys=True)
+
+    def on_fit_start(self):
+        super().on_fit_start()
+        if self.model_averager is not None:
+            self.model_averager.on_fit_start(self.trainer)
+
+    def on_load_checkpoint(self, checkpoint):
+        super().on_load_checkpoint(checkpoint)
+        if self.model_averager is not None:
+            self.model_averager.on_load_checkpoint(checkpoint)
+
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        super().on_train_batch_end(outputs, batch, batch_idx)
+        if self.model_averager is not None:
+            self.model_averager.on_train_batch_end(trainer=self.trainer, global_step=self.global_step)
+
+    def _get_eval_model(self):
+        return self.model_averager.eval_model() if self.model_averager is not None else self.model
+
+    def train(self, mode=True):
+        super().train(mode)
+        if mode:
+            for module in self.model.backbone.children():
+                if not any(p.requires_grad for p in module.parameters()):
+                    module.eval()
+        return self
+
+    def _shared_step(self, batch, stage: str, model=None):
+        logits = (self.model if model is None else model)(batch)
+        targets = batch["labels"].reshape(-1)
+        valid = targets != -1
+        count = int(valid.sum().item())
+        if not count:
+            if stage == "train":
+                raise ValueError("No valid labels found in the current training batch.")
+            return None
+        targets = targets[valid]
+        if self.args.is_classification:
+            logits = logits.reshape(-1, logits.size(-1))[valid]
+            loss = F.cross_entropy(logits, targets.long(), weight=self._class_weights)
+            preds = logits.detach().softmax(dim=-1).float()
+        else:
+            preds = logits.reshape(-1)[valid]
+            loss = F.mse_loss(preds, targets.float())
+            preds = preds.detach().float()
+
+        paths = None
+        if stage != "train" and self.args.is_classification and not self.args.is_seq:
+            paths = np.asarray(batch["path"])[valid.cpu().numpy()]
+        self._stage_outputs[stage].append(
+            (preds.cpu().numpy(), targets.cpu().numpy(), paths, loss.detach().item() * count)
+        )
+        if stage == "train":
+            self.log("train_loss", loss, prog_bar=True, sync_dist=True, on_step=True, on_epoch=True, batch_size=count)
+            return loss
+
+    def training_step(self, batch, batch_idx):
+        return self._shared_step(batch, stage="train")
+
+    def validation_step(self, batch, batch_idx):
+        self._shared_step(batch, stage="val", model=self._get_eval_model())
+
+    def test_step(self, batch, batch_idx):
+        self._shared_step(batch, stage="test", model=self._get_eval_model())
+
+    def _finalize_epoch(self, stage):
+        outputs = self._stage_outputs[stage]
+        self._stage_outputs[stage] = []
+        if stage != "train" and is_torch_distributed_ready():
+            gathered = [None] * dist.get_world_size()
+            dist.all_gather_object(gathered, outputs)
+            outputs = [batch for rank in gathered for batch in rank]
+        if not outputs:
+            return
+        preds, gts, paths, loss_sums = zip(*outputs)
+        preds = np.concatenate(preds)
+        gts = np.concatenate(gts)
+        options = dict(
+            is_classification=self.args.is_classification,
+            output_dim=self.args.output_dim,
+            stage_names=self.args.stage_names,
+        )
+        metrics = compute_downstream_metrics(gts, preds, **options)
+        if stage != "train":
+            metrics["loss"] = sum(loss_sums) / len(gts)
+        if paths[0] is not None:
+            # Each path denotes one whole night. A distributed sampler can repeat a night to pad its final batch.
+            _, first = np.unique(np.concatenate(paths), return_index=True)
+            episode = compute_downstream_metrics(
+                gts[first], preds[first], include_binary_probability_metrics=True, **options
+            )
+            metrics.update({f"episode_{name}": value for name, value in episode.items()})
+        for name, value in metrics.items():
+            self.log(
+                f"{stage}_{name}", float(value), prog_bar=stage != "train", sync_dist=stage == "train", on_epoch=True
+            )
+
+    def on_train_epoch_end(self):
+        self._finalize_epoch("train")
+
+    def on_validation_epoch_end(self):
+        self._finalize_epoch("val")
+        if (
+            getattr(self.args, "lr_scheduler", "decay") == "plateau"
+            and self.trainer.state.fn == "fit"
+            and not self.trainer.sanity_checking
+        ):
+            # Consume the validation result before ModelCheckpoint saves the scheduler state.
+            self.lr_schedulers().step(self.trainer.callback_metrics[self.args.monitor])
+
+    def lr_scheduler_step(self, scheduler, metric):
+        if not isinstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
+            super().lr_scheduler_step(scheduler, metric)
+
+    def on_test_epoch_end(self):
+        self._finalize_epoch("test")
+
+    @staticmethod
+    def _semantic_group_for_param(name: str) -> str:
+        if name.startswith(("head.", "temporal_agg.")):
+            return "head"
+        if name.startswith(("backbone.encoder.", "backbone.embedding_projection.")):
+            return "encoder"
+        if name.startswith("backbone.fusion."):
+            return "fusion"
+        if name.startswith("backbone.tokenizer_mapping."):
+            return "tokenizers"
+        raise ValueError(f"No finetune tuning group for parameter '{name}'.")
+
+    def _apply_finetune_tuning_policy(self):
+        for name, param in self.model.named_parameters():
+            param.requires_grad = self.tuning_config.trains(self._semantic_group_for_param(name))
+
+    def configure_optimizers(self):
+        grouped_params = {}
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            group = self._semantic_group_for_param(name)
+            decay_type = (
+                "decay" if param.ndim >= 2 and "norm" not in name.lower() and "bias" not in name.lower() else "no_decay"
+            )
+            grouped_params.setdefault((group, decay_type), []).append(param)
+        optimizer_groups = [
+            {
+                "params": params,
+                "weight_decay": self.args.weight_decay if decay_type == "decay" else 0.0,
+                "lr": self.args.lr * self.tuning_config.lr_scale(group),
+                "name": f"{group}/{decay_type}",
+            }
+            for group in self.tuning_config.groups
+            for decay_type in ("decay", "no_decay")
+            if (params := grouped_params.get((group, decay_type)))
+        ]
+
+        optimizer = torch.optim.AdamW(
+            optimizer_groups,
+            lr=self.args.lr,
+            betas=(0.9, 0.95),
+            eps=1e-8,
+        )
+
+        validate_finetune_scheduler_args(self.args)
+        scheduler_name = getattr(self.args, "lr_scheduler", "decay")
+        decay_ratio = getattr(self.args, "lr_decay_ratio", None)
+        if scheduler_name == "plateau":
+            floor = float(getattr(self.args, "lr_decay_floor", 0.1))
+            plateau_factor = getattr(self.args, "lr_plateau_factor", None)
+            plateau_patience = getattr(self.args, "lr_plateau_patience", None)
+            factor = 0.1 if plateau_factor is None else plateau_factor
+            patience = 10 if plateau_patience is None else plateau_patience
+            scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                optimizer,
+                mode=self.args.monitor_mod,
+                factor=factor,
+                patience=patience,
+                min_lr=[group["lr"] * floor for group in optimizer.param_groups],
+                eps=0.0,
+            )
+            return [optimizer], [
+                {
+                    "scheduler": scheduler,
+                    "monitor": self.args.monitor,
+                    "interval": "epoch",
+                    "frequency": self.args.check_val_every_n_epoch,
+                    "strict": True,
+                }
+            ]
+
+        scheduler = build_warmup_cosine_scheduler(
+            optimizer,
+            total_steps=self.trainer.estimated_stepping_batches,
+            warmup_steps=getattr(self.args, "warmup_steps", None),
+            decay_floor=getattr(self.args, "lr_decay_floor", 0.1),
+            decay_shape=getattr(self.args, "lr_decay_shape", "cosine"),
+            decay_ratio=decay_ratio,
+        )
+        return [optimizer], [{"scheduler": scheduler, "interval": "step"}]

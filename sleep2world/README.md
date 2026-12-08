@@ -1,6 +1,6 @@
 # sleep2world
 
-This standalone package trains a fused RoFormer encoder on whole nights. The downstream model can initialize the encoder from a pretraining checkpoint’s EMA teacher and use a configured subset of sensors. The [PPG stage-5 config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml) pairs PPG inputs with token-level stage labels. Finetuning and inference CLIs and `agent_tools` routing are pending.
+This standalone package trains a fused RoFormer encoder on whole nights. The downstream model can initialize the encoder from a pretraining checkpoint’s EMA teacher and use a configured subset of sensors. The [PPG stage-5 config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml) pairs PPG inputs with token-level stage labels. Pretraining and finetuning have package-local CLIs. Inference and `agent_tools` routing are pending.
 
 ## Paradigm
 
@@ -39,3 +39,22 @@ Use `--pretrain-preset-path` for a whole-night preset. To initialize matching st
 Checkpoint selection and early stopping maximize `val_pred_skill`. For each sampled future horizon, validation compares the predictor with a persistence baseline that copies the teacher state at the crop's last time step. Both losses use the same teacher, targets, and per-night scale. Skill is one minus the ratio of their loss sums across all validation targets and ranks for that horizon. The monitor averages the skills of horizons with observations. A positive skill means the predictor improves on persistence, a comparison that stays interpretable as the EMA target changes.
 
 An unobserved horizon has undefined skill. If every horizon is unobserved, the monitor is NaN. When persistence has zero error, a tie scores zero and a positive prediction error scores below zero, using float32 machine epsilon for that denominator.
+
+## Finetune on whole nights
+
+Start with a copy of the [PPG stage-5 finetune config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml). Set exactly one of `data.finetune_data_index` (CSV) and `data.finetune_preset_path` (whole-night pickle). Set `data.input_channels` to the sensors available at deployment. Each retained night must have every requested sensor. The channel mask excludes all other sensors from fusion.
+
+To initialize from pretraining, keep the ordered `model.channels` list and `model.backbone` identical to the checkpoint. `--pretrained-backbone-path` loads the EMA teacher’s encoder weights, including its tokenizers and fusion. The downstream head starts fresh. To resume an existing finetuning checkpoint, use `--ckpt-path` with a fresh run directory.
+
+For the stage-5 PPG example, substitute your configured YAML and selected pretraining checkpoint in this command template.
+
+```bash
+python -m sleep2world.finetune \
+  --config /path/to/ppg_stage5.yaml --label-name stage5 \
+  --pretrained-backbone-path /path/to/pretrain.ckpt \
+  --version-name ppg-stage5 --devices 0 --results-csv-path results/ppg-stage5.csv
+```
+
+`stage3`, `stage4`, and `stage5` use token-level annotations from the NPZ `stage5` channel. `sex` uses a binary metadata label and `age` uses a numeric metadata label. For other metadata columns, supply the column name as `--label-name` and define `finetune.task` for binary classification or scalar regression. Night-level heads pool only valid time steps.
+
+The example selects the best checkpoint by validation accuracy. The run writes checkpoints and `run_manifest.json` under `log-finetune/<version>/` and logs to the `sleep2world-finetune` W&B project. By default it evaluates the selected checkpoint on the test split and appends its metrics to `--results-csv-path`. Use `--no-test-after-fit` to keep the test split out of a model-selection run.

@@ -287,10 +287,13 @@ jobs:
             tests/variants/test_sleep2world_namespace.py \
             tests/sleep2world/test_sleep2world_config.py \
             tests/sleep2world/test_sleep2world_downstream_model.py \
+            tests/sleep2world/test_sleep2world_finetune_cli.py \
             tests/sleep2world/test_sleep2world_finetune_data.py \
+            tests/sleep2world/test_sleep2world_finetuning.py \
             tests/sleep2world/test_sleep2world_losses.py \
             tests/sleep2world/test_sleep2world_night_dataset.py \
             tests/sleep2world/test_sleep2world_pretraining.py \
+            tests/sleep2world/test_sleep2world_results.py \
             tests/sleep2world/test_sleep2world_roformer_position_ids.py \
             tests/sleep2world/test_sleep2world_views.py \
             tests/variants/test_sleep2expert_namespace.py \
