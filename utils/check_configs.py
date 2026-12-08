@@ -38,6 +38,7 @@ BASE_VARIANT = ConfigVariant("sleep2vec.config", "preprocess.save_dataset_preset
 CONFIG_VARIANTS = {
     "sleep2expert": ConfigVariant("sleep2expert.config", "sleep2expert.preprocess.save_dataset_presets"),
     "sleep2vec2": ConfigVariant("sleep2vec2.config", "sleep2vec2.preprocess.save_dataset_presets"),
+    "sleep2world": ConfigVariant("sleep2world.config", None),
     "sex_age_baseline": ConfigVariant("sex_age_baseline.config", None),
 }
 # `CONFIG_VARIANTS` is keyed by the path segment that names a fork, so it has no entry for
@@ -296,7 +297,8 @@ def check_config_file(path: Path, variant: str | None = None) -> None:
     if resolved.preset_module is None:
         # Without signal channels the config loader is the whole contract.
         config_module = import_module(resolved.config_module)
-        config_module.validate_model_config(config_module.load_finetune_config(path).model)
+        loader = config_module.load_finetune_config if "finetune" in config_data else config_module.load_pretrain_config
+        config_module.validate_model_config(loader(path).model)
         return
     tools = _load_config_tools(resolved)
     _validate_runtime_loader_contract(path, config_data, tools)

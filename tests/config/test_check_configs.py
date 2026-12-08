@@ -422,7 +422,11 @@ def test_a_declared_variant_is_rejected_for_sleep2stat(tmp_path: Path):
             check_config_file(stat, variant)
 
 
+def test_check_config_file_accepts_sleep2world_pretrain():
+    check_config_file(REPO_ROOT / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml")
+
+
 def test_declarable_variants_are_the_model_variants():
     """The rejection above is only correct while `sleep2stat` is not declarable."""
-    assert set(DECLARABLE_VARIANTS) == {"sleep2vec", "sleep2vec2", "sleep2expert", "sex_age_baseline"}
+    assert set(DECLARABLE_VARIANTS) == {"sleep2vec", "sleep2vec2", "sleep2expert", "sleep2world", "sex_age_baseline"}
     assert SLEEP2STAT_CONFIG_DIR not in DECLARABLE_VARIANTS

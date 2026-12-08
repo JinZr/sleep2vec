@@ -1,0 +1,235 @@
+model:
+  backbone:
+    name: roformer
+    hidden_size: 1024
+    num_hidden_layers: 16
+    num_attention_heads: 16
+    vocab_size: 1
+    attention_backend: sdpa
+  projection:
+    name: simclr
+    enabled: true
+    hidden_dim: 768
+    out_dim: 128
+  predictor:
+    hidden_size: 384
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    intermediate_size: 1536
+  channels:
+    - name: heartbeat
+      alias: psg_heartbeat
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: breath
+      alias: psg_breath
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: eeg_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: ecg_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: eog_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: emg_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: spo2
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: resp_original
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: resp_nasal_original
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: ppg
+      input_dim: 3000
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: actigraphy
+      input_dim: 960
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+data:
+  max_tokens: 1535
+  views:
+    whole_night_hidden_ratio:
+      - 0.5
+      - 0.75
+    hidden_block_tokens:
+      - 10
+      - 40
+    num_crops: 3
+    crop_tokens:
+      - 60
+      - 240
+    crop_start_at_zero_ratio: 0.25
+    crop_hidden_ratio:
+      - 0.15
+      - 0.35
+    future_tokens:
+      - 4
+      - 20
+      - 60
+    single_channel_view_ratio: 0.25
+    channel_groups:
+      wearable:
+        - ppg
+        - actigraphy
+        - spo2
+        - heartbeat
+      cardio_respiratory:
+        - ecg_original
+        - heartbeat
+        - breath
+        - resp_original
+        - resp_nasal_original
+        - spo2
+      neuro:
+        - eeg_original
+        - eog_original
+        - emg_original
+      full:
+        - heartbeat
+        - breath
+        - eeg_original
+        - ecg_original
+        - eog_original
+        - emg_original
+        - spo2
+        - resp_original
+        - resp_nasal_original
+        - ppg
+        - actigraphy
+    val_seed: 0
+loss:
+  prediction:
+    weight: 1.0
+    smooth_l1_beta: 1.0
+    sigma_floor: 0.05
+  contrastive:
+    weight: 0.25
+    temperature: 0.1
+    anchors_per_night: 64
+    within_night_negatives: 64
+    cross_night_negatives: 64
+    guard_band_tokens: 10
+model_averaging:
+  name: ema
+  params:
+    enabled: true
+    base_momentum: 0.996
+    final_momentum: 1.0
+    use_for_eval: false
