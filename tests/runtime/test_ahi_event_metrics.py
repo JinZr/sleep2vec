@@ -1851,11 +1851,11 @@ def test_ahi_val_shared_step_accumulates_eval_loss_without_step_logging():
     module = Sleep2vecFinetuning.__new__(Sleep2vecFinetuning)
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max")
     module.model = lambda batch: torch.zeros((1, 1), dtype=torch.float32)
-    module._compute_loss = lambda logits, batch: (torch.tensor(1.5), 3)
+    module._compute_loss = lambda logits, batch: (torch.tensor(1.5), 3, 3.0)
     module._extract_ahi_event_records = lambda batch, logits: [{"truth": np.array([0], dtype=np.int64)}]
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     logged: list[str] = []
     module.log = lambda name, value, **kwargs: logged.append(name)
 
@@ -1863,7 +1863,7 @@ def test_ahi_val_shared_step_accumulates_eval_loss_without_step_logging():
 
     assert logged == []
     assert module._eval_loss_sums["val"] == pytest.approx(4.5)
-    assert module._eval_loss_counts["val"] == 3
+    assert module._eval_loss_weights["val"] == 3
     assert len(module._stage_outputs["val"]) == 1
 
 
@@ -1871,10 +1871,10 @@ def test_ahi_train_shared_step_accumulates_confusion_counts_without_storing_epoc
     module = Sleep2vecFinetuning.__new__(Sleep2vecFinetuning)
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max")
     module.model = lambda batch: torch.tensor([[0.9, -0.9, 0.1]], dtype=torch.float32)
-    module._compute_loss = lambda logits, batch: (torch.tensor(1.0), 2)
+    module._compute_loss = lambda logits, batch: (torch.tensor(1.0), 2, 2.0)
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 0, "fp": 0, "tn": 0, "fn": 0}
     module.log = lambda *args, **kwargs: None
     module._get_targets = lambda batch: torch.tensor([[1.0, 0.0, -1.0]], dtype=torch.float32)
@@ -1900,7 +1900,7 @@ def test_ahi_train_epoch_logs_reduced_pointwise_metrics(monkeypatch: pytest.Monk
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max", device="cpu")
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 1, "fp": 2, "tn": 3, "fn": 4}
     logged: list[tuple[str, float, bool]] = []
     module.log = lambda name, value, **kwargs: logged.append((name, float(value), bool(kwargs.get("sync_dist"))))
@@ -1933,7 +1933,7 @@ def test_ahi_train_epoch_nonzero_rank_still_logs_reduced_metrics(monkeypatch: py
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max", device="cpu")
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 1, "fp": 2, "tn": 3, "fn": 4}
     logged: list[str] = []
     module.log = lambda name, value, **kwargs: logged.append(name)
@@ -1962,7 +1962,7 @@ def test_ahi_train_epoch_omits_roc_auc_from_reduced_metric_set(monkeypatch: pyte
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max", device="cpu")
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 1, "fp": 0, "tn": 1, "fn": 0}
     logged: list[str] = []
     module.log = lambda name, value, **kwargs: logged.append(name)
@@ -2005,7 +2005,7 @@ def test_ahi_val_epoch_logs_reduced_eval_loss_before_event_metrics(monkeypatch: 
         "test": [],
     }
     module._eval_loss_sums = {"val": 6.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 2, "test": 0}
+    module._eval_loss_weights = {"val": 2.0, "test": 0.0}
     module._gather_ahi_event_records = lambda records: records
     module._compute_ahi_metrics_for_stage = lambda stage, records: (
         {"ahi_pearson": 0.7},
@@ -2027,7 +2027,7 @@ def test_ahi_val_epoch_logs_reduced_eval_loss_before_event_metrics(monkeypatch: 
     assert logged[0] == ("val_loss", 3.0, False)
     assert ("val_ahi_pearson", 0.7, False) in logged
     assert module._eval_loss_sums["val"] == 0.0
-    assert module._eval_loss_counts["val"] == 0
+    assert module._eval_loss_weights["val"] == 0
     assert captured["stage"] == "val"
 
 

@@ -113,7 +113,7 @@ def _new_multilabel_finetuning_module(module_name: str, tmp_path: Path, *, predi
     object.__setattr__(module, "_multilabel_loss", torch.nn.BCEWithLogitsLoss(reduction="none"))
     object.__setattr__(module, "_stage_outputs", {"train": [], "val": [], "test": []})
     object.__setattr__(module, "_eval_loss_sums", {"val": 0.0, "test": 0.0})
-    object.__setattr__(module, "_eval_loss_counts", {"val": 0, "test": 0})
+    object.__setattr__(module, "_eval_loss_weights", {"val": 0.0, "test": 0.0})
     object.__setattr__(module, "prediction_rows", [])
     object.__setattr__(module, "multilabel_per_disease_metric_rows", [])
     return finetuning_cls, module
