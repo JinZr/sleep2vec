@@ -69,6 +69,94 @@ def test_sampled_pairs_respect_views_nights_and_guard_band():
             assert valid[4:].all() and (night[vv[4:]] != night[a[row]]).all()
 
 
+def test_contrastive_draws_cover_exactly_the_eligible_pools():
+    # Night 7 has no pairs; the last crop of night 5 has no overlap with its other views.
+    nights = [5, 2, 7, 5, 2, 5]
+    crops = [False, False, False, True, True, True]
+    rows = [[0, 2, 7, 10], [2, 7, 8], [0], [0, 7, 10], [2, 10], [4]]
+    positions = torch.nn.utils.rnn.pad_sequence([torch.tensor(row) for row in rows], batch_first=True)
+    lengths = torch.tensor([len(row) for row in rows])
+    night, is_crop = torch.tensor(nights), torch.tensor(crops)
+    guard = 2
+    pools = {}
+    for a, anchor in enumerate(rows):
+        for b, positive in enumerate(rows):
+            if a == b or nights[a] != nights[b] or not (crops[a] or crops[b]):
+                continue
+            for i, t in enumerate(anchor):
+                if t in positive:
+                    within = {(b, j) for j, u in enumerate(positive) if abs(t - u) > guard}
+                    cross = {(v, j) for v, row in enumerate(rows) if nights[v] != nights[a] for j in range(len(row))}
+                    pools[a, i, b, positive.index(t)] = within, cross
+
+    def draw(generator):
+        return sample_contrastive_pairs(
+            positions,
+            lengths,
+            night,
+            is_crop,
+            anchors_per_night=3,
+            within_night_negatives=3,
+            cross_night_negatives=5,
+            guard_band_tokens=guard,
+            generator=generator,
+        )
+
+    generator = torch.Generator().manual_seed(98)
+    first = draw(generator)
+    repeat = draw(torch.Generator().manual_seed(98))
+    for name, values in vars(first).items():
+        assert values.device == positions.device
+        assert torch.equal(values, getattr(repeat, name))
+
+    observed = {key: (set(), set()) for key in pools}
+    expected_nights = [
+        owner for owner in dict.fromkeys(nights) for _ in range(min(3, sum(nights[key[0]] == owner for key in pools)))
+    ]
+    for _ in range(256):
+        sample = draw(generator)
+        pairs = list(
+            zip(
+                sample.anchor_view.tolist(),
+                sample.anchor_slot.tolist(),
+                sample.positive_view.tolist(),
+                sample.positive_slot.tolist(),
+                strict=True,
+            )
+        )
+        assert [nights[a] for a, _, _, _ in pairs] == expected_nights
+        assert len(set(pairs)) == len(pairs)
+        assert sample.negative_valid.all()
+        for key, views, slots in zip(pairs, sample.negative_view.tolist(), sample.negative_slot.tolist(), strict=True):
+            negatives = list(zip(views, slots, strict=True))
+            observed[key][0].update(negatives[:3])
+            observed[key][1].update(negatives[3:])
+    assert observed == pools
+
+
+def test_empty_negative_pools_are_invalid_and_no_overlap_gives_no_anchors():
+    positions = torch.tensor([[4, 5], [4, 0]])
+    options = dict(
+        anchors_per_night=8,
+        within_night_negatives=2,
+        cross_night_negatives=3,
+        guard_band_tokens=2,
+        generator=torch.Generator().manual_seed(3),
+    )
+    args = (torch.tensor([2, 1]), torch.tensor([0, 0]), torch.tensor([False, True]))
+    sample = sample_contrastive_pairs(positions, *args, **options)
+    assert sample.anchor_view.numel() == 2
+    assert sample.negative_valid.shape == (2, 5)
+    assert not sample.negative_valid.any()
+    assert not sample.negative_view.any() and not sample.negative_slot.any()
+
+    positions[1, 0] = 6
+    empty = sample_contrastive_pairs(positions, *args, **options)
+    assert empty.anchor_view.numel() == 0
+    loss, accuracy = token_info_nce(torch.ones(2, 2, 3), empty, temperature=0.1)
+    assert loss == 0 and accuracy == 0
+
+
 def test_info_nce_normalizes_ignores_invalid_negatives_and_counts_strict_wins():
     z = torch.tensor([[[3.0, 0.0], [2.0, 0.0]], [[9.0, 0.0], [0.0, 4.0]]])
     sample = ContrastiveSample(

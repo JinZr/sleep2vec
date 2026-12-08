@@ -28,11 +28,16 @@ class ContrastiveSample:
     negative_valid: torch.Tensor
 
 
-def _draw_negatives(pool, count, generator):
-    if not pool:
-        return [(-1, -1)] * count
-    indices = torch.randint(len(pool), (count,), generator=generator)
-    return [pool[i] for i in indices.tolist()]
+def _draw_outside_range(start, end, total, count, generator):
+    """Draw slots with replacement, excluding [start, end) in each row."""
+    pool_size = (total - (end - start))[:, None]
+    uniform = torch.rand((start.numel(), count), dtype=torch.float64, device="cpu", generator=generator).to(
+        start.device
+    )
+    rank = (uniform * pool_size).long().minimum((pool_size - 1).clamp_min(0))
+    valid = (pool_size > 0).expand_as(rank)
+    slots = rank + (rank >= start[:, None]) * (end - start)[:, None]
+    return slots.masked_fill(~valid, 0), valid
 
 
 def sample_contrastive_pairs(
@@ -47,41 +52,65 @@ def sample_contrastive_pairs(
     guard_band_tokens,
     generator,
 ) -> ContrastiveSample:
-    slots = [
-        {pos: slot for slot, pos in enumerate(row[:n])} for row, n in zip(visible_pos.tolist(), visible_len.tolist())
-    ]
-    nights = night.tolist()
-    crops = is_crop.tolist()
-    pairs = []
-    negatives = []
-    for night_id in dict.fromkeys(nights):
-        views = [v for v, owner in enumerate(nights) if owner == night_id]
-        candidates = [
-            (a, slot, b, slots[b][pos], pos)
-            for a in views
-            for b in views
-            if a != b and (crops[a] or crops[b])
-            for pos, slot in slots[a].items()
-            if pos in slots[b]
-        ]
-        cross_pool = [(v, slot) for v, owner in enumerate(nights) if owner != night_id for slot in slots[v].values()]
-        selected = torch.randperm(len(candidates), generator=generator)[:anchors_per_night]
-        for i in selected.tolist():
-            a, anchor_slot, b, positive_slot, pos = candidates[i]
-            pairs.append((a, anchor_slot, b, positive_slot))
-            within_pool = [(b, slot) for t, slot in slots[b].items() if abs(t - pos) > guard_band_tokens]
-            negatives.append(
-                _draw_negatives(within_pool, within_night_negatives, generator)
-                + _draw_negatives(cross_pool, cross_night_negatives, generator)
-            )
-
     device = visible_pos.device
-    pairs = torch.tensor(pairs, dtype=torch.long, device=device).reshape(-1, 4)
-    width = within_night_negatives + cross_night_negatives
-    negatives = torch.tensor(negatives, dtype=torch.long, device=device).reshape(-1, width, 2)
-    valid = negatives[:, :, 0] >= 0
-    negative_view, negative_slot = negatives.clamp_min(0).unbind(-1)
-    return ContrastiveSample(*pairs.unbind(-1), negative_view, negative_slot, valid)
+    num_views, width = visible_pos.shape
+    valid = torch.arange(width, device=device) < visible_len[:, None]
+    assert ((visible_pos[:, 1:] > visible_pos[:, :-1]) | ~valid[:, 1:]).all(), "Visible positions must be increasing."
+    view, slot = valid.nonzero(as_tuple=True)
+    times = visible_pos[view, slot]
+    num_positions = int(times.max()) + 1 if times.numel() else 0
+    slot_of = visible_pos.new_full((num_views, num_positions), -1)
+    slot_of[view, times] = slot
+    visible = slot_of >= 0
+
+    # Each view's possible partners occupy a contiguous range in night order.
+    order = night.argsort(stable=True)
+    ordered_nights = night[order]
+    start = torch.searchsorted(ordered_nights, night)
+    end = torch.searchsorted(ordered_nights, night, right=True)
+    counts = end - start
+    a = torch.arange(num_views, device=device).repeat_interleave(counts)
+    offset = torch.arange(a.numel(), device=device) - (counts.cumsum(0) - counts)[a]
+    b = order[start[a] + offset]
+    eligible = (a != b) & (is_crop[a] | is_crop[b])
+    a, b = a[eligible], b[eligible]
+    pair, pos = (visible[a] & visible[b]).nonzero(as_tuple=True)
+    a, b = a[pair], b[pair]
+
+    # A uniform permutation is uniform within each night. Stable grouping preserves
+    # that random order, with nights keyed by their first view in the original batch.
+    first_view = order[start[a]]
+    shuffle = torch.randperm(a.numel(), generator=generator, device="cpu").to(device)
+    grouped = shuffle[first_view[shuffle].argsort(stable=True)]
+    counts = first_view.bincount(minlength=num_views)
+    rank = torch.arange(grouped.numel(), device=device) - (counts.cumsum(0) - counts)[first_view[grouped]]
+    selected = grouped[rank < anchors_per_night]
+    a, b, pos = a[selected], b[selected], pos[selected]
+
+    # Counts of earlier visible positions give the two slot boundaries of the guard band.
+    prefix = F.pad(visible.cumsum(1), (1, 0))
+    lo = prefix[b, (pos - guard_band_tokens).clamp_min(0)]
+    hi = prefix[b, (pos + guard_band_tokens + 1).clamp_max(num_positions)]
+    within_slot, within_valid = _draw_outside_range(lo, hi, visible_len[b], within_night_negatives, generator)
+    within_view = b[:, None].expand_as(within_slot).masked_fill(~within_valid, 0)
+
+    # In the packed list of visible tokens, omit the anchor night's entire range.
+    offsets = F.pad(visible_len[order].cumsum(0), (1, 0))
+    flat, cross_valid = _draw_outside_range(
+        offsets[start[a]], offsets[end[a]], offsets[-1], cross_night_negatives, generator
+    )
+    packed_view = torch.searchsorted(offsets[1:], flat, right=True)
+    cross_view = order[packed_view].masked_fill(~cross_valid, 0)
+    cross_slot = (flat - offsets[packed_view]).masked_fill(~cross_valid, 0)
+    return ContrastiveSample(
+        a,
+        slot_of[a, pos],
+        b,
+        slot_of[b, pos],
+        torch.cat((within_view, cross_view), dim=1),
+        torch.cat((within_slot, cross_slot), dim=1),
+        torch.cat((within_valid, cross_valid), dim=1),
+    )
 
 
 def token_info_nce(z, sample, temperature):
