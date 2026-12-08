@@ -1,6 +1,6 @@
 # sleep2world
 
-This standalone package defines the configuration and RoFormer backbone for whole-night pretraining. The data loader, training model, and CLI are planned for later stages. Finetuning, inference, downstream tasks for the fused encoder, and `agent_tools` routing are not implemented.
+This standalone package provides the configuration, whole-night data loader, view generator, and RoFormer backbone for pretraining. The training model and CLI are planned for Stage 3. Finetuning, inference, downstream tasks for the fused encoder, and `agent_tools` routing are not implemented.
 
 ## Paradigm
 

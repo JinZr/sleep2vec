@@ -1,0 +1,63 @@
+from functools import partial
+import random
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from .collate import collate_nights
+from .night_dataset import NightDataset
+from .views import ViewGenerator
+
+
+def _seed_worker(worker_id: int):
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def build_pretrain_dataloaders(
+    *,
+    channel_names,
+    channel_input_dims,
+    channel_aliases,
+    max_tokens,
+    views_cfg,
+    index,
+    preset_path,
+    batch_size,
+    num_workers,
+    val_num_workers,
+) -> tuple[DataLoader, DataLoader]:
+    dataset_args = dict(
+        channel_names=channel_names,
+        channel_input_dims=channel_input_dims,
+        channel_aliases=channel_aliases,
+        max_tokens=max_tokens,
+        index=index,
+        load_preset_path=preset_path,
+    )
+    collate = partial(
+        collate_nights,
+        channel_names=channel_names,
+        channel_input_dims=channel_input_dims,
+        view_generator=ViewGenerator(views_cfg, channel_names),
+    )
+    train_loader = DataLoader(
+        NightDataset(split="train", **dataset_args),
+        batch_size=batch_size,
+        shuffle=True,
+        drop_last=True,
+        num_workers=num_workers,
+        worker_init_fn=_seed_worker,
+        collate_fn=partial(collate, deterministic=False),
+    )
+    val_loader = DataLoader(
+        NightDataset(split="val", **dataset_args),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=val_num_workers,
+        worker_init_fn=_seed_worker,
+        collate_fn=partial(collate, deterministic=True),
+    )
+    return train_loader, val_loader
