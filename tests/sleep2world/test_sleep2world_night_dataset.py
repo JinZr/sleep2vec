@@ -19,6 +19,7 @@ DATA_ARGS = {
     "channel_aliases": {"breath": "psg_breath"},
     "max_tokens": 6,
 }
+PRETRAIN_CONFIG = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_pretrain.yaml"
 
 
 @pytest.fixture
@@ -79,8 +80,7 @@ def test_sleep2vec2_preset_and_reject_windowed_records(tmp_path):
 
 
 def test_loaders_collate_mixed_nights(night_index):
-    config_path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_pretrain.yaml"
-    views_cfg = replace(load_pretrain_config(config_path).data.views, channel_groups={"all": ["ecg", "breath"]})
+    views_cfg = replace(load_pretrain_config(PRETRAIN_CONFIG).data.views, channel_groups={"all": ["ecg", "breath"]})
     train, val = build_pretrain_dataloaders(
         **DATA_ARGS,
         views_cfg=views_cfg,
@@ -92,6 +92,8 @@ def test_loaders_collate_mixed_nights(night_index):
     )
     assert isinstance(train.sampler, RandomSampler) and train.drop_last
     assert isinstance(val.sampler, SequentialSampler) and not val.drop_last
+    assert not train.persistent_workers and not val.persistent_workers
+    assert train.pin_memory == val.pin_memory == torch.cuda.is_available()
     batch = next(iter(train))
     assert batch["length"].dtype == torch.long
     assert batch["available_channel_mask"].dtype == torch.bool
@@ -114,3 +116,38 @@ def test_loaders_collate_mixed_nights(night_index):
     assert heldout["available_channel_mask"].tolist() == [[False, True]]
     assert heldout["length"].tolist() == [4]
     assert heldout["views"]["night"].tolist() == [0] * (1 + views_cfg.num_crops)
+
+
+def test_persistent_workers_redraw_training_views_and_repeat_validation_views(tmp_path):
+    path = tmp_path / "night.npz"
+    np.savez(path, ecg=np.arange(64))
+    preset = tmp_path / "nights.pkl"
+    records = [
+        SampleIndex(split, str(path), 0, 32, {"available_channels": ["ecg"]}, {"split": split})
+        for split in ("train", "val")
+    ]
+    preset.write_bytes(pickle.dumps(records))
+    views_cfg = replace(
+        load_pretrain_config(PRETRAIN_CONFIG).data.views,
+        hidden_block_tokens=[1, 3],
+        crop_tokens=[4, 12],
+        channel_groups={"all": ["ecg"]},
+    )
+    train, val = build_pretrain_dataloaders(
+        **{**DATA_ARGS, "max_tokens": 32},
+        views_cfg=views_cfg,
+        index=None,
+        preset_path=preset,
+        batch_size=1,
+        num_workers=1,
+        val_num_workers=1,
+    )
+    assert train.persistent_workers and val.persistent_workers
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        (first_train,) = train
+        (second_train,) = train
+        assert not torch.equal(first_train["views"]["visible_pos"], second_train["views"]["visible_pos"])
+        (first_val,) = val
+        (second_val,) = val
+        torch.testing.assert_close(first_val["views"], second_val["views"])
