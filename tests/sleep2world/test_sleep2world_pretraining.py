@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch.nn import functional as F
+from torch.nn.utils.rnn import pad_sequence
 import yaml
 
 from sleep2vec2.config import load_model_config
@@ -142,22 +143,23 @@ def _raw_encode(model, batch, night, positions, channels):
 
 
 @torch.no_grad()
-def test_teacher_student_and_predictor_match_raw_token_reference(module, bundle):
+def test_shared_step_and_encodings_match_raw_token_reference(module, bundle, monkeypatch):
     module.eval()
     batch = _batch(bundle, available=[["heartbeat", "breath"], ["breath"]])
     views = batch["views"]
     views["channel_mask"][1, 1] = False
+    raw_nights = []
     teacher_hidden = module.ema_model.encode_night(batch)
     for night, n in enumerate(batch["length"].tolist()):
         pos = torch.arange(n)[None]
         ref = _raw_encode(module.ema_model, batch, night, pos, batch["available_channel_mask"][night])
         torch.testing.assert_close(teacher_hidden[night, :n], ref[0])
+        raw_nights.append(ref[0])
 
     student = module.model
     hidden = student.encode_views(batch)
-    predictions = student.predictor(
-        hidden, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"]
-    )
+    predictions = student.predict_views(hidden, views)
+    raw_views = []
     for row, night in enumerate(views["night"].tolist()):
         n, t = views["visible_len"][row], views["target_len"][row]
         pos = views["visible_pos"][row, :n][None]
@@ -165,6 +167,60 @@ def test_teacher_student_and_predictor_match_raw_token_reference(module, bundle)
         pred = student.predictor(ref, pos, n[None], views["target_pos"][row, :t][None], t[None])
         torch.testing.assert_close(hidden[row, :n], ref[0])
         torch.testing.assert_close(predictions[row, :t], pred[0])
+        raw_views.append(ref[0])
+
+    projections = []
+    with student.proj_head.register_forward_hook(lambda _, args, output: projections.append(output)):
+        actual = module.shared_step(batch, 5, "val")
+        monkeypatch.setattr(module.ema_model, "encode_night", lambda _: pad_sequence(raw_nights, batch_first=True))
+        monkeypatch.setattr(student, "encode_views", lambda _: pad_sequence(raw_views, batch_first=True))
+        monkeypatch.setattr(
+            student,
+            "predict_views",
+            lambda hidden, v: student.predictor(
+                hidden, v["visible_pos"], v["visible_len"], v["target_pos"], v["target_len"]
+            ),
+        )
+        reference = module.shared_step(batch, 5, "val")
+    actual_projection, reference_projection = projections
+    assert actual_projection.size(0) == int(views["visible_len"].sum())
+    torch.testing.assert_close(actual_projection, reference_projection)
+    torch.testing.assert_close(actual, reference, equal_nan=True)
+
+
+@pytest.mark.parametrize("groups", ["both", "whole", "crop"])
+@torch.no_grad()
+def test_student_encoder_and_predictor_use_group_widths(module, bundle, groups):
+    # Whole-night rows have both more visible slots and more targets than crops.
+    batch = _batch(bundle, lengths=(20, 13))
+    views = batch["views"]
+    if groups != "both":
+        selected = views["is_crop"] == (groups == "crop")
+        views = batch["views"] = {name: value[selected] for name, value in views.items()}
+    if groups == "whole":
+        views["target_pos"] = views["target_pos"][:, :0]
+        views["target_len"].zero_()
+
+    model = module.model.eval()
+    encoder_shapes, predictor_shapes = [], []
+    with (
+        model.encoder.register_forward_pre_hook(
+            lambda _, args, kwargs: encoder_shapes.append(tuple(kwargs["position_ids"].shape)), with_kwargs=True
+        ),
+        model.predictor.register_forward_pre_hook(
+            lambda _, args: predictor_shapes.append((args[0].size(0), args[0].size(1), args[3].size(1)))
+        ),
+    ):
+        hidden = model.encode_views(batch)
+        prediction = model.predict_views(hidden, views)
+    expected = [
+        (int(mask.sum()), int(views["visible_len"][mask].max()), int(views["target_len"][mask].max()))
+        for mask in [~views["is_crop"], views["is_crop"]]
+        if mask.any()
+    ]
+    assert sorted(encoder_shapes) == sorted([(rows, visible) for rows, visible, _ in expected])
+    assert sorted(predictor_shapes) == sorted(expected)
+    assert torch.isfinite(prediction).all()
 
 
 @pytest.mark.parametrize("available", [[["breath"], ["heartbeat", "breath"]], [["breath"], ["breath"]]])
@@ -208,11 +264,18 @@ def test_tokenizers_receive_only_requested_night_tokens(module, bundle, availabl
 def test_encode_night_and_views_under_cpu_autocast(module, bundle):
     model = module.model.eval()
     batch = _batch(bundle, available=[["breath"], ["breath"]])
-    for encode in (model.encode_night, model.encode_views):
-        expected = encode(batch)
-        with torch.autocast("cpu", dtype=torch.bfloat16):
-            actual = encode(batch)
-        torch.testing.assert_close(actual.float(), expected, atol=0.03, rtol=0.03)
+
+    def encode_and_predict():
+        night = model.encode_night(batch)
+        hidden = model.encode_views(batch)
+        prediction = model.predict_views(hidden, batch["views"])
+        return night, hidden, prediction
+
+    expected = encode_and_predict()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        actual = encode_and_predict()
+    for value, reference in zip(actual, expected, strict=True):
+        torch.testing.assert_close(value.float(), reference, atol=0.03, rtol=0.03)
 
 
 def test_optimizer_step_updates_student_and_ema(module, bundle):

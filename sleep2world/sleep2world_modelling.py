@@ -67,9 +67,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             target = full_target[night[:, None], views["target_pos"]]
 
         hidden = self.model.encode_views(batch)
-        prediction = self.model.predictor(
-            hidden, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"]
-        )
+        prediction = self.model.predict_views(hidden, views)
         target_mask = torch.arange(target.shape[1], device=target.device) < views["target_len"][:, None]
         beta = prediction_cfg.smooth_l1_beta
         pred_loss = latent_prediction_loss(prediction, target, sigma, target_mask, beta)
