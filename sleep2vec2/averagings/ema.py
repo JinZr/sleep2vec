@@ -91,7 +91,11 @@ def clone_ema_model(student: nn.Module) -> nn.Module:
 
 
 def ema_update(student: nn.Module, teacher: nn.Module, momentum: float) -> None:
-    """In-place EMA update: teacher = m * teacher + (1 - m) * student."""
+    """In-place EMA update: teacher = m * teacher + (1 - m) * student.
+
+    Buffers (e.g. BatchNorm running statistics) are copied from the student: the teacher is only
+    forwarded in eval mode, so it would otherwise keep its initial running statistics.
+    """
     if teacher is None or student is None:
         return
     with torch.no_grad():
@@ -101,6 +105,12 @@ def ema_update(student: nn.Module, teacher: nn.Module, momentum: float) -> None:
             if p_student is None:
                 continue
             p_teacher.data.mul_(momentum).add_(p_student.data, alpha=1.0 - momentum)
+        student_buffers = dict(student.named_buffers())
+        for name, b_teacher in teacher.named_buffers():
+            b_student = student_buffers.get(name)
+            if b_student is None:
+                continue
+            b_teacher.copy_(b_student)
 
 
 def cosine_ema_momentum(step: int, total_steps: int, base_momentum: float, final_momentum: float = 1.0) -> float:
