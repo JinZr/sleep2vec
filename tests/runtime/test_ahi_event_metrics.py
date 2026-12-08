@@ -378,34 +378,39 @@ def test_compute_ahi_event_metrics_aggregates_windows_by_recording():
     assert metrics["ahi_pearson"] == pytest.approx(1.0)
 
 
-def test_compute_ahi_event_metrics_supports_second_level_masked_stage5_windows():
+@pytest.mark.parametrize("package", ["sleep2vec", "sleep2vec2", "sleep2expert"])
+def test_ahi_events_do_not_merge_across_unscored_gap(package: str):
+    ahi_module = importlib.import_module(f"{package}.metrics.ahi")
+    # Two scored stretches (seconds 0-19 and 40-59) around an unscored gap; each holds one 12 s event.
     second_valid_mask = np.zeros(60, dtype=np.bool_)
-    second_valid_mask[:15] = True
-    second_valid_mask[30:45] = True
-    truth = np.zeros(30, dtype=np.int64)
-    truth[5:19] = 1
-    score = np.full(30, 0.05, dtype=np.float32)
-    score[5:19] = 0.9
-    records = [
-        {
-            "path": "rec_a.npz",
-            "token_start": 0,
-            "truth": truth,
-            "score": score,
-            "true_ahi": np.float32(0.25),
-            "tst_hours": np.float32(4.0),
-            "stage5": np.array([2, 2], dtype=np.int64),
-            "second_valid_mask": second_valid_mask,
-        }
-    ]
+    second_valid_mask[:20] = True
+    second_valid_mask[40:] = True
+    truth = np.zeros(40, dtype=np.int64)
+    truth[8:32] = 1  # Compressed view: seconds 8-19 and 40-51 look like one 24 s event.
+    score = np.where(truth == 1, 0.9, 0.05).astype(np.float32)
+    tst_hours = 4.0
+    record = {
+        "path": "rec_a.npz",
+        "token_start": 0,
+        "truth": truth,
+        "score": score,
+        "true_ahi": np.float32(2 / tst_hours),
+        "tst_hours": np.float32(tst_hours),
+        "stage5": np.array([2, 2], dtype=np.int64),
+        "second_valid_mask": second_valid_mask,
+    }
 
-    metrics, threshold = compute_ahi_event_metrics(records, threshold=0.5)
+    prepared = ahi_module._prepare_ahi_record(record)
+    assert prepared.gt_segments == [[8, 19], [40, 51]]
+    assert not prepared.sleep_mask[20:40].any()
+
+    metrics, threshold = ahi_module.compute_ahi_event_metrics([record], threshold=0.5)
 
     assert threshold == 0.5
     assert metrics["ahi_event_precision"] == 1.0
     assert metrics["ahi_event_recall"] == 1.0
-    assert metrics["ahi_event_f1"] == 1.0
-    assert metrics["ahi_mae"] == 0.0
+    # Two predicted runs over four hours match the scalar AHI; a merged run would halve the prediction.
+    assert metrics["ahi_mae"] == pytest.approx(0.0)
 
 
 def test_compute_ahi_event_metrics_deduplicates_identical_windows_by_recording():

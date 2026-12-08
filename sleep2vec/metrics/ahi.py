@@ -109,10 +109,8 @@ def _prepare_ahi_record(record: Mapping[str, np.ndarray]) -> PreparedAHIRecord:
     if not np.isfinite(tst_hours) or tst_hours <= 0:
         raise ValueError(f"TST hours must be finite and > 0, got {tst_hours}")
 
-    gt_segments = merge_intervals(binary_sequence_to_segments(truth, interval=1))
-    gt_segments = filter_segments_by_duration(gt_segments, min_duration=AHI_MIN_EVENT_DURATION)
-
     stage5 = np.asarray(record["stage5"], dtype=np.int64).reshape(-1)
+    sleep_mask = np.repeat((stage5 > 0).astype(np.int64), 30)
     second_valid_mask_raw = record.get("second_valid_mask")
     if second_valid_mask_raw is not None:
         second_valid_mask = np.asarray(second_valid_mask_raw, dtype=np.bool_).reshape(-1)
@@ -127,14 +125,22 @@ def _prepare_ahi_record(record: Mapping[str, np.ndarray]) -> PreparedAHIRecord:
                 "AHI second_valid_mask valid-second count must match truth/score length: "
                 f"{int(second_valid_mask.sum())} vs {truth.shape[0]}"
             )
-        sleep_mask = np.repeat((stage5 > 0).astype(np.int64), 30)[second_valid_mask]
-    else:
-        if stage5.shape[0] * 30 != truth.shape[0]:
-            raise ValueError(
-                "AHI stage5 length must match the truth/score token count: "
-                f"{stage5.shape[0]} tokens vs {truth.shape[0]} seconds"
-            )
-        sleep_mask = np.repeat((stage5 > 0).astype(np.int64), 30)
+        # Keep unscored seconds on the timeline so events on either side of an unscored gap stay separate:
+        # an unscored second carries no event, is never predicted active, and is not counted as sleep.
+        full_truth = np.zeros(second_valid_mask.shape[0], dtype=np.int64)
+        full_truth[second_valid_mask] = truth
+        full_score = np.full(second_valid_mask.shape[0], -np.inf, dtype=np.float32)
+        full_score[second_valid_mask] = score
+        truth, score = full_truth, full_score
+        sleep_mask = sleep_mask * second_valid_mask
+    elif stage5.shape[0] * 30 != truth.shape[0]:
+        raise ValueError(
+            "AHI stage5 length must match the truth/score token count: "
+            f"{stage5.shape[0]} tokens vs {truth.shape[0]} seconds"
+        )
+
+    gt_segments = merge_intervals(binary_sequence_to_segments(truth, interval=1))
+    gt_segments = filter_segments_by_duration(gt_segments, min_duration=AHI_MIN_EVENT_DURATION)
 
     return PreparedAHIRecord(
         score=score,
