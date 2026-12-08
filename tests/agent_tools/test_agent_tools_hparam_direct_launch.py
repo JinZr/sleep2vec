@@ -806,7 +806,7 @@ def test_execution_probe_allows_untracked_experiment_artifacts(tmp_path: Path):
     (agent_tools / "__init__.py").write_text("")
     (agent_tools / "experiment_workspace.py").write_text("def commit_run_start(*args, **kwargs):\n    pass\n")
     (agent_tools / "runtime_lock.py").write_text("def runtime_lock(*args, **kwargs):\n    pass\n")
-    (repo / ".gitignore").write_text("*.log\n.codex-tmp/\n")
+    (repo / ".gitignore").write_text("*.log\narchive/\n")
     subprocess.run(["git", "add", "runtime_cli.py", "agent_tools", ".gitignore"], cwd=repo, check=True)
     commit = git_commit(repo, "fixture")
     artifact_dir = repo / "experiment" / "plan"
@@ -817,9 +817,9 @@ def test_execution_probe_allows_untracked_experiment_artifacts(tmp_path: Path):
     checkpoint = artifact_dir / "model.ckpt"
     checkpoint.write_bytes(b"checkpoint")
     (repo / "dataset.csv").write_text("value\nok\n")
-    ignored_tools = repo / ".codex-tmp"
-    ignored_tools.mkdir()
-    (ignored_tools / "tool.py").write_text("raise RuntimeError('not importable from the runtime root')\n")
+    (repo / "untracked_module.py").touch()
+    (repo / "archive").mkdir()
+    (repo / "archive" / "tool.py").touch()
     command = f"{shlex.quote(sys.executable)} -m runtime_cli --value ok"
     script = artifact_dir / "launch.sh"
     script.write_text(f"#!/usr/bin/env bash\n{command}\n")

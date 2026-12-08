@@ -83,9 +83,7 @@ class RunningAverageModelAverager(BaseModelAverager):
                 "Running-mean averager: averaged weights missing in checkpoint; restarting average from resume step."
             )
 
-    def on_train_batch_end(self, *, trainer, global_step: int) -> None:
-        if not self.enabled or self.averaged_model is None:
-            return
+    def _update(self, *, trainer, global_step: int) -> None:
         step = global_step + 1  # Lightning global_step is zero-based
         update_due = step >= self.start_step and (step - self.start_step) % self.average_period == 0
         if not update_due:

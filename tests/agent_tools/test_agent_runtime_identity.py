@@ -20,10 +20,6 @@ GIT_COMMANDS = [
     ["git", "rev-parse", "--show-toplevel"],
     ["git", "status", "--porcelain", "--untracked-files=no"],
     ["git", "ls-files", "-v", "-z", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
-    ["git", "ls-files", "--others", "--exclude-standard", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
-    ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
-    ["git", "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory"],
-    ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"],
 ]
 
 
@@ -43,7 +39,7 @@ def identity_probe(tmp_path, monkeypatch):
         subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
         for command, stdout in zip(
             GIT_COMMANDS,
-            ("a" * 40 + "\n", str(tmp_path) + "\n", "", "", "", "", "", ""),
+            ("a" * 40 + "\n", str(tmp_path) + "\n", "", ""),
         )
     ]
     monkeypatch.setattr(subprocess, "run", lambda command, **_kwargs: results[GIT_COMMANDS.index(command)])
@@ -114,24 +110,9 @@ def test_runtime_identity_git_oserror_precedes_runtime_reads(monkeypatch, capsys
     assert output.out == output.err == ""
 
 
-@pytest.mark.parametrize(
-    ("tracked", "untracked", "ignored", "diagnostic"),
-    [
-        (
-            " M runtime_cli.py\n",
-            "new_module.py\n",
-            "ignored_module.py\n",
-            "Target runtime has tracked worktree changes; launch requires a clean commit.",
-        ),
-        ("", "new_module.py\n", "", "Target runtime has untracked or ignored Python code"),
-        ("", "", "ignored_module.py\n", "Target runtime has untracked or ignored Python code"),
-    ],
-)
-def test_runtime_identity_worktree_checks_precede_runtime_reads(
-    monkeypatch, capsys, identity_probe, tracked, untracked, ignored, diagnostic
-):
+def test_runtime_identity_worktree_checks_precede_runtime_reads(monkeypatch, capsys, identity_probe):
     program, results, _payload = identity_probe
-    results[2].stdout, results[4].stdout, results[5].stdout = tracked, untracked, ignored
+    results[2].stdout = " M runtime_cli.py\n"
     monkeypatch.setattr(importlib.util, "find_spec", lambda _module: pytest.fail("must not resolve module"))
     monkeypatch.setattr(Path, "read_bytes", lambda _path: pytest.fail("must not read frozen artifact"))
 
@@ -141,7 +122,7 @@ def test_runtime_identity_worktree_checks_precede_runtime_reads(
     assert error.value.code == 2
     output = capsys.readouterr()
     assert output.out == ""
-    assert output.err.startswith(diagnostic)
+    assert "Target runtime has tracked worktree changes" in output.err
 
 
 def test_runtime_identity_drift_precedes_artifact_reads(monkeypatch, capsys, identity_probe):
@@ -188,30 +169,10 @@ def runtime_repo(tmp_path):
     repo = tmp_path / "runtime"
     repo.mkdir()
     (repo / "runtime_cli.py").write_text("pass\n")
-    (repo / ".gitignore").write_text("ignored_repo/\n")
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
-    subprocess.run(["git", "add", "runtime_cli.py", ".gitignore"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "runtime_cli.py"], cwd=repo, check=True)
     git_commit(repo, "Initialize runtime fixture")
     return repo
-
-
-def test_runtime_identity_rejects_ignored_nested_repository_code(runtime_repo):
-    nested = runtime_repo / "ignored_repo"
-    nested.mkdir()
-    (nested / "nested_module.py").write_text("pass\n")
-    subprocess.run(["git", "init", "-q", str(nested)], check=True)
-
-    result = subprocess.run(
-        [sys.executable, "-c", python_programs.source("managed_scheduler.runtime_identity"), "runtime_cli"],
-        cwd=runtime_repo,
-        text=True,
-        capture_output=True,
-        timeout=SUBPROCESS_WAIT_SECONDS,
-    )
-
-    assert result.returncode == 2
-    assert result.stdout == ""
-    assert "Target runtime has untracked or ignored Python code" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -238,62 +199,6 @@ def test_runtime_identity_rejects_index_hidden_tracked_python_changes(runtime_re
     assert result.returncode == 2
     assert result.stdout == ""
     assert "index-hidden tracked Python code changes" in result.stderr
-
-
-@pytest.mark.parametrize("ignored", [False, True], ids=["untracked", "ignored"])
-def test_runtime_identity_rejects_symlinked_package_directories(runtime_repo, tmp_path, ignored):
-    package = tmp_path / "outside-package"
-    package.mkdir()
-    (package / "module.py").write_text("VALUE = 1\n")
-    (runtime_repo / "plugin").symlink_to(package, target_is_directory=True)
-    if ignored:
-        (runtime_repo / ".git" / "info" / "exclude").write_text("plugin\n")
-
-    result = subprocess.run(
-        [sys.executable, "-c", python_programs.source("managed_scheduler.runtime_identity"), "runtime_cli"],
-        cwd=runtime_repo,
-        text=True,
-        capture_output=True,
-        timeout=SUBPROCESS_WAIT_SECONDS,
-    )
-
-    assert result.returncode == 2
-    assert result.stdout == ""
-    assert "Target runtime has untracked or ignored Python code" in result.stderr
-
-
-def test_runtime_identity_rejects_sourceless_bytecode(runtime_repo):
-    (runtime_repo / ".git" / "info" / "exclude").write_text("orphan.pyc\n")
-    (runtime_repo / "orphan.pyc").write_bytes(b"sourceless bytecode")
-
-    result = subprocess.run(
-        [sys.executable, "-c", python_programs.source("managed_scheduler.runtime_identity"), "runtime_cli"],
-        cwd=runtime_repo,
-        text=True,
-        capture_output=True,
-        timeout=SUBPROCESS_WAIT_SECONDS,
-    )
-
-    assert result.returncode == 2
-    assert result.stdout == ""
-    assert "Target runtime has untracked or ignored Python code" in result.stderr
-
-
-def test_runtime_identity_allows_non_sourceless_bytecode(runtime_repo):
-    (runtime_repo / "runtime_cli.pyc").write_bytes(b"legacy cache with source")
-    cache_dir = runtime_repo / "__pycache__"
-    cache_dir.mkdir()
-    (cache_dir / "orphan.cpython-310.pyc").write_bytes(b"normal cache layout")
-
-    result = subprocess.run(
-        [sys.executable, "-c", python_programs.source("managed_scheduler.runtime_identity"), "runtime_cli"],
-        cwd=runtime_repo,
-        text=True,
-        capture_output=True,
-        timeout=SUBPROCESS_WAIT_SECONDS,
-    )
-
-    assert result.returncode == 0, result.stderr
 
 
 def test_runtime_identity_rejects_nonexistent_planned_commit(runtime_repo):

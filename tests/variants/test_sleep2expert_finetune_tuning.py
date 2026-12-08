@@ -537,7 +537,7 @@ def test_shared_step_adds_downstream_moe_zloss_only_when_enabled(monkeypatch):
         fake_downstream_moe_regularization,
     )
     monkeypatch.setattr(module, "log", lambda name, value, **kwargs: logged.setdefault(name, value.detach()))
-    monkeypatch.setattr(module, "_compute_loss", lambda logits, batch: (torch.tensor(2.0), 4))
+    monkeypatch.setattr(module, "_compute_loss", lambda logits, batch: (torch.tensor(2.0), 4, 4.0))
     monkeypatch.setattr(module, "_extract_valid_predictions", lambda batch, logits: None)
 
     loss = module._shared_step({}, stage="train", model=DummyModel())
@@ -573,7 +573,7 @@ def test_eval_steps_log_downstream_moe_metrics_when_aux_is_available(monkeypatch
 
     logged = {}
     monkeypatch.setattr(module, "log", lambda name, value, **kwargs: logged.setdefault(name, value.detach()))
-    monkeypatch.setattr(module, "_compute_loss", lambda logits, batch: (torch.tensor(2.0), 6))
+    monkeypatch.setattr(module, "_compute_loss", lambda logits, batch: (torch.tensor(2.0), 6, 6.0))
     monkeypatch.setattr(module, "_extract_valid_predictions", lambda batch, logits: None)
 
     assert module._shared_step(batch, stage="val", model=DummyEvalModel()) is None
@@ -606,7 +606,7 @@ def test_main_conservative_mode_does_not_collect_train_aux_or_add_moe_loss(monke
         fail_downstream_moe_regularization,
     )
     monkeypatch.setattr(module, "log", lambda name, value, **kwargs: logged.setdefault(name, value.detach()))
-    monkeypatch.setattr(module, "_compute_loss", lambda logits, batch: (torch.tensor(2.0), 4))
+    monkeypatch.setattr(module, "_compute_loss", lambda logits, batch: (torch.tensor(2.0), 4, 4.0))
     monkeypatch.setattr(module, "_extract_valid_predictions", lambda batch, logits: None)
 
     loss = module._shared_step({}, stage="train", model=DummyModel())

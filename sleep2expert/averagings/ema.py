@@ -64,9 +64,7 @@ class EmaModelAverager(BaseModelAverager):
             state_dict.update(ema_state)
             checkpoint["state_dict"] = state_dict
 
-    def on_train_batch_end(self, *, trainer, global_step: int) -> None:
-        if not self.enabled:
-            return
+    def _update(self, *, trainer, global_step: int) -> None:
         momentum = self._momentum_for_step(global_step, trainer)
         ema_update(self.student, self.averaged_model, momentum=momentum)
 

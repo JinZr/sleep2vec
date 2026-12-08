@@ -343,7 +343,7 @@ def test_arousal_masked_bce_counts_overlapping_subtype_targets():
     targets[0, 0, 0:2] = 1.0
     logits = torch.zeros_like(targets)
 
-    loss, valid_count = module._compute_loss(logits, {"tokens": {"arousal": targets}})
+    loss, valid_count, loss_weight = module._compute_loss(logits, {"tokens": {"arousal": targets}})
 
     assert valid_count == 120
     assert torch.isclose(loss, torch.tensor(math.log(2.0)))

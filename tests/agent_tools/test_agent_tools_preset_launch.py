@@ -315,17 +315,41 @@ def test_preset_launch_rechecks_artifacts_in_the_actual_start_command(
             run_evidence.stop_process_group({}, identity)
 
 
-def test_preset_launch_rechecks_clean_runtime_in_the_actual_start_command(tmp_path, preset_runtime, monkeypatch):
+def test_preset_launch_does_not_scan_untracked_or_ignored_paths(tmp_path, preset_runtime, monkeypatch):
+    plan_dir, _plan_data = _plan(tmp_path, preset_runtime, monkeypatch)
+    for name, value in preset_runtime["env"].items():
+        monkeypatch.setenv(name, value)
+    workdir = Path(preset_runtime["execution"]["workdir"])
+    (workdir / "untracked_module.py").touch()
+    (workdir / ".git" / "info" / "exclude").write_text("archive/\n")
+    (workdir / "archive").mkdir()
+    (workdir / "archive" / "old_module.py").touch()
+    trace = tmp_path / "git.trace"
+    monkeypatch.setenv("GIT_TRACE", str(trace))
+
+    result = experiments.launch_preset_run(plan_dir, dry_run=False)
+
+    assert result.started_keys
+    assert _wait_status(preset_runtime["workspace"], {"completed", "failed"})["status"] == "completed"
+    commands = trace.read_text()
+    assert "git status --porcelain --untracked-files=no" in commands
+    assert "--others" not in commands
+    assert "--ignored" not in commands
+
+
+def test_preset_launch_rechecks_hidden_tracked_code_in_the_actual_start_command(tmp_path, preset_runtime, monkeypatch):
     plan_dir, plan = _plan(tmp_path, preset_runtime, monkeypatch)
     for name, value in preset_runtime["env"].items():
         monkeypatch.setenv(name, value)
-    shadow = Path(preset_runtime["execution"]["workdir"]) / "shadow_module.py"
+    workdir = Path(preset_runtime["execution"]["workdir"])
+    script = PRESET_SCRIPTS["sleep2vec"]
+    subprocess.run(["git", "update-index", "--assume-unchanged", script], cwd=workdir, check=True)
     original_merge = experiments.merge_run_manifest
 
     def merge(workspace, rows, **kwargs):
         committed = original_merge(workspace, rows, **kwargs)
-        if rows[0]["status"] == "launched" and not shadow.exists():
-            shadow.write_text("VALUE = 1\n")
+        if rows[0]["status"] == "launched":
+            (workdir / script).write_text("raise AssertionError('changed after claim')\n")
         return committed
 
     monkeypatch.setattr(experiments, "merge_run_manifest", merge)
@@ -334,7 +358,9 @@ def test_preset_launch_rechecks_clean_runtime_in_the_actual_start_command(tmp_pa
 
     assert result.launch_rows[0]["status"] == "launch_failed"
     assert not result.started_keys
-    assert read_run_manifest(preset_runtime["workspace"])[0]["status"] == "launch_failed"
+    (row,) = read_run_manifest(preset_runtime["workspace"])
+    assert row["status"] == "launch_failed"
+    assert "index-hidden tracked Python code changes" in row["scheduler_reason"]
     assert not preset_runtime["payload"].exists()
     assert not (Path(plan["runs"][0]["run_dir"]) / "pid").exists()
 

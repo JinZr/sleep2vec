@@ -154,7 +154,7 @@ class Sleep2vecFinetuning(pl.LightningModule):
         self._arousal_eval_threshold_fallback_subtypes: list[str] | None = None
         self._arousal_train_pointwise_counts = np.zeros((len(AROUSAL_SUBTYPES), 3), dtype=np.int64)
         self._eval_loss_sums = {"val": 0.0, "test": 0.0}
-        self._eval_loss_counts = {"val": 0, "test": 0}
+        self._eval_loss_weights = {"val": 0.0, "test": 0.0}
 
         # Optional tensor diagnostics (borrowed from icefall)
         self._diagnostic = None
@@ -318,9 +318,9 @@ class Sleep2vecFinetuning(pl.LightningModule):
             valid_count = 0
             loss = None
         else:
-            loss, valid_count = loss_info
+            loss, valid_count, loss_weight = loss_info
             eval_loss_sums = getattr(self, "_eval_loss_sums", {})
-            eval_loss_counts = getattr(self, "_eval_loss_counts", {})
+            eval_loss_weights = getattr(self, "_eval_loss_weights", {})
             if stage == "train":
                 self.log(
                     f"{stage}_loss",
@@ -331,9 +331,9 @@ class Sleep2vecFinetuning(pl.LightningModule):
                     on_epoch=True,
                     batch_size=max(valid_count, 1),
                 )
-            elif stage in eval_loss_sums and stage in eval_loss_counts:
-                eval_loss_sums[stage] += float(loss.detach().item()) * valid_count
-                eval_loss_counts[stage] += int(valid_count)
+            elif stage in eval_loss_sums and stage in eval_loss_weights:
+                eval_loss_sums[stage] += float(loss.detach().item()) * loss_weight
+                eval_loss_weights[stage] += loss_weight
 
         if self._is_survival_task():
             return loss if stage == "train" else None
@@ -370,11 +370,18 @@ class Sleep2vecFinetuning(pl.LightningModule):
         return loss if stage == "train" else None
 
     def _compute_loss(self, logits, batch):
+        """Return ``(loss, valid_count, loss_weight)`` or ``None`` when the batch has no valid labels.
+
+        ``loss_weight`` is the denominator of the batch mean, so eval batches combine into the dataset mean:
+        the target-class weight sum for class-weighted cross-entropy, otherwise ``valid_count``.
+        """
         if self._is_survival_task():
-            return self._compute_survival_loss(logits, batch)
+            loss_info = self._compute_survival_loss(logits, batch)
+            return None if loss_info is None else (*loss_info, float(loss_info[1]))
 
         if self._is_multilabel_classification_task():
-            return self._compute_multilabel_loss(logits, batch)
+            loss_info = self._compute_multilabel_loss(logits, batch)
+            return None if loss_info is None else (*loss_info, float(loss_info[1]))
 
         targets = self._get_targets(batch)
 
@@ -383,7 +390,8 @@ class Sleep2vecFinetuning(pl.LightningModule):
             if not valid_mask.any():
                 return None
             loss = self._multilabel_loss(logits, targets.float())[valid_mask].mean()
-            return loss, int(valid_mask.sum().item())
+            valid_count = int(valid_mask.sum().item())
+            return loss, valid_count, float(valid_count)
 
         if self.args.is_classification:
             logits_flat = logits.view(-1, logits.size(-1))
@@ -392,7 +400,12 @@ class Sleep2vecFinetuning(pl.LightningModule):
             if not valid_mask.any():
                 return None
             loss = self._classification_loss(logits_flat, targets_flat)
-            return loss, int(valid_mask.sum().item())
+            valid_count = int(valid_mask.sum().item())
+            class_weight = self._classification_loss.weight
+            if class_weight is None:
+                return loss, valid_count, float(valid_count)
+            # Weighted cross-entropy averages over the target-class weights, not over the valid targets.
+            return loss, valid_count, float(class_weight[targets_flat[valid_mask]].sum().item())
 
         logits_flat = logits.view(-1)
         targets_flat = targets.view(-1).float()
@@ -402,7 +415,8 @@ class Sleep2vecFinetuning(pl.LightningModule):
         preds = logits_flat[valid_mask]
         valid_targets = targets_flat[valid_mask]
         loss = self._regression_loss(preds, valid_targets)
-        return loss, int(valid_targets.numel())
+        valid_count = int(valid_targets.numel())
+        return loss, valid_count, float(valid_count)
 
     def _compute_survival_loss(self, logits, batch):
         metadata = batch["metadata"]
@@ -1447,17 +1461,17 @@ class Sleep2vecFinetuning(pl.LightningModule):
 
     def _log_eval_loss(self, stage: str) -> None:
         eval_loss_sums = getattr(self, "_eval_loss_sums", {})
-        eval_loss_counts = getattr(self, "_eval_loss_counts", {})
-        if stage not in eval_loss_sums or stage not in eval_loss_counts:
+        eval_loss_weights = getattr(self, "_eval_loss_weights", {})
+        if stage not in eval_loss_sums or stage not in eval_loss_weights:
             return
 
         loss_sum = float(eval_loss_sums[stage])
-        loss_count = int(eval_loss_counts[stage])
+        loss_weight = float(eval_loss_weights[stage])
         eval_loss_sums[stage] = 0.0
-        eval_loss_counts[stage] = 0
+        eval_loss_weights[stage] = 0.0
 
         stats = torch.tensor(
-            [loss_sum, float(loss_count)],
+            [loss_sum, loss_weight],
             dtype=torch.float64,
             device=torch.device(getattr(self.args, "device", "cpu")),
         )
@@ -1468,13 +1482,13 @@ class Sleep2vecFinetuning(pl.LightningModule):
             else:  # pragma: no cover - trainer-less distributed fallback
                 dist.all_reduce(stats, op=dist.ReduceOp.SUM)
 
-        global_loss_count = int(stats[1].item())
-        if global_loss_count == 0:
+        global_loss_weight = float(stats[1].item())
+        if global_loss_weight == 0.0:
             return
 
         self.log(
             f"{stage}_loss",
-            float(stats[0].item()) / global_loss_count,
+            float(stats[0].item()) / global_loss_weight,
             prog_bar=True,
             logger=True,
             sync_dist=False,
@@ -1748,6 +1762,11 @@ class Sleep2vecFinetuning(pl.LightningModule):
             )
 
         return preds, gts
+
+    def on_train_start(self):
+        super().on_train_start()
+        if self.model_averager is not None:
+            self.model_averager.on_train_start(self.trainer)
 
     def on_train_batch_end(self, outputs, batch, batch_idx):
         super().on_train_batch_end(outputs, batch, batch_idx)
