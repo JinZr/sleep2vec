@@ -149,3 +149,14 @@ def test_custom_labels_require_explicit_scalar_or_binary_task():
     apply_task_flags(args, TaskConfig("regression", 1, False, "val_mae", "min"))
     assert args.label_source_name == "custom" and args.output_dim == 1
     assert not args.is_seq and not args.is_classification
+
+
+@pytest.mark.parametrize(("label", "head"), [("stage5", "regression"), ("age", "classification")])
+def test_finetune_head_must_match_resolved_task(tmp_path, label, head):
+    raw = yaml.safe_load(FINETUNE_PATH.read_text())
+    del raw["finetune"]["task"]
+    raw["model"]["head"]["name"] = head
+    path = tmp_path / "finetune.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=r"model\.head\.name"):
+        apply_finetune_config(Namespace(config=path, label_name=label))

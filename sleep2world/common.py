@@ -258,6 +258,9 @@ def apply_finetune_config(args):
     args.test_dataset_names = data.test_dataset_names
     args.finetune_tuning = bundle.finetune.tuning
     apply_task_flags(args, bundle.finetune.task)
+    task_type = "classification" if args.is_classification else "regression"
+    if bundle.model.head.name != task_type:
+        raise ValueError(f"model.head.name must be {task_type!r} for label {args.label_name!r}.")
     validate_and_apply_imbalance_config(args, bundle.finetune)
     return bundle, bundle.model
 

@@ -30,7 +30,7 @@ class Sleep2worldDownstreamModel(nn.Module):
         )
 
     def forward(self, batch):
-        hidden = self.backbone.encode_night(batch, input_channels_only=True)
+        hidden = self.backbone.encode_night(batch)
         if not self.is_seq:
             hidden = self.temporal_agg(hidden, batch["length"])
         return self.head(hidden)

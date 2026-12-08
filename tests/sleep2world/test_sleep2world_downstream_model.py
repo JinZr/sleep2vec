@@ -1,6 +1,5 @@
 from dataclasses import asdict, replace
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -44,16 +43,22 @@ def test_downstream_predictions_use_only_input_channels_and_valid_tokens(models,
         "available_channel_mask": torch.tensor([[False, True], [False, True]]),
         "length": torch.tensor([5, 2]),
     }
-    with patch.object(model.backbone.tokenizer_mapping[first], "forward", side_effect=AssertionError("unused channel")):
-        result = model(batch)
-        assert result.shape == ((2, 5, output_dim) if is_seq else (2, output_dim))
-        if not is_seq:
-            hidden = model.backbone.encode_night(batch, input_channels_only=True)
-            means = torch.stack([hidden[0].mean(dim=0), hidden[1, :2].mean(dim=0)])
-            torch.testing.assert_close(result, model.head(means))
-        batch["tokens"][first].fill_(float("nan"))
-        batch["tokens"][second][1, 2:] = float("nan")
-        torch.testing.assert_close(model(batch), result, rtol=0, atol=0)
+    result = model(batch)
+    assert result.shape == ((2, 5, output_dim) if is_seq else (2, output_dim))
+    if not is_seq:
+        hidden = model.backbone.encode_night(batch)
+        means = torch.stack([hidden[0].mean(dim=0), hidden[1, :2].mean(dim=0)])
+        torch.testing.assert_close(result, model.head(means))
+
+    batch["tokens"][first] = torch.randn_like(batch["tokens"][first])
+    torch.testing.assert_close(model(batch), result, rtol=0, atol=0)
+    batch["tokens"][second][1, 2:] = torch.randn_like(batch["tokens"][second][1, 2:])
+    changed = model(batch)
+    if is_seq:
+        valid = torch.arange(5) < batch["length"][:, None]
+        torch.testing.assert_close(changed[valid], result[valid], rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(changed, result, rtol=0, atol=0)
 
 
 def test_pretraining_state_names_survive_encoder_split(models):

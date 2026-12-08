@@ -17,16 +17,10 @@ class Sleep2worldEncoder(nn.Module):
         self.embedding_projection = nn.Linear(feature_dim, hidden_size)
 
     def encode(self, tokens, channel_mask, position_ids, attention_mask):
-        encoded = {}
+        channel_tokens = []
         for i, (name, tokenizer) in enumerate(self.tokenizer_mapping.items()):
-            if name not in tokens:
-                continue
             raw = tokens[name].masked_fill(~channel_mask[:, i, None, None], 0)
-            encoded[name] = tokenizer(raw)
-        channel_tokens = list(encoded.values())
-        if len(encoded) != len(self.tokenizer_mapping):
-            zero = torch.zeros_like(channel_tokens[0])
-            channel_tokens = [encoded.get(name, zero) for name in self.tokenizer_mapping]
+            channel_tokens.append(tokenizer(raw))
         fused = self.fusion(torch.stack(channel_tokens, dim=2), channel_mask)
         return self.encoder(
             inputs_embeds=self.embedding_projection(fused),
@@ -34,20 +28,11 @@ class Sleep2worldEncoder(nn.Module):
             attention_mask=attention_mask,
         ).last_hidden_state
 
-    def encode_night(self, batch, *, input_channels_only=False):
+    def encode_night(self, batch):
         length = batch["length"]
-        tokens = batch["tokens"]
-        width = next(iter(tokens.values())).size(1)
+        width = next(iter(batch["tokens"].values())).size(1)
         positions = torch.arange(width, device=length.device).expand(len(length), -1)
-        valid = positions < length[:, None]
-        available = batch["available_channel_mask"]
-        if input_channels_only:
-            tokens = {
-                name: tokens[name].masked_fill(~valid.unsqueeze(-1), 0)
-                for i, name in enumerate(self.tokenizer_mapping)
-                if available[:, i].any()
-            }
-        return self.encode(tokens, available, positions, valid)
+        return self.encode(batch["tokens"], batch["available_channel_mask"], positions, positions < length[:, None])
 
 
 class Sleep2worldPretrainModel(Sleep2worldEncoder):
