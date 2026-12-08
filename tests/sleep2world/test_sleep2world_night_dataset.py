@@ -80,7 +80,8 @@ def test_sleep2vec2_preset_and_reject_windowed_records(tmp_path):
             NightDataset(**DATA_ARGS, load_preset_path=preset, split="train")
 
 
-def test_loaders_collate_mixed_nights(night_index):
+def test_loaders_collate_mixed_nights(night_index, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     views_cfg = replace(load_pretrain_config(PRETRAIN_CONFIG).data.views, channel_groups={"all": ["ecg", "breath"]})
     train, val = build_pretrain_dataloaders(
         **DATA_ARGS,
@@ -94,7 +95,7 @@ def test_loaders_collate_mixed_nights(night_index):
     assert isinstance(train.sampler, RandomSampler) and train.drop_last
     assert isinstance(val.sampler, SequentialSampler) and not val.drop_last
     assert not train.persistent_workers and not val.persistent_workers
-    assert train.pin_memory == val.pin_memory == torch.cuda.is_available()
+    assert not train.pin_memory and not val.pin_memory
     batch = next(iter(train))
     assert batch["length"].dtype == torch.long
     assert batch["available_channel_mask"].dtype == torch.bool

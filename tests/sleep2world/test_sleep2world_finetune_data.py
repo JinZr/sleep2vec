@@ -21,7 +21,8 @@ CHANNELS = dict(
 
 
 @pytest.mark.parametrize("use_preset", [False, True])
-def test_labelled_nights_trim_remap_and_batch(tmp_path, use_preset):
+def test_labelled_nights_trim_remap_and_batch(tmp_path, use_preset, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     rows = []
     for name, split, site, n, labels in [
         ("train", "train", "northern-clinic", 4, [0, 1, 2, 3]),
@@ -69,6 +70,7 @@ def test_labelled_nights_trim_remap_and_batch(tmp_path, use_preset):
         is_seq=True,
         is_classification=True,
     )
+    assert all(not loader.pin_memory for loader in (train, val, test))
     assert isinstance(train.sampler, RandomSampler)
     assert isinstance(val.sampler, SequentialSampler)
     assert len(train.dataset) == len(test.dataset) == 1

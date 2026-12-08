@@ -36,7 +36,7 @@ python -m sleep2world.pretrain \
   --version-name whole-night --devices 0 --batch-size 2
 ```
 
-The data loaders pin batches in host memory when CUDA is available and keep workers alive across epochs whenever the worker count is positive. Each night contributes four bytes times its token count times the sum of its available channels’ input dimensions. At 1,535 tokens with all 11 channels, the upper bound is about 122 MB per night, or `num_workers × 2 × batch_size × 122 MB` for prefetched raw inputs per loader. Reduce `--num-workers` as you increase `--batch-size` to limit host memory use.
+The data loaders use pageable host memory and keep workers alive across epochs whenever the worker count is positive. Each night contributes four bytes times its token count times the sum of its available channels’ input dimensions. At 1,535 tokens with all 11 channels, the upper bound is about 122 MB per night, or `num_workers × 2 × batch_size × 122 MB` for prefetched raw inputs per loader. Reduce `--num-workers` as you increase `--batch-size` to limit host memory use.
 
 Use `--pretrain-preset-path` for a whole-night preset. To initialize matching student weights from a pretrain checkpoint, use `--pretrained-backbone-path`. The teacher then starts from the initialized student. Use `--ckpt-path` to resume Lightning's full training state. W&B logs to `sleep2world-pretrain`, and checkpoints go to `log-pretrain/<run_name>/checkpoints`. A fresh run requires a run directory containing no files.
 
