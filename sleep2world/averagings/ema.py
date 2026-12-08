@@ -20,7 +20,7 @@ class EmaModelAverager(BaseModelAverager):
     def __init__(self, cfg: ModelAveragingConfig, student: nn.Module):
         params = dict(cfg.params or {})
         enabled = bool(params.get("enabled", False))
-        use_for_eval = bool(params.get("use_for_eval", True))
+        use_for_eval = params["use_for_eval"] if enabled else False
         state_prefix = params.get("state_prefix") or "ema_model"
         super().__init__(name="ema", student=student, use_for_eval=use_for_eval, state_prefix=state_prefix)
         self.base_momentum = float(params.get("base_momentum", 0.996))

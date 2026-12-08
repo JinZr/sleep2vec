@@ -57,6 +57,31 @@ def test_ema_teacher_required(tmp_path):
         load_pretrain_config(path)
 
 
+@pytest.mark.parametrize(
+    ("source", "loader"), [(CONFIG_PATH, load_pretrain_config), (FINETUNE_PATH, load_finetune_config)]
+)
+@pytest.mark.parametrize("value", [None, "false"])
+def test_enabled_ema_requires_explicit_boolean_eval_policy(tmp_path, source, loader, value):
+    raw = yaml.safe_load(source.read_text())
+    params = raw["model_averaging"]["params"]
+    if value is None:
+        del params["use_for_eval"]
+    else:
+        params["use_for_eval"] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=r"model_averaging\.params\.use_for_eval"):
+        loader(path)
+
+
+def test_disabled_finetune_ema_does_not_require_eval_policy(tmp_path):
+    raw = yaml.safe_load(FINETUNE_PATH.read_text())
+    raw["model_averaging"]["params"] = {"enabled": False}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    assert load_finetune_config(path).averaging.params == {"enabled": False}
+
+
 def test_unknown_data_mask_rate(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     raw["data"]["mask_rate"] = 0.15

@@ -243,6 +243,8 @@ class ModelAveragingConfig:
         )
         if type(self.params["enabled"]) is not bool:
             raise ValueError("model_averaging.params.enabled must be a boolean.")
+        if self.params["enabled"] and type(self.params.get("use_for_eval")) is not bool:
+            raise ValueError("model_averaging.params.use_for_eval must be an explicit boolean when EMA is enabled.")
 
 
 @dataclass
