@@ -96,6 +96,11 @@ class Sleep2worldFinetuning(pl.LightningModule):
         if self.args.label_name == "ahi" and self._ahi_eval_threshold is None:
             raise ValueError("AHI test/inference requires a validation-fitted ahi_eval_threshold in the checkpoint.")
 
+    def on_train_start(self):
+        super().on_train_start()
+        if self.model_averager is not None:
+            self.model_averager.on_train_start(self.trainer)
+
     def on_train_batch_end(self, outputs, batch, batch_idx):
         super().on_train_batch_end(outputs, batch, batch_idx)
         if self.model_averager is not None:

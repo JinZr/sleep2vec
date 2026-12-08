@@ -9,8 +9,9 @@ import yaml
 
 from sleep2vec2.config import load_model_config
 from sleep2vec2.pretrain_model import Sleep2vecPretrainModel
+from sleep2world.averagings.ema import EmaModelAverager
 from sleep2world.checkpoints import load_pretrain_init_weights
-from sleep2world.config import load_pretrain_config
+from sleep2world.config import ModelAveragingConfig, load_pretrain_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
 from sleep2world.modules.channel_fusion import ChannelSetFusion
@@ -123,8 +124,9 @@ def test_encoder_and_predictor_ignore_hidden_times_channels_and_padding(bundle):
 
 
 def test_optimizer_step_updates_student_and_ema(module, bundle):
-    module.trainer = SimpleNamespace(estimated_stepping_batches=10, global_step=1)
+    module.trainer = SimpleNamespace(estimated_stepping_batches=10, global_step=0)
     module.on_fit_start()
+    module.on_train_start()
     optimizers, _ = module.configure_optimizers()
     optimizer = optimizers[0]
     student = module.model
@@ -159,10 +161,48 @@ def test_optimizer_step_updates_student_and_ema(module, bundle):
         assert any(p.grad is not None and p.grad.isfinite().all() and p.grad.abs().sum() > 0 for p in part.parameters())
     assert all(p.grad is None and not p.requires_grad for p in module.ema_model.parameters())
     optimizer.step()
+    module.trainer.global_step += 1
     module.on_train_batch_end(loss, batch, 0)
     updated = module.ema_model.embedding_projection.weight
     assert not torch.equal(updated, before)
     assert not torch.equal(updated, student.embedding_projection.weight)
+
+
+@torch.no_grad()
+def _run_batches(batch_steps: list[int], *, start_step: int = 0):
+    """Feed batch-end hooks; the student weights only change when global_step advances (an optimizer step)."""
+    student = torch.nn.Linear(2, 1, bias=False)
+    student.weight.zero_()
+    cfg = ModelAveragingConfig(name="ema", params={"enabled": True, "base_momentum": 0.9, "use_for_eval": False})
+    averager = EmaModelAverager(cfg, student)
+    trainer = SimpleNamespace(estimated_stepping_batches=100, global_step=0)
+    averager.on_fit_start(trainer)
+    trainer.global_step = start_step
+    averager.on_train_start(trainer)
+    for global_step in batch_steps:
+        trainer.global_step = global_step
+        student.weight.fill_(float(global_step))
+        averager.on_train_batch_end(trainer=trainer, global_step=global_step)
+    return averager.averaged_model
+
+
+def test_averager_updates_once_per_optimizer_step_under_gradient_accumulation():
+    # accumulate_grad_batches=3: global_step only advances on every third batch.
+    accumulated = _run_batches([0, 0, 1, 1, 1, 2, 2, 2, 3])
+    stepwise = _run_batches([1, 2, 3])
+
+    torch.testing.assert_close(accumulated.weight, stepwise.weight)
+    assert not torch.equal(stepwise.weight, torch.zeros_like(stepwise.weight))
+
+
+def test_averager_does_not_update_before_first_optimizer_step_after_resume():
+    # Resumed at optimizer step 10 with accumulation: batches before the next step must not touch the average.
+    before_step = _run_batches([10, 10], start_step=10)
+    torch.testing.assert_close(before_step.weight, torch.zeros_like(before_step.weight))
+
+    resumed = _run_batches([10, 10, 11], start_step=10)
+    direct = _run_batches([11], start_step=10)
+    torch.testing.assert_close(resumed.weight, direct.weight)
 
 
 @torch.no_grad()
