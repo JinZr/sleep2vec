@@ -11,7 +11,7 @@ from torch.utils.data import Dataset
 
 from sleep2world.common import get_task_label_source_name, remap_stage_labels
 
-from .utils import default_extractor, default_tokenizer
+from .utils import default_extractor, default_tokenizer, load_builtin_ahi_metadata
 
 
 @dataclass
@@ -113,6 +113,11 @@ class NightDataset(Dataset):
         if index is not None or self.require_all_channels or self.label_channel is not None:
             with ThreadPoolExecutor() as executor:
                 records = [record for record in executor.map(self._scan_night, records) if record is not None]
+        if self.label_channel == "ahi" and not records:
+            raise ValueError(
+                "No valid samples remain for the Built-in AHI contract. "
+                "Expected NPZ keys 'ah_event', scalar 'ahi', and scalar 'tst' for every retained sample."
+            )
         self.data = records
         if label_name is not None and not is_seq:
             targets = [
@@ -135,6 +140,17 @@ class NightDataset(Dataset):
         signal = default_extractor(npz, name, width, 0, end, source_alias=self.channel_aliases.get(name))
         return default_tokenizer(signal, width)
 
+    def _sequence_targets(self, npz, record):
+        if self.label_channel is None:
+            return {}
+        if self.label_channel == "ahi":
+            record.metadata["ahi"], record.metadata["tst"] = load_builtin_ahi_metadata(npz)
+            events = default_extractor(npz, "ah_event", 30, 0, record.end)
+            stage5 = default_extractor(npz, "stage5", 1, 0, record.end)
+            return {"labels": default_tokenizer(events, 30), "stage5": stage5.long()}
+        stages = default_extractor(npz, self.label_channel, 1, 0, record.end)
+        return {"labels": remap_stage_labels(stages.long(), self.label_name)}
+
     def _scan_night(self, record):
         try:
             with np.load(record.path, allow_pickle=False) as npz:
@@ -146,9 +162,15 @@ class NightDataset(Dataset):
                 if self.require_all_channels and len(channels) != len(self.channel_names):
                     return None
                 lengths = [len(self._tokens(npz, name, record.end)) for name in channels]
-                if self.label_channel is not None:
-                    labels = default_extractor(npz, self.label_channel, 1, 0, record.end)
-                    lengths.append(len(labels))
+                targets = self._sequence_targets(npz, record)
+                lengths.extend(len(target) for target in targets.values())
+                if self.label_channel == "ahi" and not (targets["labels"][: min(lengths)] != -1.0).any():
+                    logging.info(
+                        "[Skip] Built-in AHI sample %s has no valid ah_event labels. Meta: %s",
+                        record.id,
+                        record.metadata,
+                    )
+                    return None
         except Exception as exc:
             logging.info("[Skip] Error loading %s: %s", record.path, exc)
             return None
@@ -165,11 +187,10 @@ class NightDataset(Dataset):
         record = self.data[i]
         with np.load(record.path, allow_pickle=False) as npz:
             tokens = {name: self._tokens(npz, name, record.end) for name in record.payload["available_channels"]}
-            if self.label_channel is not None:
-                labels = default_extractor(npz, self.label_channel, 1, 0, record.end)
+            targets = self._sequence_targets(npz, record)
         length = min((len(channel) for channel in tokens.values()), default=0)
-        if self.label_channel is not None:
-            length = min(length, len(labels))
+        for target in targets.values():
+            length = min(length, len(target))
         if length == 0:
             raise ValueError(f"No complete tokens shared by the available channels at {record.path}.")
         sample = {
@@ -178,10 +199,9 @@ class NightDataset(Dataset):
             "tokens": {name: channel[:length] for name, channel in tokens.items()},
         }
         if self.label_name is not None:
-            sample["labels"] = (
-                remap_stage_labels(labels[:length].long(), self.label_name)
-                if self.label_channel is not None
-                else self.metadata_labels[i]
-            )
+            if self.label_channel is None:
+                sample["labels"] = self.metadata_labels[i]
+            else:
+                sample.update({key: value[:length] for key, value in targets.items()})
             sample["metadata"] = {**record.metadata, "path": record.path}
         return sample

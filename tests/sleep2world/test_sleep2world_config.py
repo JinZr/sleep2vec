@@ -160,3 +160,24 @@ def test_finetune_head_must_match_resolved_task(tmp_path, label, head):
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match=r"model\.head\.name"):
         apply_finetune_config(Namespace(config=path, label_name=label))
+
+
+def test_ahi_config_binds_built_in_event_task(tmp_path):
+    path = FINETUNE_PATH.with_name("sleep2world_large_finetune_ahi_ppg.yaml")
+    args = Namespace(config=path, label_name="ahi")
+    bundle, model = apply_finetune_config(args)
+    assert model.channels == load_pretrain_config(CONFIG_PATH).model.channels
+    assert bundle.data.input_channels == ["ppg"]
+    assert args.is_seq and args.is_multilabel and args.output_dim == 30
+    assert args.monitor == "val_ahi_pearson" and args.monitor_mod == "max"
+    assert args.auxiliary_label_source_names == ["stage5"]
+    raw = yaml.safe_load(path.read_text())
+    raw["finetune"]["loss"]["pos_weight"] = 2.5
+    args.config = tmp_path / "weighted.yaml"
+    args.config.write_text(yaml.safe_dump(raw))
+    apply_finetune_config(args)
+    assert args.pos_weight == [2.5] * 30
+    raw["finetune"]["task"]["monitor"] = "val_accuracy"
+    args.config.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="val_ahi_pearson"):
+        apply_finetune_config(args)

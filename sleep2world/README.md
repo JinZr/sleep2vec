@@ -64,3 +64,9 @@ The example selects the best checkpoint by validation accuracy. The run writes c
 Use `python -m sleep2world.infer` with the finetuning YAML (`--config`), the downstream checkpoint (`--ckpt-path`), and the same `--label-name`. Choose the split with `--eval-split` (default `test`). To evaluate a different whole-night preset, pass `--inference-preset-path`. For checkpoint averaging, `--avg-ckpts` sets the count and `--avg-ckpt-dir` identifies the directory when needed.
 
 Inference writes metrics, predictions, and `run_manifest.json` under `<results-root>/sleep2world/<label>/<run-id>/` and appends metrics to `<results-root>/overview.csv`. The default root is `results/inference`. Each prediction row identifies one night. Stage rows store token-level predictions and per-class scores in arrays. Metadata tasks store scalar predictions. Finetuning can write the same prediction format to `log-finetune/<version>/predictions.csv` during its test step with `--export-predictions`.
+
+### Apnea–hypopnea index
+
+The [PPG AHI config](../configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml) uses `--label-name ahi`. Each 30-second token has 30 one-second event labels from the NPZ `ah_event` array. A value of `-1` marks an unscored second. The NPZ must also contain the auxiliary `stage5` sequence, a finite scalar `ahi` of at least zero, and a finite positive scalar `tst` in hours.
+
+Validation fits an event threshold and monitors `val_ahi_pearson`. The per-night estimate counts predicted event segments that overlap sleep and divides by total sleep hours. Summary metrics use nights with at least two hours of sleep. Test and inference reuse the threshold saved in the chosen checkpoint, so AHI inference requires `--avg-ckpts 1`.

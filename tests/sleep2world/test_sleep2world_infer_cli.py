@@ -2,9 +2,10 @@ from argparse import Namespace
 import csv
 
 import numpy as np
+import pytest
 from torch.utils.data import SequentialSampler
 
-from sleep2world.infer import _build_inference_loader, build_parser
+from sleep2world.infer import _build_inference_loader, build_parser, run_inference
 
 
 def test_inference_cli_options():
@@ -21,6 +22,23 @@ def test_inference_cli_options():
     assert args.eval_split == "test"
     assert args.wandb_project == "sleep2world-infer"
     assert not args.wandb
+
+
+def test_ahi_inference_rejects_checkpoint_averaging_before_trainer_setup():
+    args = build_parser().parse_args(
+        [
+            "--config",
+            "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml",
+            "--ckpt-path",
+            "last",
+            "--label-name",
+            "ahi",
+            "--avg-ckpts",
+            "2",
+        ]
+    )
+    with pytest.raises(ValueError, match="ahi_eval_threshold.*checkpoint-specific"):
+        run_inference(args)
 
 
 def test_inference_on_train_split_keeps_partial_batch_and_overrides_sources(tmp_path):

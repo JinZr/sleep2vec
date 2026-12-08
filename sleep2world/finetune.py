@@ -11,8 +11,10 @@ import time
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
 from pytorch_lightning.callbacks.early_stopping import EarlyStopping
+from pytorch_lightning.callbacks.progress import RichProgressBar, TQDMProgressBar
 from pytorch_lightning.loggers import CSVLogger, WandbLogger
 from pytorch_lightning.strategies.ddp import DDPStrategy
+from pytorch_lightning.utilities.imports import _RICH_AVAILABLE
 import torch
 import wandb
 
@@ -51,13 +53,22 @@ class GradScaleLoggerCallback(pl.Callback):
         )
 
 
+class _DistributedAHIProgressBar(RichProgressBar if _RICH_AVAILABLE else TQDMProgressBar):
+    def on_train_epoch_end(self, trainer, pl_module) -> None:
+        # AHI metrics synchronize across ranks here. Skip rank-zero-only epoch-end UI work.
+        return None
+
+
+def _requested_world_size(args) -> int:
+    devices = getattr(args, "devices", None)
+    return len(devices) if isinstance(devices, (list, tuple)) else int(devices or 0)
+
+
 def _preflight_finetune_run_directory(args, exp_root: Path) -> None:
     rank_zero = is_rank_zero_process()
-    devices = getattr(args, "devices", None)
-    requested_world_size = len(devices) if isinstance(devices, (list, tuple)) else int(devices or 0)
     distributed_launch = (
         not rank_zero
-        or requested_world_size > 1
+        or _requested_world_size(args) > 1
         or any(os.environ.get(name) not in (None, "", "1") for name in ("WORLD_SIZE", "SLURM_NTASKS"))
     )
     if exp_root.is_symlink():
@@ -245,18 +256,21 @@ def supervised(args, config_bundle):
             mode=args.monitor_mod,
             check_on_train_epoch_end=False,
         )
+        callbacks = [
+            early_stop,
+            periodic_checkpoint,
+            best_checkpoint,
+            LearningRateMonitor(logging_interval="step"),
+            GradScaleLoggerCallback(),
+        ]
+        if args.label_name == "ahi" and _requested_world_size(args) > 1:
+            callbacks.append(_DistributedAHIProgressBar())
         trainer = pl.Trainer(
             devices=args.devices,
             accelerator="gpu",
             strategy=DDPStrategy(find_unused_parameters=True),
             benchmark=True,
-            callbacks=[
-                early_stop,
-                periodic_checkpoint,
-                best_checkpoint,
-                LearningRateMonitor(logging_interval="step"),
-                GradScaleLoggerCallback(),
-            ],
+            callbacks=callbacks,
             logger=[logger, CSVLogger(save_dir=str(exp_root), name="metrics")],
             max_epochs=args.epochs,
             gradient_clip_val=args.gradient_clip_val,
@@ -452,7 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         required=True,
         help=(
-            "downstream label to predict (built-ins: age, sex, stage3, stage4, stage5; "
+            "downstream label to predict (built-ins: age, sex, stage3, stage4, stage5, ahi; "
             "custom labels require finetune.task in the YAML config)"
         ),
     )

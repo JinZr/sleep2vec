@@ -7,6 +7,7 @@ from sklearn.metrics import (
     cohen_kappa_score,
     confusion_matrix,
     f1_score,
+    precision_score,
     recall_score,
     roc_auc_score,
 )
@@ -98,6 +99,121 @@ def binary_specificity(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     tn = np.logical_and(y_true == 0, y_pred == 0).sum()
     fp = np.logical_and(y_true == 0, y_pred == 1).sum()
     return float(tn / (tn + fp)) if (tn + fp) > 0 else 0.0
+
+
+def icc2_two_raters_arrays(a: np.ndarray, b: np.ndarray) -> float:
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    n = a.shape[0]
+    if n < 2:
+        return 0.0
+
+    k = 2
+    y = np.concatenate([a, b], axis=0)
+    gm = y.mean()
+    mean_by_target = (a + b) / 2.0
+    mean_a = a.mean()
+    mean_b = b.mean()
+
+    sst = np.square(y - gm).sum()
+    ssb = k * np.square(mean_by_target - gm).sum()
+    ssr = n * ((mean_a - gm) ** 2 + (mean_b - gm) ** 2)
+    sse = max(sst - ssb - ssr, 0.0)
+
+    df_subjects = n - 1
+    df_raters = k - 1
+    df_error = (n - 1) * (k - 1)
+    if df_subjects <= 0 or df_raters <= 0 or df_error <= 0:
+        return 0.0
+
+    msb = ssb / df_subjects
+    msr = ssr / df_raters
+    mse = sse / df_error
+    denom = msb + (k - 1) * mse + (k * (msr - mse)) / n
+    if denom == 0:
+        return 0.0
+    return float((msb - mse) / denom)
+
+
+def binary_sequence_to_segments(labels, *, interval: int = 1) -> list[list[int]]:
+    cls_interval = np.asarray(labels, dtype=np.int64).reshape(-1)
+    padded = np.concatenate(([0], cls_interval, [0]))
+    diff = np.diff(padded)
+    starts = np.where(diff == 1)[0]
+    ends = np.where(diff == -1)[0] - 1
+    if starts.size == 0:
+        return []
+    segments = np.column_stack((starts * interval, ends * interval))
+    return segments.tolist()
+
+
+def filter_segments_by_duration(intervals, *, min_duration: int) -> list[list[int]]:
+    return [list(interval) for interval in intervals if (interval[1] - interval[0] + 1) >= min_duration]
+
+
+def vectorized_event_stats(gt_segments, pred_segments, *, threshold: float = 0.5) -> tuple[float, float, float]:
+    gt_seg = np.asarray(gt_segments, dtype=np.float32)
+    pre_seg = np.asarray(pred_segments, dtype=np.float32)
+
+    if gt_seg.size == 0:
+        return 0.0, float(len(pred_segments)), 0.0
+    if pre_seg.size == 0:
+        return 0.0, 0.0, float(len(gt_segments))
+
+    intersect_mask = (gt_seg[:, None, 0] <= pre_seg[None, :, 1]) & (gt_seg[:, None, 1] >= pre_seg[None, :, 0])
+    union = (
+        np.maximum(gt_seg[:, None, 1], pre_seg[None, :, 1]) - np.minimum(gt_seg[:, None, 0], pre_seg[None, :, 0]) + 1
+    )
+    gt_lengths = (gt_seg[:, 1] - gt_seg[:, 0] + 1)[:, None]
+    pre_lengths = (pre_seg[:, 1] - pre_seg[:, 0] + 1)[None, :]
+    overlap = np.where(intersect_mask, gt_lengths + pre_lengths - union, 0.0)
+    ratio = np.where(union > 0, overlap / union, 0.0)
+    matched = ratio > threshold
+
+    # IoU is computed for every GT/pred pair first, then we enforce a one-to-one
+    # assignment so a single predicted event cannot claim multiple GT events and
+    # drive FP negative.
+    matched_gt_by_pred = np.full(pre_seg.shape[0], -1, dtype=np.int32)
+
+    def _try_match(gt_idx: int, seen_pred: np.ndarray) -> bool:
+        for pred_idx in np.flatnonzero(matched[gt_idx]):
+            if seen_pred[pred_idx]:
+                continue
+            seen_pred[pred_idx] = True
+            current_gt = matched_gt_by_pred[pred_idx]
+            if current_gt == -1 or _try_match(current_gt, seen_pred):
+                matched_gt_by_pred[pred_idx] = gt_idx
+                return True
+        return False
+
+    tp = 0.0
+    for gt_idx in range(matched.shape[0]):
+        tp += float(_try_match(gt_idx, np.zeros(pre_seg.shape[0], dtype=bool)))
+    fp = float(len(pred_segments) - tp)
+    fn = float(len(gt_segments) - tp)
+    return tp, fp, fn
+
+
+def compute_binary_label_metrics(gts, preds) -> dict[str, float]:
+    y_true = np.asarray(gts, dtype=np.int64).reshape(-1)
+    y_score = np.asarray(preds, dtype=np.float32).reshape(-1)
+    y_pred = (y_score >= 0.5).astype(np.int64)
+
+    result = {
+        "accuracy": float(accuracy_score(y_true, y_pred)),
+        "precision": float(precision_score(y_true, y_pred, zero_division=0)),
+        "recall": float(recall_score(y_true, y_pred, zero_division=0)),
+        "specificity": binary_specificity(y_true, y_pred),
+        "f1": float(f1_score(y_true, y_pred, zero_division=0)),
+    }
+    if np.unique(y_true).size < 2:
+        result["roc_auc"] = np.nan
+    else:
+        try:
+            result["roc_auc"] = float(roc_auc_score(y_true, y_score))
+        except Exception:
+            result["roc_auc"] = np.nan
+    return result
 
 
 def compute_downstream_metrics(

@@ -34,6 +34,10 @@ def collate_nights(
         )
         batch["path"] = [sample["metadata"]["path"] for sample in samples]
         batch["source"] = [sample["metadata"].get("source", "nan") for sample in samples]
+        if "stage5" in samples[0]:
+            batch["stage5"] = pad_sequence([s["stage5"] for s in samples], batch_first=True, padding_value=-1)
+            for name in ("ahi", "tst"):
+                batch[name] = torch.tensor([s["metadata"][name] for s in samples], dtype=torch.float32)
     else:
         generators = []
         for night_id in ids:

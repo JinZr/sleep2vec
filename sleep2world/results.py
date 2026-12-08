@@ -500,6 +500,8 @@ def _as_int(value: Any, default: int | None) -> int | None:
 
 
 def _resolve_task_family(args: Any) -> str:
+    if getattr(args, "label_name", None) == "ahi":
+        return "ahi_sequence"
     if getattr(args, "is_classification", False):
         return "sequence_classification" if getattr(args, "is_seq", False) else "scalar_classification"
     return "scalar_regression"

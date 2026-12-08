@@ -41,6 +41,16 @@ _BUILTIN_TASK_SPECS = {
         "label_source_name": "stage5",
         "stage_names": ["W", "N1", "N2", "N3", "REM"],
     },
+    "ahi": {
+        "type": "classification",
+        "output_dim": 30,
+        "is_seq": True,
+        "is_multilabel": True,
+        "monitor": "val_ahi_pearson",
+        "monitor_mod": "max",
+        "label_source_name": "ahi",
+        "auxiliary_label_source_names": ["stage5"],
+    },
     "sex": {
         "type": "classification",
         "output_dim": 2,
@@ -163,7 +173,7 @@ def _validate_builtin_task_cfg(label_name: str, task_cfg: TaskConfig, spec: dict
         raise ValueError(f"finetune.task.type must be '{spec['type']}' when --label-name is '{label_name}'.")
     if task_cfg.is_seq != spec["is_seq"]:
         raise ValueError(f"finetune.task.is_seq must be {spec['is_seq']} when --label-name is '{label_name}'.")
-    if task_cfg.type == "classification":
+    if task_cfg.type == "classification" and label_name != "ahi":
         allowed_classification_monitors = {
             "val_accuracy": "max",
             "val_f1_macro": "max",
@@ -212,7 +222,7 @@ def apply_task_flags(args, task_cfg: TaskConfig | None = None) -> None:
         _validate_builtin_task_cfg(label, task_cfg, spec)
     elif task_cfg.is_seq:
         raise ValueError(
-            "finetune.task.is_seq is only supported for built-in sequence labels (stage3, stage4, stage5)."
+            "finetune.task.is_seq is only supported for built-in sequence labels (stage3, stage4, stage5, ahi)."
         )
     elif task_cfg.type == "classification" and task_cfg.output_dim != 2:
         raise ValueError(
@@ -225,6 +235,8 @@ def apply_task_flags(args, task_cfg: TaskConfig | None = None) -> None:
     args.label_merge_map = get_task_label_merge_map(label)
     args.output_dim = task_cfg.output_dim
     args.is_classification = task_cfg.type == "classification"
+    args.is_multilabel = bool(spec and spec.get("is_multilabel", False))
+    args.auxiliary_label_source_names = list(spec.get("auxiliary_label_source_names", [])) if spec else []
     args.is_seq = task_cfg.is_seq
     args.monitor = task_cfg.monitor
     args.monitor_mod = task_cfg.monitor_mod
@@ -233,17 +245,26 @@ def apply_task_flags(args, task_cfg: TaskConfig | None = None) -> None:
 def validate_and_apply_imbalance_config(args: argparse.Namespace, finetune_cfg: FinetuneConfig) -> None:
     weights = finetune_cfg.loss.class_weights
     if weights is not None:
-        if not args.is_classification:
+        if not args.is_classification or args.is_multilabel:
             raise ValueError("finetune.loss.class_weights is only supported for single-label classification tasks.")
         if len(weights) != args.output_dim:
             raise ValueError(
                 f"finetune.loss.class_weights length must match finetune.task.output_dim ({args.output_dim}); "
                 f"got {len(weights)}."
             )
-    if finetune_cfg.loss.pos_weight is not None:
-        raise ValueError("finetune.loss.pos_weight must be null for single-label classification and regression.")
+    pos_weight = finetune_cfg.loss.pos_weight
+    if pos_weight is not None:
+        if not args.is_multilabel:
+            raise ValueError("finetune.loss.pos_weight must be null for single-label classification and regression.")
+        if isinstance(pos_weight, list):
+            if len(pos_weight) != args.output_dim:
+                raise ValueError(
+                    f"finetune.loss.pos_weight length must match finetune.task.output_dim ({args.output_dim})."
+                )
+        else:
+            pos_weight = [float(pos_weight)] * args.output_dim
     args.class_weights = weights
-    args.pos_weight = finetune_cfg.loss.pos_weight
+    args.pos_weight = pos_weight
 
 
 def apply_finetune_config(args):

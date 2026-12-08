@@ -1,4 +1,7 @@
+import numpy as np
 import torch
+
+from sleep2world.metrics.ahi import _evaluate_single_ahi_record, _merge_ahi_window_records
 
 
 def prediction_export_enabled(args) -> bool:
@@ -58,3 +61,34 @@ def build_prediction_rows(records: list[dict[str, object]]) -> list[dict[str, ob
         else:
             nights[path] = record
     return list(nights.values())
+
+
+def build_ahi_prediction_rows(records: list[dict[str, np.ndarray]], threshold: float) -> list[dict[str, object]]:
+    token_starts_by_path: dict[str, list[int]] = {}
+    for record in records:
+        token_starts_by_path.setdefault(str(record["path"]), []).append(int(record.get("token_start", 0)))
+
+    rows: list[dict[str, object]] = []
+    for record in _merge_ahi_window_records(records):
+        path = str(record["path"])
+        truth = np.asarray(record["truth"], dtype=np.int64).reshape(-1)
+        score = np.asarray(record["score"], dtype=np.float32).reshape(-1)
+        prediction = (score > float(threshold)).astype(np.int64)
+        _, pred_ahi, _ = _evaluate_single_ahi_record(record, threshold=float(threshold))
+        token_starts = sorted(set(token_starts_by_path.get(path, [])))
+        rows.append(
+            {
+                "path": path,
+                "groundtruth": truth.tolist(),
+                "prediction": prediction.tolist(),
+                "prob": score.tolist(),
+                "n_predictions": int(truth.size),
+                "n_windows": len(token_starts),
+                "token_starts": token_starts,
+                "ahi_threshold": float(threshold),
+                "true_ahi": float(record["true_ahi"]),
+                "pred_ahi": float(pred_ahi) if pred_ahi is not None else None,
+                "tst_hours": float(record["tst_hours"]),
+            }
+        )
+    return rows
