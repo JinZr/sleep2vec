@@ -1,10 +1,10 @@
 # Skill: pretraining
 
 ## When to use
-Use for `pretrain` tasks that launch contrastive pretraining.
+Use for `pretrain` tasks that launch model pretraining.
 
 ## Required inputs
-Requires config YAML, data backend inputs, version name, device/runtime settings, and preset or Kaldi manifest inputs.
+Requires config YAML, an explicit data source supported by the variant, a version name, and device/runtime settings.
 
 ## First information-gathering commands
 - `python -m agent_tools config-summary --config <config> --json`
@@ -17,13 +17,13 @@ Confirm backend, checkpoint initialization, missing-channel policy, runtime devi
 The agent must stop and ask the user before continuing if any high-impact decision is missing, ambiguous, conflicting, or marked as `ASK_USER`.
 
 ## Canonical commands
-Use the recipe `variant` to choose the module: `python -m sleep2vec.pretrain`, `python -m sleep2vec2.pretrain`, or `python -m sleep2expert.pretrain`.
+Use the recipe `variant` to choose the module: `python -m sleep2vec.pretrain`, `python -m sleep2vec2.pretrain`, `python -m sleep2expert.pretrain`, or `python -m sleep2world.pretrain`. Run sleep2world pretraining directly with a whole-night index or preset. Downstream recipes select sensors through `data.input_channels` and can initialize the encoder from the resulting EMA teacher.
 
 ## Expected artifacts
 `log-pretrain/<run>/checkpoints/`, copied `config.yaml`, `cli_args.yaml`, and W&B logs if enabled.
 
 ## Validation gates
-Run config checks and optional diagnostics smoke with `--print-diagnostics`.
+Run config checks. On variants that provide `--print-diagnostics`, an authorized smoke run is optional.
 
 ## Common failure modes
 Missing preset, Kaldi manifest mismatch, missing channels, W&B auth, and GPU precision incompatibility.

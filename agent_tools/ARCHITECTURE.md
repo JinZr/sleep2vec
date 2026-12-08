@@ -38,7 +38,7 @@ Consultation and plans:
 - `decisions`: the consultation gate that folds every check into one `DecisionReport`.
 - `markdown`: consultation reports rendered as questions and Markdown.
 - `schema_map`: the one decision-field to recipe/config path mapping.
-- `configs`: config path to structured summary, including the shape-claimed sleep2stat and `sex_age_baseline` families.
+- `configs`: config path to structured summary, including the shape-claimed `sleep2stat`, `sex_age_baseline`, and `sleep2world` families.
 - `plan_context`: plan-time index summary checks and plan Markdown.
 - `plans`: `doctor` reports and frozen plan publication; `preflight_plan` is the one validation pass both share.
 - `plan_contract`: run identities, paths, config bytes, and scripts that plan publication produces.

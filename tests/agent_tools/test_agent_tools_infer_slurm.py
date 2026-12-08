@@ -79,7 +79,14 @@ def _infer_slurm_recipe(tmp_path: Path, *, variant: str, task: str, runtime_comm
     inputs_dir.mkdir(parents=True)
     workdir = tmp_path / "runtime"
     workdir.mkdir()
-    if variant == "sex_age_baseline":
+    preset_input = {}
+    if variant == "sleep2world":
+        config = REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml"
+        preset_path = inputs_dir / "nights.pickle"
+        preset_path.write_bytes(b"preset")
+        preset_input["inference_preset_path"] = str(preset_path)
+        label = "ahi"
+    elif variant == "sex_age_baseline":
         index = inputs_dir / "index.csv"
         index.write_text("path,split,duration,eid,age,sex\nx.npz,train,60,001,50,0\ny.npz,val,60,002,60,1\n")
         config_values = yaml.safe_load((REPO_ROOT / "configs" / "sex_age_baseline" / "cox.yaml").read_text())
@@ -103,6 +110,7 @@ def _infer_slurm_recipe(tmp_path: Path, *, variant: str, task: str, runtime_comm
             "variant": variant,
             "step": {"id": "unit-infer", "phase": "evaluate", "purpose": "Exercise ordinary managed inference."},
             "inputs": {
+                **preset_input,
                 "config": str(config),
                 "ckpt_path": str(checkpoint),
                 "label_name": label,
@@ -213,7 +221,7 @@ def test_generic_registration_preserves_existing_frozen_parameter_summary(summar
     assert run == before
 
 
-@pytest.mark.parametrize("variant", ["sleep2vec", "sleep2vec2", "sleep2expert", "sex_age_baseline"])
+@pytest.mark.parametrize("variant", ["sleep2vec", "sleep2vec2", "sleep2expert", "sex_age_baseline", "sleep2world"])
 def test_infer_slurm_round_trip_preserves_unsubmitted_identity(
     tmp_path: Path, variant: str, _runtime_commit, _runtime_probe
 ):
@@ -291,7 +299,10 @@ def test_infer_slurm_round_trip_preserves_unsubmitted_identity(
     assert command == run["command"]
     assert command == json.loads((Path(run["run_dir"]) / "run.json").read_text())["command"]
     assert worker_text.splitlines().count(command) == 1
-    assert shlex.split(command)[:3] == [sys.executable, "-m", f"{variant}.infer"]
+    argv = shlex.split(command)
+    assert argv[:3] == [sys.executable, "-m", f"{variant}.infer"]
+    if variant == "sleep2world":
+        assert argv[argv.index("--inference-preset-path") + 1] == frozen_recipe["inputs"]["inference_preset_path"]
     for path_field, digest_field in (
         ("config", "config_sha256"),
         ("script", "script_sha256"),

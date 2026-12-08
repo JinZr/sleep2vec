@@ -120,7 +120,7 @@ def test_hparam_stop_and_select_work_after_the_init_checkpoint_moves(tmp_path):
     assert [row["run_id"] for row in csv.DictReader(ranking.read_text().splitlines())] == [trained["run_id"]]
 
 
-@pytest.mark.parametrize("variant", ["sleep2vec", "sleep2expert", "sex_age_baseline"])
+@pytest.mark.parametrize("variant", ["sleep2vec", "sleep2expert", "sex_age_baseline", "sleep2world"])
 def test_full_init_rejects_unsupported_variants(variant):
     issue = finetune_init_checkpoint_issue({"variant": variant, "inputs": {"init_checkpoint_path": "/full.ckpt"}})
     assert issue.status.value == "FAIL"

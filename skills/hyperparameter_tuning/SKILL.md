@@ -20,6 +20,8 @@ identity. Read the relevant detailed owners before preparing work:
 - [Test-access policy](../../doc/agent_contracts/external_test_locking.md#selection-and-test-access-policy) for selection split, test-after-fit and unlock requirements.
 - [Launch and queue](../../doc/agent_contracts/hparam_workflow.md#launch-and-queue) for runtime identity, direct/Slurm resources and capacity.
 
+With `variant: sleep2world`, each candidate uses `sleep2world.finetune` on whole nights. Keep the confirmed `data.input_channels` and pretrained initialization choice fixed across candidates; a pretrained backbone loads the sleep2world EMA teacher.
+
 ## Interaction stages
 
 Keep concept planning, publication and launch as the separate stages that the

@@ -32,7 +32,7 @@ class PresetPrepareAdapter(TaskAdapter):
     decision_recipe_targets = {
         "required_channels": ("preset", "channels"),
     }
-    unsupported_variants = frozenset({"sex_age_baseline"})
+    unsupported_variants = frozenset({"sex_age_baseline", "sleep2world"})
     requires_survival_sidecars = True
     requires_multilabel_sidecars = True
 

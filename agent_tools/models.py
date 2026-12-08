@@ -16,7 +16,7 @@ from typing import Any, TypeAlias, TypedDict, TypeGuard, overload
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SUPPORTED_VARIANTS = ("sleep2vec", "sleep2vec2", "sleep2expert", "sex_age_baseline")
+SUPPORTED_VARIANTS = ("sleep2vec", "sleep2vec2", "sleep2expert", "sleep2world", "sex_age_baseline")
 VARIANTLESS_TASKS = {"sleep2stat"}
 # libyaml parses the frozen recipes and configs about ten times faster than PyYAML's pure-Python
 # scanner and composes the same node tree. The pinned pyyaml wheels bundle it; an environment

@@ -54,6 +54,7 @@ def _snapshot(module: str) -> dict:
         ("sleep2vec2", "configs/sleep2vec2/sleep2vec_dense_finetune_cls.yaml"),
         ("sleep2expert", "configs/sleep2expert/moe/sleep2expert_phase_moe_finetune_cls.yaml"),
         ("sex_age_baseline", "configs/sex_age_baseline/cox.yaml"),
+        ("sleep2world", "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml"),
     ],
 )
 def test_finetune_config_bytes_use_variant_loader(monkeypatch, variant: str, config_path: str):
@@ -65,7 +66,10 @@ def test_finetune_config_bytes_use_variant_loader(monkeypatch, variant: str, con
 
     def tracked_load(path):
         calls.append(("load", Path(path).read_bytes()))
-        return load(path)
+        # Track the planner's calls separately from validation performed inside a variant loader.
+        with monkeypatch.context() as loader_context:
+            loader_context.setattr(config_module, "validate_model_config", validate)
+            return load(path)
 
     def tracked_validate(model):
         calls.append(("validate", model))
@@ -77,6 +81,7 @@ def test_finetune_config_bytes_use_variant_loader(monkeypatch, variant: str, con
 
     assert [call[0] for call in calls] == ["load", "validate"]
     assert calls[0][1] == config_bytes
+    assert configs.guess_variant(config_path) == variant
 
     with pytest.raises(ValueError):
         validate_finetune_config_bytes({"variant": variant}, b"{}\n")
@@ -87,6 +92,7 @@ def test_finetune_config_bytes_use_variant_loader(monkeypatch, variant: str, con
     [
         ("sleep2vec", "age", "configs/ppg_age_finetune_large.yaml"),
         ("sleep2vec2", "age", "configs/sleep2vec2/ppg_age_finetune_large.yaml"),
+        ("sleep2world", "ahi", "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml"),
     ],
 )
 def test_finetune_config_validation_stays_torch_free(variant: str, label: str, config_path: str):
@@ -180,6 +186,14 @@ _PREFLIGHT_VARIANT_CASES = [
         "sundial",
     ),
     (
+        "sleep2world",
+        "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml",
+        "sleep2world.finetune",
+        "sleep2world.config.load_finetune_config",
+        "roformer (hidden_size=1024, layers=16)",
+        "sundial2",
+    ),
+    (
         "sex_age_baseline",
         "configs/sex_age_baseline/cox.yaml",
         "sex_age_baseline.finetune",
@@ -223,9 +237,11 @@ def test_hparam_preflight_card_uses_variant_config_provenance(
     )
     channels = "none"
     if tokenizer is not None:
+        model_channels = _SIGNAL_CHANNELS
+        if variant == "sleep2world":
+            model_channels = (*model_channels, ("ppg", 3000), ("actigraphy", 960))
         channels = ", ".join(
-            f"{name} (input_dim={input_dim}, tokenizer={tokenizer}, out_dim=768)"
-            for name, input_dim in _SIGNAL_CHANNELS
+            f"{name} (input_dim={input_dim}, tokenizer={tokenizer}, out_dim=768)" for name, input_dim in model_channels
         )
 
     assert "- Scheduler: `direct`" in card
@@ -300,7 +316,9 @@ def test_hparam_preflight_card_requires_architecture_provenance():
         )
 
 
-@pytest.mark.parametrize(("variant", "config_path", "module"), [case[:3] for case in _PREFLIGHT_VARIANT_CASES])
+@pytest.mark.parametrize(
+    ("variant", "config_path", "module"), [case[:3] for case in _PREFLIGHT_VARIANT_CASES if case[0] != "sleep2world"]
+)
 @pytest.mark.parametrize("sidecar_kind", ["survival", "multilabel"])
 def test_hparam_card_skips_sidecar_tables_without_weakening_validation(
     tmp_path: Path, monkeypatch, variant: str, config_path: str, module: str, sidecar_kind: str

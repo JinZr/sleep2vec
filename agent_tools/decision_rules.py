@@ -81,7 +81,7 @@ def variant_structure_issues(task: str, variant: Any, *, source_layer: str) -> l
                 DecisionStatus.NEEDS_USER_INPUT,
                 "variant",
                 "Recipe variant is missing or unsupported.",
-                "Which variant should this task use: sleep2vec, sleep2vec2, sleep2expert, or sex_age_baseline?",
+                f"Which variant should this task use ({', '.join(SUPPORTED_VARIANTS)})?",
                 {
                     "variant": variant,
                     "allowed_values": list(SUPPORTED_VARIANTS),

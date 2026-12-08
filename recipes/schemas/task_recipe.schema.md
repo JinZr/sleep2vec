@@ -108,7 +108,7 @@ The closed section fields are:
 
 Removed names such as `runtime.data_backend`, `inputs.preset_path`, `preset.regenerate`, `preset.overwrite`, `artifacts.overwrite`, `search.max_trials`, `search.profile`, `execution.gpus_per_trial`, and the `adaptive` block are rejected rather than translated. Use `inputs.data_backend`, `inputs.inference_preset_path`, `search.max_runs` and `execution.gpus_per_run` for the other replacements; a further tuning round is a new plan.
 
-The supported task values are `preset_prepare`, `finetune`, `infer`, `hparam_tune`, and `sleep2stat`. Model tasks use `sleep2vec`, `sleep2vec2`, `sleep2expert`, or `sex_age_baseline` as applicable; `sleep2stat` omits `variant` or sets it to `null`.
+The supported task values are `preset_prepare`, `finetune`, `infer`, `hparam_tune`, and `sleep2stat`. Model tasks use `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, or `sex_age_baseline` as applicable; `sleep2stat` omits `variant` or sets it to `null`. Sleep2world supports `finetune`, `infer`, and `hparam_tune` on whole nights, using `data.input_channels` for required sensors and the pretraining EMA teacher for optional backbone initialization.
 
 Hparam `workdir`, GPU allocation, W&B settings, and optional environment/conda wrapping are consumed by the managed launcher on the host where agent tools run.
 

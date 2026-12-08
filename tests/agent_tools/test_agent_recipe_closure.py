@@ -44,6 +44,11 @@ def test_recipe_structure_accepts_minimal_registered_adapter_recipe(task):
             "variant",
         ),
         (
+            "preset_prepare",
+            {"task": "preset_prepare", "variant": "sleep2world"},
+            "variant",
+        ),
+        (
             "finetune",
             {"task": "finetune", "variant": "sleep2vec", "decisions": []},
             "decisions",
@@ -54,6 +59,8 @@ def test_recipe_structure_rejects_static_contract_errors(task, recipe, field):
     issues = decision_rules.recipe_structure_issues(task, recipe, source_layer="unit")
 
     assert any(issue.field == field for issue in issues)
+    if task == "preset_prepare":
+        assert issues[0].message == f"{recipe['variant']} does not support preset_prepare."
 
 
 def _set_path(payload: dict, path: tuple[str, ...], value: object) -> None:

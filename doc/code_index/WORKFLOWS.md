@@ -18,7 +18,7 @@ follow the consultation and experiment-management policy in
 | Variant embedding extraction | package-local `extract_embeddings` modules | runtime and variant maintainers |
 | Derived analysis | `sleep2stat` | sleep2stat config, pipeline, and bundle writer |
 | Agent planning and experiments | `agent_tools` | agent tooling and managed experiment owners |
-| Standalone variants | `sleep2vec2`, `sleep2expert`, `sex_age_baseline` | package-local maintainers |
+| Standalone variants | `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | package-local maintainers |
 
 ## Local Training Metrics
 
@@ -293,6 +293,7 @@ Recipe `variant` determines the package-local runtime:
 - `sleep2vec` uses the root dense implementation;
 - `sleep2vec2` uses its standalone dense/RoFormer namespace;
 - `sleep2expert` uses its standalone MoE namespace;
+- `sleep2world` uses its whole-night finetuning and inference entrypoints for downstream recipes;
 - `sex_age_baseline` uses its covariate-only baseline, which reads the signal run's data inputs;
 - `sleep2stat` is a task and has no model variant.
 

@@ -54,7 +54,11 @@ def config_summary(
             summary["config_path"] = repo_relative(resolved)
             return summary
         structural_match = looks_like_sex_age_baseline_config_data(data)
-        if variant == "sex_age_baseline" or structural_match:
+        data_block = data.get("data")
+        whole_night_config = (
+            isinstance(data.get("finetune"), dict) and isinstance(data_block, dict) and "input_channels" in data_block
+        )
+        if structural_match or (variant == "sex_age_baseline" and not whole_night_config):
             summary = sex_age_baseline_config_summary(
                 summary_path,
                 validate_survival_local_paths=validate_survival_local_paths,
@@ -66,14 +70,19 @@ def config_summary(
             if structural_match:
                 summary["authoritative_variant"] = "sex_age_baseline"
             return summary
+        variant_guess = guess_variant(resolved)
+        finetune_variant = variant or (variant_guess if "finetune" in data else None)
         summary = finetune_summary_body(
             summary_path,
+            sleep2world_finetune=whole_night_config or finetune_variant == "sleep2world",
             validate_survival_local_paths=validate_survival_local_paths,
             local_path_base=local_path_base,
             validated_sidecar_keys=validated_sidecar_keys,
         )
         summary["config_path"] = repo_relative(resolved)
-        summary["variant_guess"] = guess_variant(resolved)
+        summary["variant_guess"] = variant_guess
+        if whole_night_config:
+            summary["authoritative_variant"] = "sleep2world"
         return summary
     finally:
         if snapshot is not None:

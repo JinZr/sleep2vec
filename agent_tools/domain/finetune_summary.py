@@ -6,6 +6,7 @@ shape-specific family claims.
 
 from __future__ import annotations
 
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,8 @@ def guess_variant(config_path: str | Path) -> str:
         return "sex_age_baseline"
     if "sleep2expert" in parts:
         return "sleep2expert"
+    if "sleep2world" in parts:
+        return "sleep2world"
     if "sleep2vec2" in parts:
         return "sleep2vec2"
     return "sleep2vec"
@@ -48,6 +51,7 @@ def _channel_summary(item: dict[str, Any]) -> ChannelSummary:
 def finetune_summary_body(
     config_path: str | Path,
     *,
+    sleep2world_finetune: bool = False,
     validate_survival_local_paths: bool = True,
     local_path_base: str | Path | None = None,
     validated_sidecar_keys: dict[str, set[str]] | None = None,
@@ -112,7 +116,14 @@ def finetune_summary_body(
     warnings: list[str] = []
     blocking_issues: list[str] = []
 
-    if data_channel_names and model_channel_names and list(data_channel_names) != model_channel_names:
+    if sleep2world_finetune:
+        config_module = import_module("sleep2world.config")
+        try:
+            data_channel_names = config_module.load_finetune_config(resolved).data.input_channels
+        except (TypeError, ValueError) as exc:
+            blocking_issues.append(str(exc))
+            data_channel_names = []
+    elif data_channel_names and model_channel_names and list(data_channel_names) != model_channel_names:
         blocking_issues.append("data.data_channel_names differs from model.channels.")
     if backend == "kaldi":
         if not data_block.get("kaldi_data_root"):
@@ -122,15 +133,15 @@ def finetune_summary_body(
         if data_block.get("finetune_preset_path"):
             blocking_issues.append("data.backend=kaldi does not support data.finetune_preset_path.")
     if (
-        backend == "npz"
+        not sleep2world_finetune
+        and backend == "npz"
         and is_finetune
         and not data_block.get("finetune_data_index")
         and not data_block.get("finetune_preset_path")
     ):
         blocking_issues.append("data.backend=npz but both finetune_data_index and finetune_preset_path are missing.")
     if is_finetune and not isinstance(finetune.get("tuning"), dict):
-        # Every variant loader requires this block, and agent_tools cannot call those loaders
-        # (enforced forks). Without the check, `plan` emits a command that dies at config load.
+        # The tuning policy must be explicit before publishing a plan.
         blocking_issues.append("finetune.tuning is missing; the config loader requires it.")
     elif is_finetune and not (type(tuning.get("preset")) is str and tuning["preset"]):
         # A block that names no preset states no policy, so it is the same gap as an absent
@@ -139,7 +150,12 @@ def finetune_summary_body(
         blocking_issues.append("finetune.tuning.preset is missing; the config loader requires it.")
     if is_finetune and task == {}:
         warnings.append("finetune.task is missing; custom label semantics may be ambiguous.")
-    if model_channel_names == ["ppg"] and is_finetune and "required_channels" not in preset_build:
+    if (
+        not sleep2world_finetune
+        and model_channel_names == ["ppg"]
+        and is_finetune
+        and "required_channels" not in preset_build
+    ):
         warnings.append("single-channel PPG finetune config has no preset_build.required_channels.")
 
     finetune_summary: FinetuneTaskSummary = {

@@ -60,7 +60,7 @@ Materialization follows these rules:
 - Policy-only decisions remain under `decisions` rather than creating inert
   recipe sections.
 - For finetune and hparam tasks, an explicit `required_channels` decision must
-  match `preset_build.required_channels` in the selected config.
+  match `data.input_channels` for sleep2world or `preset_build.required_channels` for variants with a preset builder. Sleep2world label channels follow from the task.
 - For preset preparation, a config `preset_build` block exclusively owns
   `required_channels` and `min_channels`. Matching recipe decisions retain
   provenance, but the effective preset omits the duplicate CLI fields. Without
@@ -188,13 +188,13 @@ canonicalization, step registration, and lifecycle ownership belong to
 | --- | --- | --- |
 | `sleep2stat` | omitted or `null` | `python -m sleep2stat` |
 | `preset_prepare` | `sleep2vec`, `sleep2vec2`, `sleep2expert` | package-local `preprocess/save_dataset_presets.py` |
-| `finetune`, `hparam_tune` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sex_age_baseline` | `<variant>.finetune` |
-| `infer` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sex_age_baseline` | `<variant>.infer` |
+| `finetune`, `hparam_tune` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | `<variant>.finetune` |
+| `infer` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | `<variant>.infer` |
 
 Preset preparation routes each variant to its package-local script. Variant
 scripts reject root-only `manifest_output` and `write_sidecar_manifest` fields
 instead of falling back to the root runtime. `sex_age_baseline` does not own
-preset generation.
+preset generation. Sleep2world reads whole nights from an index or an existing whole-night preset. Its optional pretrained backbone comes from the EMA teacher.
 
 `pretrain` and `adapt` have direct runtime skills and CLIs but are not runnable
 task-recipe values because agent tools have no renderer for them. Missing or
