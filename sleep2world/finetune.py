@@ -24,7 +24,7 @@ if str(REPO_ROOT) not in sys.path:
 from sleep2world.common import apply_finetune_config, persist_run_config_and_args
 from sleep2world.data.loaders import build_finetune_dataloaders
 from sleep2world.distributed import has_rank_environment, is_rank_zero_process
-from sleep2world.results import save_result_csv, save_training_run_manifest
+from sleep2world.results import save_prediction_csv, save_result_csv, save_training_run_manifest
 from sleep2world.schedulers import validate_finetune_scheduler_args
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
@@ -276,10 +276,16 @@ def supervised(args, config_bundle):
             ckpt_path = best_checkpoint.best_model_path or "last"
 
         result = {}
+        prediction_csv_path = None
         if args.test_after_fit:
+            if getattr(args, "export_predictions", False):
+                args.inference_prediction_csv_path = exp_root / "predictions.csv"
+            prediction_csv_path = getattr(args, "inference_prediction_csv_path", None)
             result = trainer.test(model=model, ckpt_path=ckpt_path, dataloaders=test_loader)[0]
             result_args = copy.copy(args)
             result_args.ckpt_path = trainer.ckpt_path if ckpt_path in {"last", "best"} else ckpt_path
+            if prediction_csv_path is not None:
+                save_prediction_csv(model.prediction_rows, str(prediction_csv_path), result_args)
             save_result_csv(result, args.results_csv_path, result_args)
         wandb_finish_attempted = True
         _finish_wandb_run(preexisting_wandb_run)
@@ -293,6 +299,7 @@ def supervised(args, config_bundle):
             best_model_score=best_checkpoint.best_model_score,
             last_checkpoint_path=periodic_checkpoint.last_model_path,
             results_csv_path=args.results_csv_path if args.test_after_fit else None,
+            prediction_csv_path=prediction_csv_path,
             metrics=result,
         )
     except BaseException:
@@ -513,6 +520,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="save checkpoints every N epochs",
+    )
+    parser.add_argument(
+        "--export-predictions",
+        action="store_true",
+        help="Save test predictions for every evaluated checkpoint to the run's predictions.csv (default: disabled).",
     )
     return parser
 

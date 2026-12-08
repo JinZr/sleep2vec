@@ -1,6 +1,6 @@
 # sleep2world
 
-This standalone package trains a fused RoFormer encoder on whole nights. The downstream model can initialize the encoder from a pretraining checkpoint’s EMA teacher and use a configured subset of sensors. The [PPG stage-5 config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml) pairs PPG inputs with token-level stage labels. Pretraining and finetuning have package-local CLIs. Inference and `agent_tools` routing are pending.
+This standalone package trains a fused RoFormer encoder on whole nights. The downstream model can initialize the encoder from a pretraining checkpoint’s EMA teacher and use a configured subset of sensors. The [PPG stage-5 config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml) pairs PPG inputs with token-level stage labels. Pretraining, finetuning and inference have package-local CLIs. Routing through `agent_tools` is pending.
 
 ## Paradigm
 
@@ -58,3 +58,9 @@ python -m sleep2world.finetune \
 `stage3`, `stage4`, and `stage5` use token-level annotations from the NPZ `stage5` channel. `sex` uses a binary metadata label and `age` uses a numeric metadata label. For other metadata columns, supply the column name as `--label-name` and define `finetune.task` for binary classification or scalar regression. Night-level heads pool only valid time steps.
 
 The example selects the best checkpoint by validation accuracy. The run writes checkpoints and `run_manifest.json` under `log-finetune/<version>/` and logs to the `sleep2world-finetune` W&B project. By default it evaluates the selected checkpoint on the test split and appends its metrics to `--results-csv-path`. Use `--no-test-after-fit` to keep the test split out of a model-selection run.
+
+## Inference and prediction export
+
+Use `python -m sleep2world.infer` with the finetuning YAML (`--config`), the downstream checkpoint (`--ckpt-path`), and the same `--label-name`. Choose the split with `--eval-split` (default `test`). To evaluate a different whole-night preset, pass `--inference-preset-path`. For checkpoint averaging, `--avg-ckpts` sets the count and `--avg-ckpt-dir` identifies the directory when needed.
+
+Inference writes metrics, predictions, and `run_manifest.json` under `<results-root>/sleep2world/<label>/<run-id>/` and appends metrics to `<results-root>/overview.csv`. The default root is `results/inference`. Each prediction row identifies one night. Stage rows store token-level predictions and per-class scores in arrays. Metadata tasks store scalar predictions. Finetuning can write the same prediction format to `log-finetune/<version>/predictions.csv` during its test step with `--export-predictions`.

@@ -1,0 +1,60 @@
+import torch
+
+
+def prediction_export_enabled(args) -> bool:
+    return getattr(args, "inference_prediction_csv_path", None) not in (None, "")
+
+
+def extract_prediction_records(args, batch, logits, targets) -> list[dict[str, object]]:
+    logits = logits.detach().to(device="cpu", dtype=torch.float32)
+    labels = targets.detach().cpu()
+    probs = torch.softmax(logits, dim=-1) if args.is_classification else None
+    records = []
+    for i, path in enumerate(batch["path"]):
+        row = {"path": str(path), "n_windows": 1, "token_starts": [0]}
+        if args.is_seq:
+            length = int(batch["length"][i])
+            truth = labels[i, :length]
+            valid = truth != -1
+            predicted = probs[i, :length].argmax(dim=-1)
+            if args.label_name == "stage5":
+                row["prediction_full"] = predicted.tolist()
+                row["token_lengths"] = [length]
+            elif not valid.any():
+                continue
+            row["groundtruth"] = truth[valid].long().tolist()
+            row["prediction"] = predicted[valid].tolist()
+            row["n_predictions"] = int(valid.sum())
+            for c in range(logits.size(-1)):
+                row[f"prob_{c}"] = probs[i, :length, c][valid].tolist()
+                row[f"logit_{c}"] = logits[i, :length, c][valid].tolist()
+        else:
+            target = labels[i].item()
+            if target == -1:
+                continue
+            row["n_predictions"] = 1
+            if args.is_classification:
+                row["groundtruth"] = int(target)
+                row["prediction"] = int(probs[i].argmax())
+                for c in range(logits.size(-1)):
+                    row[f"prob_{c}"] = probs[i, c].item()
+                    row[f"logit_{c}"] = logits[i, c].item()
+                row["logit"] = (logits[i, 1] - logits[i, 0]).item()
+            else:
+                row["groundtruth"] = float(target)
+                row["prediction"] = logits[i].item()
+        records.append(row)
+    return records
+
+
+def build_prediction_rows(records: list[dict[str, object]]) -> list[dict[str, object]]:
+    # NightDataset enforces one sample per path; only distributed sampler padding can repeat a path.
+    nights = {}
+    for record in records:
+        path = record["path"]
+        if path in nights:
+            if record["groundtruth"] != nights[path]["groundtruth"]:
+                raise ValueError(f"Ground truth differs for duplicate night {path!r}.")
+        else:
+            nights[path] = record
+    return list(nights.values())

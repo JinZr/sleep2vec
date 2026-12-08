@@ -63,6 +63,49 @@ def build_pretrain_dataloaders(
     return train_loader, val_loader
 
 
+def build_finetune_loader(
+    *,
+    channel_names,
+    channel_input_dims,
+    channel_aliases,
+    input_channels,
+    label_name,
+    is_seq,
+    is_classification,
+    max_tokens,
+    index,
+    preset_path,
+    split,
+    sources,
+    for_training,
+    batch_size,
+    num_workers,
+) -> DataLoader:
+    dataset = NightDataset(
+        channel_names=channel_names,
+        channel_input_dims=channel_input_dims,
+        channel_aliases=channel_aliases,
+        input_channels=input_channels,
+        label_name=label_name,
+        is_seq=is_seq,
+        is_classification=is_classification,
+        max_tokens=max_tokens,
+        split=split,
+        index=index,
+        load_preset_path=preset_path,
+        sources=sources,
+    )
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=for_training,
+        drop_last=for_training,
+        num_workers=num_workers,
+        worker_init_fn=_seed_worker,
+        collate_fn=partial(collate_nights, channel_names=channel_names, channel_input_dims=channel_input_dims),
+    )
+
+
 def build_finetune_dataloaders(
     *,
     channel_names,
@@ -81,33 +124,23 @@ def build_finetune_dataloaders(
     num_workers,
     load_test: bool,
 ) -> tuple[DataLoader, DataLoader, DataLoader | None]:
-    def loader(split, sources):
-        dataset = NightDataset(
-            channel_names=channel_names,
-            channel_input_dims=channel_input_dims,
-            channel_aliases=channel_aliases,
-            input_channels=input_channels,
-            label_name=label_name,
-            is_seq=is_seq,
-            is_classification=is_classification,
-            max_tokens=max_tokens,
-            split=split,
-            index=index,
-            load_preset_path=preset_path,
-            sources=sources,
-        )
-        return DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=split == "train",
-            drop_last=split == "train",
-            num_workers=num_workers,
-            worker_init_fn=_seed_worker,
-            collate_fn=partial(collate_nights, channel_names=channel_names, channel_input_dims=channel_input_dims),
-        )
-
+    loader = partial(
+        build_finetune_loader,
+        channel_names=channel_names,
+        channel_input_dims=channel_input_dims,
+        channel_aliases=channel_aliases,
+        input_channels=input_channels,
+        label_name=label_name,
+        is_seq=is_seq,
+        is_classification=is_classification,
+        max_tokens=max_tokens,
+        index=index,
+        preset_path=preset_path,
+        batch_size=batch_size,
+        num_workers=num_workers,
+    )
     return (
-        loader("train", train_dataset_names),
-        loader("val", train_dataset_names),
-        loader("test", test_dataset_names) if load_test else None,
+        loader(split="train", sources=train_dataset_names, for_training=True),
+        loader(split="val", sources=train_dataset_names, for_training=False),
+        loader(split="test", sources=test_dataset_names, for_training=False) if load_test else None,
     )

@@ -16,7 +16,7 @@ def test_finetune_cli_options():
         --precision --devices --device --label-name --pretrained-backbone-path --ckpt-path
         --version-name --version-prefix --version-tag --results-csv-path --wandb-project
         --wandb-group --wandb-mode --test-after-fit --no-test-after-fit --check-val-every-n-epoch
-        --ckpt-every-n-epochs
+        --ckpt-every-n-epochs --export-predictions
         """.split())
     required = ["--config", "stage5.yaml", "--label-name", "stage5", "--results-csv-path", "results.csv"]
     assert parser.parse_args(required).test_after_fit

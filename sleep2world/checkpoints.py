@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import logging
 from pathlib import Path
+import re
 import typing as t
 
 import torch
+
+_EPOCH_RE = re.compile(r"epoch[=\-](\d+)")
+# Lightning's periodic checkpoints; `best-epoch=NN.ckpt`, `best.ckpt` and `last.ckpt` copy one of them.
+_PERIODIC_CKPT_RE = re.compile(r"epoch=(\d+)(?:-step=\d+)?\.ckpt")
 
 
 @dataclass
@@ -15,8 +21,28 @@ class PretrainInitLoadResult:
     unexpected_keys: list[str]
 
 
+def _parse_epoch(path: Path) -> int | None:
+    match = _EPOCH_RE.search(path.name)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
 def load_checkpoint(path: Path | str, device: torch.device | str) -> t.Any:
     return torch.load(Path(path), map_location=torch.device(device), weights_only=False)
+
+
+def _load_state_dict(
+    path: Path, device: torch.device, validate_checkpoint: t.Callable[[t.Any], None] | None
+) -> dict[str, torch.Tensor]:
+    ckpt = load_checkpoint(path, device)
+    state = get_state_dict_from_checkpoint(ckpt)
+    if validate_checkpoint is not None:
+        validate_checkpoint(ckpt)
+    return state
 
 
 def get_state_dict_from_checkpoint(ckpt: t.Any) -> dict[str, torch.Tensor]:
@@ -114,3 +140,87 @@ def load_pretrain_init_weights(
         missing_keys=list(load_info.missing_keys),
         unexpected_keys=list(load_info.unexpected_keys),
     )
+
+
+def select_checkpoints(
+    ckpt_dir: Path,
+    *,
+    end_ckpt: Path | None,
+    num_ckpts: int,
+) -> list[Path]:
+    """Return the last `num_ckpts` periodic `epoch=*.ckpt` checkpoints, up to `end_ckpt`'s epoch when given.
+
+    Best/last aliases are never candidates: each copies a periodic checkpoint, so averaging it in would count
+    one state twice. Too few periodic checkpoints is an error rather than a reason to widen the candidates.
+    """
+    ckpt_dir = Path(ckpt_dir)
+    if not ckpt_dir.exists():
+        raise FileNotFoundError(f"Checkpoint directory not found: {ckpt_dir}")
+
+    end_epoch = None
+    if end_ckpt is not None:
+        end_ckpt = Path(end_ckpt)
+        if not end_ckpt.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {end_ckpt}")
+        end_epoch = _parse_epoch(end_ckpt)
+        if end_epoch is None:
+            raise ValueError(
+                f"Cannot average checkpoints ending at {end_ckpt}: its file name carries no epoch. "
+                "Pass an epoch=*.ckpt path, or --ckpt-path best/last with --avg-ckpt-dir."
+            )
+
+    epoch_paths: dict[int, Path] = {}
+    for path in sorted(ckpt_dir.glob("epoch=*.ckpt")):
+        match = _PERIODIC_CKPT_RE.fullmatch(path.name)
+        if match is None:
+            continue
+        epoch = int(match.group(1))
+        if epoch in epoch_paths:
+            raise ValueError(
+                f"Duplicate epoch {epoch} checkpoints under {ckpt_dir}: {epoch_paths[epoch].name}, {path.name}"
+            )
+        epoch_paths[epoch] = path
+
+    selected = [epoch_paths[epoch] for epoch in sorted(epoch_paths) if end_epoch is None or epoch <= end_epoch]
+    selected = selected[-num_ckpts:]
+    if len(selected) < num_ckpts:
+        raise ValueError(
+            f"Not enough epoch=*.ckpt checkpoints to average under {ckpt_dir}: "
+            f"requested {num_ckpts}, found {len(selected)}"
+        )
+    return selected
+
+
+def average_checkpoints(
+    filenames: t.Sequence[Path],
+    *,
+    device: torch.device | str = torch.device("cpu"),
+    validate_checkpoint: t.Callable[[t.Any], None] | None = None,
+) -> dict[str, torch.Tensor]:
+    if not filenames:
+        raise ValueError("No checkpoints provided for averaging.")
+
+    device = torch.device(device)
+    state = _load_state_dict(Path(filenames[0]), device=device, validate_checkpoint=validate_checkpoint)
+    avg: dict[str, torch.Tensor] = {}
+
+    for key, value in state.items():
+        if torch.is_tensor(value):
+            avg[key] = value.clone()
+
+    for path in filenames[1:]:
+        state_dict = _load_state_dict(Path(path), device=device, validate_checkpoint=validate_checkpoint)
+        for key, value in avg.items():
+            if key not in state_dict:
+                raise KeyError(f"Missing key '{key}' in checkpoint {path}")
+            avg[key] += state_dict[key]
+
+    n = len(filenames)
+    for key, value in avg.items():
+        if value.is_floating_point():
+            value.div_(n)
+        else:
+            value //= n
+
+    logging.info("Averaged %d checkpoints", n)
+    return avg

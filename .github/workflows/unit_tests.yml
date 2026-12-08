@@ -290,8 +290,10 @@ jobs:
             tests/sleep2world/test_sleep2world_finetune_cli.py \
             tests/sleep2world/test_sleep2world_finetune_data.py \
             tests/sleep2world/test_sleep2world_finetuning.py \
+            tests/sleep2world/test_sleep2world_infer_cli.py \
             tests/sleep2world/test_sleep2world_losses.py \
             tests/sleep2world/test_sleep2world_night_dataset.py \
+            tests/sleep2world/test_sleep2world_prediction_rows.py \
             tests/sleep2world/test_sleep2world_pretraining.py \
             tests/sleep2world/test_sleep2world_results.py \
             tests/sleep2world/test_sleep2world_roformer_position_ids.py \

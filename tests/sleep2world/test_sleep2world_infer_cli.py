@@ -1,0 +1,57 @@
+from argparse import Namespace
+import csv
+
+import numpy as np
+from torch.utils.data import SequentialSampler
+
+from sleep2world.infer import _build_inference_loader, build_parser
+
+
+def test_inference_cli_options():
+    parser = build_parser()
+    flags = {flag for action in parser._actions for flag in action.option_strings if flag.startswith("--")}
+    assert flags == set("""
+        --help --config --ckpt-path --label-name --batch-size --num-workers --devices --accelerator
+        --device --lr --weight-decay --eval-split --override-dataset-names --inference-preset-path
+        --results-root --precision --avg-ckpts --avg-ckpt-dir --seed --pretrained-backbone-path --wandb
+        --wandb-project --wandb-name --wandb-entity --wandb-group --wandb-id --wandb-mode --no-wandb-artifact
+        """.split())
+    args = parser.parse_args(["--config", "stage5.yaml", "--label-name", "stage5", "--ckpt-path", "last"])
+    assert args.avg_ckpts == 1
+    assert args.eval_split == "test"
+    assert args.wandb_project == "sleep2world-infer"
+    assert not args.wandb
+
+
+def test_inference_on_train_split_keeps_partial_batch_and_overrides_sources(tmp_path):
+    index = tmp_path / "index.csv"
+    with index.open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["path", "duration", "split", "source", "age"])
+        for age, site, split in [(29, "clinic-a", "train"), (40, "clinic-b", "train"), (50, "clinic-b", "val")]:
+            path = tmp_path / f"{age}.npz"
+            np.savez(path, ppg=np.arange(2))
+            writer.writerow([str(path), 60, split, site, age])
+    args = Namespace(
+        seed=42,
+        eval_split="train",
+        override_dataset_names=["clinic-b"],
+        train_dataset_names=["clinic-a"],
+        channel_names=["ppg"],
+        channel_input_dims={"ppg": 1},
+        channel_aliases={},
+        input_channels=["ppg"],
+        label_name="age",
+        is_seq=False,
+        is_classification=False,
+        max_tokens=8,
+        finetune_data_index=index,
+        finetune_preset_path=None,
+        batch_size=2,
+        num_workers=0,
+    )
+    loader = _build_inference_loader(args)
+    assert isinstance(loader.sampler, SequentialSampler)
+    (batch,) = loader
+    assert batch["path"] == [str(tmp_path / "40.npz")]
+    assert batch["labels"].tolist() == [40.0]

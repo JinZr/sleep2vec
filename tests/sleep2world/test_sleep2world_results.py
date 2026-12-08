@@ -5,7 +5,15 @@ from types import SimpleNamespace
 
 import torch
 
-from sleep2world.results import _resolve_checkpoint_info, save_result_csv, save_training_run_manifest
+from sleep2world.checkpoints import average_checkpoints, select_checkpoints
+from sleep2world.results import (
+    _resolve_checkpoint_info,
+    prepare_inference_result_paths,
+    save_inference_manifest,
+    save_prediction_csv,
+    save_result_csv,
+    save_training_run_manifest,
+)
 
 
 def test_result_rows_and_run_manifest_round_trip(tmp_path, monkeypatch):
@@ -56,6 +64,7 @@ def test_result_rows_and_run_manifest_round_trip(tmp_path, monkeypatch):
         best_model_score=torch.tensor(0.75),
         last_checkpoint_path=tmp_path / "last.ckpt",
         results_csv_path=csv_path,
+        prediction_csv_path=tmp_path / "predictions.csv",
         metrics=metrics,
     )
     run = json.loads(manifest.read_text())
@@ -64,6 +73,7 @@ def test_result_rows_and_run_manifest_round_trip(tmp_path, monkeypatch):
     assert (run["monitor"], run["monitor_mode"]) == ("val_accuracy", "max")
     assert run["best_model_path"] == str(best) and run["best_model_score"] == 0.75
     assert run["last_checkpoint_path"] == str(tmp_path / "last.ckpt")
+    assert run["prediction_csv_path"] == str(tmp_path / "predictions.csv")
     assert run["results_csv_path"] == str(csv_path) and run["metrics"] == metrics
     assert (
         run["config_copy_path"] == "log-finetune/002/config.yaml"
@@ -81,3 +91,95 @@ def test_checkpoint_info_reads_evaluated_weights_and_filename_fallback(tmp_path)
     torch.save({"epoch": 3, "global_step": 100}, best)
     info = _resolve_checkpoint_info(args)
     assert (info["ckpt_epoch"], info["ckpt_step"], info["ckpt_tag"]) == (3, 100, "epoch03_step100")
+
+
+def test_periodic_selection_and_checkpoint_average(tmp_path):
+    periodic = []
+    for epoch, values in [(9, [1.0, 6.0]), (10, [2.0, 3.0]), (11, [6.0, 9.0])]:
+        path = tmp_path / f"epoch={epoch:02d}-step={epoch * 5}.ckpt"
+        torch.save({"state_dict": {"weight": torch.tensor(values), "count": torch.tensor(epoch)}}, path)
+        periodic.append(path)
+    for extra in ["best.ckpt", "last.ckpt", "best-epoch=11.ckpt", "epoch=12.ckpt"]:
+        (tmp_path / extra).touch()
+    selected = select_checkpoints(tmp_path, end_ckpt=tmp_path / "best-epoch=11.ckpt", num_ckpts=3)
+    assert selected == periodic
+    state = average_checkpoints(selected)
+    torch.testing.assert_close(state["weight"], torch.tensor([3.0, 6.0]))
+    torch.testing.assert_close(state["count"], torch.tensor(10))
+
+
+def test_inference_run_paths_csv_and_manifest_round_trip(tmp_path, monkeypatch):
+    monkeypatch.setenv("RANK", "0")
+    args = SimpleNamespace(
+        version="012",
+        config="stage5.yaml",
+        label_name="stage5",
+        is_seq=True,
+        is_classification=True,
+        eval_split="test",
+        ckpt_path="last",
+        input_channels=["ppg"],
+        inference_preset_path="holdout.pkl",
+        finetune_preset_path="train.pkl",
+        avg_ckpts=3,
+    )
+    checkpoints = [tmp_path / f"epoch={epoch:02d}-step={epoch * 5}.ckpt" for epoch in (9, 10, 11)]
+    timestamp = "20260101T000000Z"
+    prepare_inference_result_paths(args, root=tmp_path, checkpoint_paths=checkpoints, timestamp=timestamp)
+    assert args.prediction_run_id.startswith(f"{timestamp}__sleep2world__012__stage5__test__avg3_epoch09-11__")
+    run_dir = tmp_path / "sleep2world" / "stage5" / args.prediction_run_id
+    assert args.run_dir == run_dir
+    assert args.inference_metrics_csv_path == run_dir / "metrics__stage5__test__avg3_epoch09-11.csv"
+    assert args.inference_prediction_csv_path == run_dir / "predictions__stage5__test__avg3_epoch09-11.csv"
+    assert args.manifest_path == run_dir / "run_manifest.json"
+
+    metrics = {"test_accuracy": 0.5}
+    save_result_csv(metrics, str(args.inference_metrics_csv_path), args)
+    save_result_csv(metrics, str(args.inference_overview_csv_path), args)
+    assert args.inference_metrics_csv_path.read_bytes() == (tmp_path / "overview.csv").read_bytes()
+    with args.inference_metrics_csv_path.open(newline="") as stream:
+        (row,) = csv.DictReader(stream)
+    assert row["prediction_run_id"] == args.prediction_run_id
+    assert row["result_source"] == "infer" and row["experiment_version"] == "012"
+    assert row["channel_names"] == "ppg" and row["preset_path"] == "holdout.pkl"
+    assert row["test_accuracy"] == "0.5"
+    save_prediction_csv(
+        [
+            {
+                "path": "night.npz",
+                "groundtruth": [0, 1],
+                "prediction": [0, 0],
+                "prob_1": [0.2, 0.4],
+                "prob_0": [0.8, 0.6],
+            }
+        ],
+        str(args.inference_prediction_csv_path),
+        args,
+    )
+    with args.inference_prediction_csv_path.open(newline="") as stream:
+        (prediction,) = csv.DictReader(stream)
+    assert prediction["prediction_run_id"] == args.prediction_run_id
+    assert json.loads(prediction["groundtruth"]) == [0, 1] and json.loads(prediction["prob_0"]) == [0.8, 0.6]
+    assert list(prediction).index("prob_0") < list(prediction).index("prob_1")
+    save_inference_manifest(args, metrics, prediction_row_count=1)
+    run = json.loads(args.manifest_path.read_text())
+    assert run["kind"] == "sleep2world_inference_run" and run["prediction_run_id"] == args.prediction_run_id
+    assert run["namespace"] == "sleep2world" and run["task_family"] == "sequence_classification"
+    assert run["paths"] == {
+        "run_dir": str(run_dir),
+        "overview_csv_path": str(tmp_path / "overview.csv"),
+        "metrics_csv_path": str(args.inference_metrics_csv_path),
+        "prediction_csv_path": str(args.inference_prediction_csv_path),
+        "manifest_path": str(args.manifest_path),
+    }
+    assert run["checkpoint"] == {
+        "input": "last",
+        "resolved_path": ",".join(map(str, checkpoints)),
+        "paths": list(map(str, checkpoints)),
+        "epoch": 11,
+        "step": 55,
+        "tag": "avg3_epoch09-11",
+        "avg_ckpts": 3,
+    }
+    assert run["runtime"]["inference_preset_path"] == "holdout.pkl"
+    assert run["metrics"] == metrics and run["prediction_row_count"] == 1

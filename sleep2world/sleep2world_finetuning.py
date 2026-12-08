@@ -12,6 +12,19 @@ from sleep2world.distributed import is_torch_distributed_ready
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.metrics.core import compute_downstream_metrics
 from sleep2world.schedulers import build_warmup_cosine_scheduler, validate_finetune_scheduler_args
+from sleep2world.sleep2world_inference import (
+    build_prediction_rows,
+    extract_prediction_records,
+    prediction_export_enabled,
+)
+
+
+def _gather_eval_records(records):
+    if not is_torch_distributed_ready():
+        return records
+    gathered = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, records)
+    return [record for rank in gathered for record in rank]
 
 
 class Sleep2worldFinetuning(pl.LightningModule):
@@ -35,6 +48,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
             persistent=False,
         )
         self._stage_outputs = {"train": [], "val": [], "test": []}
+        self._prediction_records = []
+        self.prediction_rows = []
         self.model_averager = build_model_averager(finetune_bundle.averaging, self.model)
         if self.model_averager is not None:
             self.model_averager.attach_to_module(self)
@@ -75,6 +90,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
 
     def _shared_step(self, batch, stage: str, model=None):
         logits = (self.model if model is None else model)(batch)
+        if stage == "test" and prediction_export_enabled(self.args):
+            self._prediction_records.extend(extract_prediction_records(self.args, batch, logits, batch["labels"]))
         targets = batch["labels"].reshape(-1)
         valid = targets != -1
         count = int(valid.sum().item())
@@ -114,10 +131,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def _finalize_epoch(self, stage):
         outputs = self._stage_outputs[stage]
         self._stage_outputs[stage] = []
-        if stage != "train" and is_torch_distributed_ready():
-            gathered = [None] * dist.get_world_size()
-            dist.all_gather_object(gathered, outputs)
-            outputs = [batch for rank in gathered for batch in rank]
+        if stage != "train":
+            outputs = _gather_eval_records(outputs)
         if not outputs:
             return
         preds, gts, paths, loss_sums = zip(*outputs)
@@ -162,6 +177,10 @@ class Sleep2worldFinetuning(pl.LightningModule):
 
     def on_test_epoch_end(self):
         self._finalize_epoch("test")
+        self.prediction_rows = []
+        if prediction_export_enabled(self.args):
+            self.prediction_rows = build_prediction_rows(_gather_eval_records(self._prediction_records))
+        self._prediction_records.clear()
 
     @staticmethod
     def _semantic_group_for_param(name: str) -> str:
