@@ -23,15 +23,30 @@ AHI_MIN_EVENT_DURATION = 10
 AHI_MIN_TST_HOURS = 2.0
 
 
-def merge_intervals(intervals, *, tolerance: int = AHI_SEGMENT_MERGE_TOLERANCE) -> list[list[int]]:
+def merge_intervals(
+    intervals,
+    *,
+    tolerance: int = AHI_SEGMENT_MERGE_TOLERANCE,
+    scored_mask: np.ndarray | None = None,
+) -> list[list[int]]:
+    """Merge intervals separated by at most ``tolerance`` seconds; never bridge a second outside ``scored_mask``."""
     ordered = [list(interval) for interval in intervals]
     if not ordered:
         return []
+    unscored_prefix = None
+    if scored_mask is not None:
+        unscored = ~np.asarray(scored_mask, dtype=np.bool_).reshape(-1)
+        unscored_prefix = np.concatenate(([0], np.cumsum(unscored)))
     ordered.sort(key=lambda x: x[0])
     merged = [ordered[0]]
     for current in ordered[1:]:
         previous = merged[-1]
-        if current[0] <= previous[1] + tolerance:
+        bridges_unscored = (
+            unscored_prefix is not None
+            and current[0] > previous[1] + 1
+            and unscored_prefix[current[0]] > unscored_prefix[previous[1] + 1]
+        )
+        if current[0] <= previous[1] + tolerance and not bridges_unscored:
             previous[1] = max(previous[1], current[1])
         else:
             merged.append(current)
@@ -74,6 +89,7 @@ class PreparedAHIRecord:
     score: np.ndarray
     gt_segments: list[list[int]]
     sleep_mask: np.ndarray
+    scored_mask: np.ndarray
     true_ahi: float
     tst_hours: float
     summary_enabled: bool
@@ -111,6 +127,7 @@ def _prepare_ahi_record(record: Mapping[str, np.ndarray]) -> PreparedAHIRecord:
 
     stage5 = np.asarray(record["stage5"], dtype=np.int64).reshape(-1)
     sleep_mask = np.repeat((stage5 > 0).astype(np.int64), 30)
+    scored_mask = np.ones(truth.shape[0], dtype=np.bool_)
     second_valid_mask_raw = record.get("second_valid_mask")
     if second_valid_mask_raw is not None:
         second_valid_mask = np.asarray(second_valid_mask_raw, dtype=np.bool_).reshape(-1)
@@ -126,7 +143,9 @@ def _prepare_ahi_record(record: Mapping[str, np.ndarray]) -> PreparedAHIRecord:
                 f"{int(second_valid_mask.sum())} vs {truth.shape[0]}"
             )
         # Keep unscored seconds on the timeline so events on either side of an unscored gap stay separate:
-        # an unscored second carries no event, is never predicted active, and is not counted as sleep.
+        # an unscored second carries no event, is never predicted active, is not counted as sleep, and is
+        # never bridged when nearby events are merged.
+        scored_mask = second_valid_mask
         full_truth = np.zeros(second_valid_mask.shape[0], dtype=np.int64)
         full_truth[second_valid_mask] = truth
         full_score = np.full(second_valid_mask.shape[0], -np.inf, dtype=np.float32)
@@ -139,13 +158,14 @@ def _prepare_ahi_record(record: Mapping[str, np.ndarray]) -> PreparedAHIRecord:
             f"{stage5.shape[0]} tokens vs {truth.shape[0]} seconds"
         )
 
-    gt_segments = merge_intervals(binary_sequence_to_segments(truth, interval=1))
+    gt_segments = merge_intervals(binary_sequence_to_segments(truth, interval=1), scored_mask=scored_mask)
     gt_segments = filter_segments_by_duration(gt_segments, min_duration=AHI_MIN_EVENT_DURATION)
 
     return PreparedAHIRecord(
         score=score,
         gt_segments=gt_segments,
         sleep_mask=sleep_mask,
+        scored_mask=scored_mask,
         true_ahi=true_ahi,
         tst_hours=tst_hours,
         summary_enabled=tst_hours >= AHI_MIN_TST_HOURS,
@@ -163,7 +183,7 @@ def _evaluate_prepared_ahi_record(
 ) -> tuple[tuple[float, float, float], float | None, float | None]:
     pred_binary = (record.score > threshold).astype(np.int64)
     raw_pred_segments = binary_sequence_to_segments(pred_binary, interval=1)
-    pred_segments = merge_intervals(raw_pred_segments)
+    pred_segments = merge_intervals(raw_pred_segments, scored_mask=record.scored_mask)
     summary_pred_segments = filter_segments_by_stage(raw_pred_segments, record.sleep_mask)
     pred_segments = filter_segments_by_stage(pred_segments, record.sleep_mask)
     pred_segments = filter_segments_by_duration(pred_segments, min_duration=AHI_MIN_EVENT_DURATION)

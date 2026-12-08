@@ -62,6 +62,7 @@ def _prepared_record(*, summary_enabled: bool = True) -> metrics_mod.PreparedAHI
         score=np.array([0.1], dtype=np.float32),
         gt_segments=[],
         sleep_mask=np.array([1], dtype=np.int64),
+        scored_mask=np.array([True]),
         true_ahi=1.0,
         tst_hours=4.0,
         summary_enabled=summary_enabled,
@@ -75,6 +76,39 @@ def test_binary_sequence_to_segments_preserves_exact_boundaries():
 def test_merge_intervals_uses_three_second_tolerance():
     merged = merge_intervals([[0, 10], [12, 20], [30, 35]])
     assert merged == [[0, 20], [30, 35]]
+
+
+def test_merge_intervals_never_bridges_unscored_seconds():
+    scored_mask = np.ones(20, dtype=np.bool_)
+    scored_mask[4:6] = False
+    # A two-second unscored gap stays a boundary; a two-second scored gap is still bridged.
+    assert merge_intervals([[0, 3], [6, 10]], scored_mask=scored_mask) == [[0, 3], [6, 10]]
+    assert merge_intervals([[10, 12], [15, 18]], scored_mask=scored_mask) == [[10, 18]]
+
+
+@pytest.mark.parametrize("package", ["sleep2vec", "sleep2vec2", "sleep2expert"])
+def test_ahi_short_unscored_gap_does_not_create_qualifying_event(package: str):
+    ahi_module = importlib.import_module(f"{package}.metrics.ahi")
+    # Positives at seconds 0-3 and 6-10 around unscored seconds 4-5: merging would yield an 11 s event.
+    second_valid_mask = np.ones(30, dtype=np.bool_)
+    second_valid_mask[4:6] = False
+    full_truth = np.zeros(30, dtype=np.int64)
+    full_truth[0:4] = 1
+    full_truth[6:11] = 1
+    truth = full_truth[second_valid_mask]
+    record = {
+        "truth": truth,
+        "score": np.where(truth == 1, 0.9, 0.05).astype(np.float32),
+        "true_ahi": np.float32(0.0),
+        "tst_hours": np.float32(4.0),
+        "stage5": np.array([2], dtype=np.int64),
+        "second_valid_mask": second_valid_mask,
+    }
+
+    prepared = ahi_module._prepare_ahi_record(record)
+    assert prepared.gt_segments == []
+    (tp, fp, fn), _, _ = ahi_module._evaluate_prepared_ahi_record(prepared, threshold=0.5)
+    assert (tp, fp, fn) == (0, 0, 0)
 
 
 def test_filter_segments_by_stage_requires_sleep_overlap():
