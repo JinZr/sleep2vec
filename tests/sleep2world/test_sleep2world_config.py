@@ -61,3 +61,13 @@ def test_unknown_data_mask_rate(tmp_path):
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="mask_rate"):
         load_pretrain_config(path)
+
+
+@pytest.mark.parametrize("field", ["hidden_block_tokens", "crop_tokens"])
+def test_view_lengths_must_be_positive_at_load(tmp_path, field):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["data"]["views"][field][0] = 0
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=field):
+        load_pretrain_config(path)

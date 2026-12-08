@@ -11,8 +11,6 @@ def _randint(low, high, generator):
 class ViewGenerator:
     def __init__(self, views_cfg: ViewsConfig, channel_names):
         self.cfg = views_cfg
-        if views_cfg.hidden_block_tokens[0] < 1 or views_cfg.crop_tokens[0] < 1:
-            raise ValueError("hidden_block_tokens and crop_tokens must give positive lengths to sample views.")
         self.channel_groups = torch.tensor(
             [[name in group for name in channel_names] for group in views_cfg.channel_groups.values()]
         )

@@ -162,6 +162,8 @@ class ViewsConfig:
                     raise ValueError(f"data.views.{key} requires integer bounds.")
             if values[0] > values[1]:
                 raise ValueError(f"data.views.{key} requires lo <= hi.")
+        if self.hidden_block_tokens[0] < 1 or self.crop_tokens[0] < 1:
+            raise ValueError("hidden_block_tokens and crop_tokens must give positive lengths to sample views.")
         _positive_int(self.num_crops, "data.views.num_crops")
         _ratio(self.crop_start_at_zero_ratio, "data.views.crop_start_at_zero_ratio")
         _ratio(self.single_channel_view_ratio, "data.views.single_channel_view_ratio")
