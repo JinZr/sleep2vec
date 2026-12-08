@@ -287,10 +287,13 @@ separately or add a background SSH shell wrapper.
 
 The launcher reads only the named plan and checks its registration and
 workspace binding, then records the execution identity and launch attempt
-before starting a detached process. The launch command checks the frozen worker
-script and config hashes before spawning, and requires a clean importable-code
-state and the lifecycle module in the current repository. Under the short runtime lock it observes HEAD immediately before
-spawning and adds that value to the new managed PID receipt. It does not perform
+before starting a detached process. The launch command verifies the frozen worker
+script and config hashes and the lifecycle module's origin in the current
+repository. It rejects tracked worktree changes, including changes to importable
+tracked code hidden by Git index flags. It skips enumeration of untracked and
+ignored files and directories, so local modules there can affect Python imports.
+Under the short runtime lock it observes HEAD immediately before spawning and
+adds that value to the new managed PID receipt. It does not perform
 the hparam workload module-origin or live-argv checks.
 Stdin is closed to input; stdout and stderr share the run's persistent
 `stdout.log`. The process has its own session and a recorded PID, process group,

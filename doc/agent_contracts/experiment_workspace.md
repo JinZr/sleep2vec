@@ -200,13 +200,13 @@ scripts, or `execution_snapshot.json`. `execution.runtime_commit` remains the
 planned/baseline commit, and a different launch-time HEAD is recorded and
 warned rather than blocked. `runtime-sync` itself still requires a clean tree
 without untracked or ignored importable code. Hparam and ordinary Slurm
-launches retain their owner-specific managed-scheduler gates. Managed direct launch checks stable Python/route/module origin, live argv,
+launches retain their owner-specific managed-scheduler gates. Direct hparam launch checks stable Python/route/module origin, live argv,
 clean code, and artifact hashes before starting. Commit drift remains allowed.
 A Slurm job rechecks only its frozen config and launch-script hashes in the
 allocation; the live module and CLI gates run before submission. Direct preset
-launch retains its frozen Python, clean importable-code, lifecycle-module, and
-script/config/input-hash gates, but does not claim workload module-origin or
-live-argv checks. Preserve current monitoring obligations and
+launch checks tracked worktree changes and skips enumeration of untracked and
+ignored files and directories. It retains its frozen Python, lifecycle-module
+origin, and script/config/input-hash checks. Preserve current monitoring obligations and
 do not infer a retry from a lost receipt, an uncertain submission, or a `lost` Slurm run.
 
 ### Fixed-commit runtime staging

@@ -39,38 +39,23 @@ git_commands = [
     ["git", "rev-parse", "--show-toplevel"],
     ["git", "status", "--porcelain", "--untracked-files=no"],
     ["git", "ls-files", "-v", "-z", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
-    ["git", "ls-files", "--others", "--exclude-standard", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
-    ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
-    ["git", "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory"],
-    ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"],
 ]
+if sys.argv[5:] != ["preset-launch"]:
+    git_commands.extend(
+        [
+            ["git", "ls-files", "--others", "--exclude-standard", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
+            ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "*.py", "*.pyi", "*.pyc", "*.so"],
+            ["git", "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory"],
+            ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"],
+        ]
+    )
 # Ordered results preserve diagnostic priority while independent repository scans overlap.
 with ThreadPoolExecutor(max_workers=3) as executor:
-    commit, repo_root, dirty, tracked_code, untracked_code, ignored_code, untracked_directories, ignored_directories = (
-        executor.map(partial(subprocess.run, text=True, capture_output=True, env=git_env), git_commands)
-    )
-if (
-    commit.returncode != 0
-    or repo_root.returncode != 0
-    or dirty.returncode != 0
-    or tracked_code.returncode != 0
-    or untracked_code.returncode != 0
-    or ignored_code.returncode != 0
-    or untracked_directories.returncode != 0
-    or ignored_directories.returncode != 0
-):
-    print(
-        commit.stderr
-        or repo_root.stderr
-        or dirty.stderr
-        or tracked_code.stderr
-        or untracked_code.stderr
-        or ignored_code.stderr
-        or untracked_directories.stderr
-        or ignored_directories.stderr,
-        file=sys.stderr,
-    )
+    results = list(executor.map(partial(subprocess.run, text=True, capture_output=True, env=git_env), git_commands))
+if any(result.returncode for result in results):
+    print(next((result.stderr for result in results if result.stderr), ""), file=sys.stderr)
     raise SystemExit(2)
+commit, repo_root, dirty, tracked_code, *untracked_scans = results
 if dirty.stdout.strip():
     print("Target runtime has tracked worktree changes; launch requires a clean commit.", file=sys.stderr)
     raise SystemExit(2)
@@ -162,17 +147,19 @@ def importable_package_symlink(raw_path):
     )
 
 
-if (
-    importable_code(untracked_code.stdout)
-    or importable_code(ignored_code.stdout)
-    or any(importable_package_symlink(path) for path in untracked_directories.stdout.splitlines())
-    or any(importable_package_symlink(path) for path in ignored_directories.stdout.splitlines())
-):
-    print(
-        "Target runtime has untracked or ignored Python code; launch requires commit-defined import roots.",
-        file=sys.stderr,
-    )
-    raise SystemExit(2)
+if untracked_scans:
+    untracked_code, ignored_code, untracked_directories, ignored_directories = untracked_scans
+    if (
+        importable_code(untracked_code.stdout)
+        or importable_code(ignored_code.stdout)
+        or any(importable_package_symlink(path) for path in untracked_directories.stdout.splitlines())
+        or any(importable_package_symlink(path) for path in ignored_directories.stdout.splitlines())
+    ):
+        print(
+            "Target runtime has untracked or ignored Python code; launch requires commit-defined import roots.",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
 spec = importlib.util.find_spec(module)
 origin = Path(spec.origin).resolve() if spec is not None and spec.origin else None

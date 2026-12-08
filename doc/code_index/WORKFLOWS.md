@@ -260,8 +260,8 @@ carry those choices into launch and recovery.
    lock; a Slurm job records HEAD in `run_dir/runtime_commit` and checks its frozen run-file hashes.
    Other ordinary routes use the
    [non-hparam runtime contract](../agent_contracts/task_recipe.md#non-hparam-runtime-identity);
-   `preset-launch` uses
-   [managed preset preparation](../agent_contracts/task_recipe.md#managed-preset-preparation);
+   `preset-launch` checks tracked changes and skips enumeration of untracked and ignored paths
+   during [managed preset preparation](../agent_contracts/task_recipe.md#managed-preset-preparation);
    `infer-launch` uses the shared
    [managed ordinary Slurm inference](../agent_contracts/task_recipe.md#managed-ordinary-inference) owner.
    `run-stop` routes a reasoned stop of one named run to the hparam, inference, or preset owner by the
