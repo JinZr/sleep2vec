@@ -266,6 +266,7 @@ jobs:
             tests/sex_age_baseline/test_covariate_model.py \
             tests/variants/test_sleep2expert_finetune_tuning.py \
             tests/models/test_losses.py \
+            tests/models/test_ema_averaging.py \
             tests/models/test_finetune_weights_init.py \
             tests/models/test_downstream_separate_adapters.py \
             tests/variants/test_sleep2vec2_roformer_parity.py \
