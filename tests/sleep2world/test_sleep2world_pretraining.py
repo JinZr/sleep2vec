@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,7 +55,7 @@ def bundle(tmp_path):
     return load_pretrain_config(path)
 
 
-def _batch(bundle, lengths=(11, 9)):
+def _batch(bundle, lengths=(11, 9), available=None):
     names = [ch.name for ch in bundle.model.channels]
     dims = {ch.name: ch.input_dim for ch in bundle.model.channels}
     rng = torch.Generator().manual_seed(17)
@@ -62,7 +63,11 @@ def _batch(bundle, lengths=(11, 9)):
         {
             "id": f"night-{i}",
             "length": length,
-            "tokens": {name: torch.randn(length, dims[name], generator=rng) for name in names},
+            "tokens": {
+                name: torch.randn(length, dims[name], generator=rng)
+                for name in names
+                if available is None or name in available[i]
+            },
         }
         for i, length in enumerate(lengths)
     ]
@@ -121,6 +126,93 @@ def test_encoder_and_predictor_ignore_hidden_times_channels_and_padding(bundle):
     h[row, n:] += 400 * torch.arange(h.shape[-1])
     pred = model.predictor(h, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"])
     torch.testing.assert_close(pred[row, : views["target_len"][row]], before[1], rtol=0, atol=0)
+
+
+def _raw_encode(model, batch, night, positions, channels):
+    features = []
+    for index, (name, tokenizer) in enumerate(model.tokenizer_mapping.items()):
+        raw = batch["tokens"][name][night, positions]
+        features.append(tokenizer(raw.masked_fill(~channels[index], 0)))
+    fused = model.fusion(torch.stack(features, dim=2), channels[None])
+    return model.encoder(
+        inputs_embeds=model.embedding_projection(fused),
+        position_ids=positions,
+        attention_mask=torch.ones_like(positions, dtype=torch.bool),
+    ).last_hidden_state
+
+
+@torch.no_grad()
+def test_teacher_student_and_predictor_match_raw_token_reference(module, bundle):
+    module.eval()
+    batch = _batch(bundle, available=[["heartbeat", "breath"], ["breath"]])
+    views = batch["views"]
+    views["channel_mask"][1, 1] = False
+    teacher_hidden = module.ema_model.encode_night(batch)
+    for night, n in enumerate(batch["length"].tolist()):
+        pos = torch.arange(n)[None]
+        ref = _raw_encode(module.ema_model, batch, night, pos, batch["available_channel_mask"][night])
+        torch.testing.assert_close(teacher_hidden[night, :n], ref[0])
+
+    student = module.model
+    hidden = student.encode_views(batch)
+    predictions = student.predictor(
+        hidden, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"]
+    )
+    for row, night in enumerate(views["night"].tolist()):
+        n, t = views["visible_len"][row], views["target_len"][row]
+        pos = views["visible_pos"][row, :n][None]
+        ref = _raw_encode(student, batch, night, pos, views["channel_mask"][row])
+        pred = student.predictor(ref, pos, n[None], views["target_pos"][row, :t][None], t[None])
+        torch.testing.assert_close(hidden[row, :n], ref[0])
+        torch.testing.assert_close(predictions[row, :t], pred[0])
+
+
+@pytest.mark.parametrize("available", [[["breath"], ["heartbeat", "breath"]], [["breath"], ["breath"]]])
+@torch.no_grad()
+def test_tokenizers_receive_only_requested_night_tokens(module, bundle, available):
+    batch = _batch(bundle, available=available)
+    model = module.model.eval()
+    views = batch["views"]
+    for encode in (model.encode_night, model.encode_views):
+        if encode == model.encode_night:
+            times = [torch.arange(n) for n in batch["length"]]
+        else:
+            times = []
+            for night in range(len(batch["length"])):
+                seen = [
+                    pos[:n]
+                    for pos, n, owner in zip(views["visible_pos"], views["visible_len"], views["night"])
+                    if owner == night
+                ]
+                times.append(torch.cat(seen).unique())
+        calls = {name: [] for name in model.tokenizer_mapping}
+        with ExitStack() as stack:
+            for name, tokenizer in model.tokenizer_mapping.items():
+                stack.enter_context(
+                    tokenizer.register_forward_pre_hook(lambda _, args, name=name: calls[name].append(args[0]))
+                )
+            encode(batch)
+        for name in model.tokenizer_mapping:
+            expected = [batch["tokens"][name][i, pos] for i, pos in enumerate(times) if name in available[i]]
+            if not expected:
+                assert calls[name] == []
+            else:
+                (actual,) = calls[name]
+                # The input rows are unique, so sorting on their first feature compares sets irrespective of packing.
+                expected = torch.cat(expected)
+                actual = actual.reshape(-1, actual.size(-1))
+                torch.testing.assert_close(actual[actual[:, 0].argsort()], expected[expected[:, 0].argsort()])
+
+
+@torch.no_grad()
+def test_encode_night_and_views_under_cpu_autocast(module, bundle):
+    model = module.model.eval()
+    batch = _batch(bundle, available=[["breath"], ["breath"]])
+    for encode in (model.encode_night, model.encode_views):
+        expected = encode(batch)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            actual = encode(batch)
+        torch.testing.assert_close(actual.float(), expected, atol=0.03, rtol=0.03)
 
 
 def test_optimizer_step_updates_student_and_ema(module, bundle):

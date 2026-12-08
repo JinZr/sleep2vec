@@ -1,5 +1,6 @@
 from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -43,10 +44,25 @@ def test_downstream_predictions_use_only_input_channels_and_valid_tokens(models,
         "available_channel_mask": torch.tensor([[False, True], [False, True]]),
         "length": torch.tensor([5, 2]),
     }
-    result = model(batch)
+    backbone = model.backbone
+    positions = torch.arange(5).expand(2, -1)
+    valid = positions < batch["length"][:, None]
+    channel_mask = batch["available_channel_mask"]
+    channel_tokens = [
+        tokenizer(batch["tokens"][name].masked_fill(~channel_mask[:, i, None, None], 0))
+        for i, (name, tokenizer) in enumerate(backbone.tokenizer_mapping.items())
+    ]
+    fused = backbone.fusion(torch.stack(channel_tokens, dim=2), channel_mask)
+    hidden = backbone.encoder(
+        inputs_embeds=backbone.embedding_projection(fused), position_ids=positions, attention_mask=valid
+    ).last_hidden_state
+    with patch.object(backbone.tokenizer_mapping[first], "forward") as absent:
+        result = model(batch)
+        absent.assert_not_called()
     assert result.shape == ((2, 5, output_dim) if is_seq else (2, output_dim))
-    if not is_seq:
-        hidden = model.backbone.encode_night(batch)
+    if is_seq:
+        torch.testing.assert_close(result[valid], model.head(hidden)[valid])
+    else:
         means = torch.stack([hidden[0].mean(dim=0), hidden[1, :2].mean(dim=0)])
         torch.testing.assert_close(result, model.head(means))
 
@@ -55,7 +71,6 @@ def test_downstream_predictions_use_only_input_channels_and_valid_tokens(models,
     batch["tokens"][second][1, 2:] = torch.randn_like(batch["tokens"][second][1, 2:])
     changed = model(batch)
     if is_seq:
-        valid = torch.arange(5) < batch["length"][:, None]
         torch.testing.assert_close(changed[valid], result[valid], rtol=0, atol=0)
     else:
         torch.testing.assert_close(changed, result, rtol=0, atol=0)

@@ -15,7 +15,7 @@ from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
 
-def _module_inputs(tmp_path, label, preset="full"):
+def _module_inputs(tmp_path, label, preset="full", input_channels=None):
     source = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml"
     cfg = yaml.safe_load(source.read_text())
     model = cfg["model"]
@@ -29,7 +29,9 @@ def _module_inputs(tmp_path, label, preset="full"):
         config_overrides={"max_position_embeddings": 8, "intermediate_size": 16},
     )
     model["head"]["name"] = "regression" if label == "age" else "classification"
-    cfg["data"]["input_channels"] = [ch["name"] for ch in model["channels"]]
+    cfg["data"]["input_channels"] = (
+        input_channels if input_channels is not None else [ch["name"] for ch in model["channels"]]
+    )
     cfg["finetune"].pop("task")
     if label == "stage5":
         cfg["finetune"]["loss"]["class_weights"] = [1, 2, 3, 4, 5]
@@ -52,13 +54,13 @@ def _module_inputs(tmp_path, label, preset="full"):
     return args, bundle
 
 
-def _batch(labels):
+def _batch(labels, input_channels=("heartbeat", "breath")):
     rng = torch.Generator().manual_seed(38)
     samples = [
         {
             "id": i,
             "length": length,
-            "tokens": {name: torch.randn(length, 4, generator=rng) for name in ("heartbeat", "breath")},
+            "tokens": {name: torch.randn(length, 4, generator=rng) for name in input_channels},
             "metadata": {"path": f"{i}.npz"},
             "labels": target,
         }
@@ -235,14 +237,21 @@ def test_strict_resume_uses_current_yaml_class_weights(tmp_path, weighted_resume
         torch.testing.assert_close(resumed.training_step(batch, 0), expected)
 
 
-def test_masked_trainable_tokenizer_receives_zero_gradient(tmp_path):
-    args, bundle = _module_inputs(tmp_path, "age")
+def test_absent_trainable_tokenizer_gets_no_gradient_and_masked_values_do_not_affect_gradients(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "age", input_channels=["heartbeat"])
     bundle.finetune.tuning.groups["tokenizers"].train = True
-    module = Sleep2worldFinetuning(args, bundle)
-    batch = _batch([torch.tensor(40.0), torch.tensor(50.0)])
-    batch["available_channel_mask"][:, 1] = False
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    batch = _batch([torch.tensor(40.0), torch.tensor(50.0)], input_channels=args.input_channels)
+    tokenizers = module.model.backbone.tokenizer_mapping
     with patch.object(module, "log"):
-        module.training_step(batch, 0).backward()
-    for parameter in module.model.backbone.tokenizer_mapping["breath"].parameters():
-        assert parameter.grad is not None
-        assert parameter.grad.count_nonzero() == 0
+        loss = module.training_step(batch, 0)
+        loss.backward()
+        assert all(p.requires_grad and p.grad is None for p in tokenizers["breath"].parameters())
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in tokenizers["heartbeat"].parameters())
+        grads = [p.grad for p in module.model.parameters()]
+        module.zero_grad(set_to_none=True)
+        batch["tokens"]["breath"] = torch.randn_like(batch["tokens"]["breath"])
+        changed = module.training_step(batch, 0)
+        torch.testing.assert_close(changed, loss, rtol=0, atol=0)
+        changed.backward()
+    torch.testing.assert_close([p.grad for p in module.model.parameters()], grads, rtol=0, atol=0)
