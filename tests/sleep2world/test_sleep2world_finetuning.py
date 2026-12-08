@@ -120,6 +120,30 @@ def test_stage_loss_ignores_missing_and_padded_labels(tmp_path):
         torch.testing.assert_close(module.training_step(batch, 0), expected)
 
 
+def test_weighted_validation_loss_uses_target_weights_across_batches(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "stage5")
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    logits = torch.tensor([0.5, 0.125, 0.125, 0.125, 0.125]).log()
+    labels = torch.tensor([[0, 0], [4, -1]])
+    values = {}
+    with (
+        patch.object(
+            module._get_eval_model(), "forward", side_effect=lambda batch: logits.expand(*batch["labels"].shape, -1)
+        ),
+        patch.object(module, "log", side_effect=lambda key, val, **kwargs: values.update({key: val})),
+    ):
+        for batch_idx, rows in enumerate(labels.split(1)):
+            module.validation_step({"labels": rows}, batch_idx)
+        module.on_validation_epoch_end()
+        split_loss = values.pop("val_loss")
+        module.validation_step({"labels": labels}, 0)
+        module.on_validation_epoch_end()
+
+    # Two class-0 tokens of weight 1 and one class-4 token of weight 5.
+    assert split_loss == pytest.approx((2 * math.log(2) + 5 * math.log(8)) / 7)
+    assert values["val_loss"] == pytest.approx(split_loss)
+
+
 def test_unknown_parameter_prefix_raises(tmp_path):
     args, bundle = _module_inputs(tmp_path, "age")
     module = Sleep2worldFinetuning(args, bundle)

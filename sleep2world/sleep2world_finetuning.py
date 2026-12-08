@@ -235,9 +235,14 @@ class Sleep2worldFinetuning(pl.LightningModule):
                 raise ValueError("No valid labels found in the current training batch.")
             return None
         targets = targets[valid]
+        loss_weight = float(count)
         if self.args.is_classification:
+            targets = targets.long()
             logits = logits.reshape(-1, logits.size(-1))[valid]
-            loss = F.cross_entropy(logits, targets.long(), weight=self._class_weights)
+            loss = F.cross_entropy(logits, targets, weight=self._class_weights)
+            if self._class_weights is not None:
+                # Weighted cross-entropy averages over the target-class weights, not over the valid targets.
+                loss_weight = self._class_weights[targets].sum().item()
             preds = logits.detach().softmax(dim=-1).float()
         else:
             preds = logits.reshape(-1)[valid]
@@ -248,7 +253,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
         if stage != "train" and self.args.is_classification and not self.args.is_seq:
             paths = np.asarray(batch["path"])[valid.cpu().numpy()]
         self._stage_outputs[stage].append(
-            (preds.cpu().numpy(), targets.cpu().numpy(), paths, loss.detach().item() * count)
+            (preds.cpu().numpy(), targets.cpu().numpy(), paths, loss.detach().item() * loss_weight, loss_weight)
         )
         if stage == "train":
             self.log("train_loss", loss, prog_bar=True, sync_dist=True, on_step=True, on_epoch=True, batch_size=count)
@@ -273,7 +278,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
             outputs = _gather_eval_records(outputs)
         if not outputs:
             return
-        preds, gts, paths, loss_sums = zip(*outputs)
+        preds, gts, paths, loss_sums, loss_weights = zip(*outputs)
         preds = np.concatenate(preds)
         gts = np.concatenate(gts)
         options = dict(
@@ -283,7 +288,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
         )
         metrics = compute_downstream_metrics(gts, preds, **options)
         if stage != "train":
-            metrics["loss"] = sum(loss_sums) / len(gts)
+            metrics["loss"] = sum(loss_sums) / sum(loss_weights)
         if paths[0] is not None:
             # Each path denotes one whole night. A distributed sampler can repeat a night to pad its final batch.
             _, first = np.unique(np.concatenate(paths), return_index=True)
