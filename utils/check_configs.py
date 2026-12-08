@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 @dataclass(frozen=True)
 class ConfigVariant:
     config_module: str
-    # None for a variant without signal channels, whose configs have no preset build to check.
+    # None for a variant whose configs have no preset build to check.
     preset_module: str | None
 
 
@@ -295,7 +295,6 @@ def check_config_file(path: Path, variant: str | None = None) -> None:
         return
     resolved = _resolve_config_variant(path, config_data, variant)
     if resolved.preset_module is None:
-        # Without signal channels the config loader is the whole contract.
         config_module = import_module(resolved.config_module)
         loader = config_module.load_finetune_config if "finetune" in config_data else config_module.load_pretrain_config
         config_module.validate_model_config(loader(path).model)
