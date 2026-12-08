@@ -1,11 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
-import csv
 from dataclasses import dataclass, field
 import logging
+import math
 import pickle
 
 import numpy as np
+import pandas as pd
+import torch
 from torch.utils.data import Dataset
+
+from sleep2world.common import get_task_label_source_name, remap_stage_labels
 
 from .utils import default_extractor, default_tokenizer
 
@@ -20,6 +24,29 @@ class SampleIndex:
     metadata: dict = field(default_factory=dict)
 
 
+def _metadata_target(value, label_name, is_classification):
+    if is_classification:
+        if isinstance(value, str):
+            value = value.strip().lower()
+            if value in {"male", "1", "1.0", "x"}:
+                return 1
+            if value in {"female", "0", "0.0"}:
+                return 0
+        elif isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+            if value in (0, 1):
+                return int(value)
+        return None
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    if (int(number) if label_name == "age" else number) == -1:
+        return None
+    return number
+
+
 class NightDataset(Dataset):
     def __init__(
         self,
@@ -32,12 +59,20 @@ class NightDataset(Dataset):
         index=None,
         load_preset_path=None,
         save_preset_path=None,
+        input_channels=None,
+        label_name=None,
+        is_seq=False,
+        is_classification=False,
+        sources=(),
     ):
         if (index is None) == (load_preset_path is None):
             raise ValueError("Provide exactly one of index and load_preset_path.")
-        self.channel_names = channel_names
+        self.channel_names = channel_names if input_channels is None else input_channels
+        self.require_all_channels = input_channels is not None
         self.channel_input_dims = channel_input_dims
         self.channel_aliases = channel_aliases
+        self.label_name = label_name
+        self.label_channel = get_task_label_source_name(label_name) if is_seq else None
         splits = {split} if isinstance(split, str) else set(split)
 
         if load_preset_path is not None:
@@ -49,17 +84,23 @@ class NightDataset(Dataset):
                 ]
         else:
             records = []
-            with open(index, newline="") as stream:
-                for row in csv.DictReader(stream):
-                    if row["split"] not in splits:
-                        continue
-                    end = min(int(float(row["duration"]) // 30), max_tokens)
-                    if end <= 0:
-                        logging.info("[Skip] No whole tokens at %s", row["path"])
-                        continue
-                    path = row["path"]
-                    metadata = {"path": path, "split": row["split"], "source": row.get("source") or str(index)}
-                    records.append(SampleIndex(id=path, path=path, start=0, end=end, metadata=metadata))
+            table = pd.read_csv(index, converters={"path": str, "source": str}, low_memory=False)
+            for row in table[table["split"].isin(splits)].to_dict("records"):
+                end = min(int(float(row["duration"]) // 30), max_tokens)
+                if end <= 0:
+                    logging.info("[Skip] No whole tokens at %s", row["path"])
+                    continue
+                path = row["path"]
+                row["source"] = row.get("source") or str(index)
+                records.append(SampleIndex(id=path, path=path, start=0, end=end, metadata=row))
+
+        if sources:
+            records = [
+                record
+                for record in records
+                if record.metadata.get("source") is not None
+                and any(name in str(record.metadata["source"]) for name in sources)
+            ]
 
         seen = set()
         for record in records:
@@ -69,10 +110,22 @@ class NightDataset(Dataset):
                 raise ValueError(f"Invalid whole-night range [{record.start}, {record.end}) at {record.path}.")
             seen.add(record.path)
 
-        if index is not None:
+        if index is not None or self.require_all_channels or self.label_channel is not None:
             with ThreadPoolExecutor() as executor:
                 records = [record for record in executor.map(self._scan_night, records) if record is not None]
         self.data = records
+        if label_name is not None and not is_seq:
+            targets = [
+                _metadata_target(record.metadata.get(label_name), label_name, is_classification) for record in records
+            ]
+            invalid = targets.count(None)
+            if invalid:
+                raise ValueError(
+                    f"Loaded preset/index has invalid or missing '{label_name}' labels for "
+                    f"{invalid}/{len(records)} samples after split/source filtering. Regenerate the preset from "
+                    f"an index CSV with real '{label_name}' values before running --label-name {label_name}."
+                )
+            self.metadata_labels = torch.tensor(targets, dtype=torch.long if is_classification else torch.float32)
         if save_preset_path is not None:
             with open(save_preset_path, "wb") as stream:
                 pickle.dump(self.data, stream)
@@ -90,14 +143,17 @@ class NightDataset(Dataset):
                     for name in self.channel_names
                     if name in npz.files or self.channel_aliases.get(name) in npz.files
                 ]
+                if self.require_all_channels and len(channels) != len(self.channel_names):
+                    return None
                 lengths = [len(self._tokens(npz, name, record.end)) for name in channels]
+                if self.label_channel is not None:
+                    labels = default_extractor(npz, self.label_channel, 1, 0, record.end)
+                    lengths.append(len(labels))
         except Exception as exc:
             logging.info("[Skip] Error loading %s: %s", record.path, exc)
             return None
         if not lengths or min(lengths) == 0 or max(lengths) - min(lengths) > 1:
-            logging.info(
-                "[Skip] Incompatible tokenized channel lengths at %s: %s", record.path, dict(zip(channels, lengths))
-            )
+            logging.info("[Skip] Incompatible tokenized channel lengths at %s: %s", record.path, lengths)
             return None
         record.payload["available_channels"] = channels
         return record
@@ -109,11 +165,23 @@ class NightDataset(Dataset):
         record = self.data[i]
         with np.load(record.path, allow_pickle=False) as npz:
             tokens = {name: self._tokens(npz, name, record.end) for name in record.payload["available_channels"]}
+            if self.label_channel is not None:
+                labels = default_extractor(npz, self.label_channel, 1, 0, record.end)
         length = min((len(channel) for channel in tokens.values()), default=0)
+        if self.label_channel is not None:
+            length = min(length, len(labels))
         if length == 0:
             raise ValueError(f"No complete tokens shared by the available channels at {record.path}.")
-        return {
+        sample = {
             "id": record.id,
             "length": length,
             "tokens": {name: channel[:length] for name, channel in tokens.items()},
         }
+        if self.label_name is not None:
+            sample["labels"] = (
+                remap_stage_labels(labels[:length].long(), self.label_name)
+                if self.label_channel is not None
+                else self.metadata_labels[i]
+            )
+            sample["metadata"] = {**record.metadata, "path": record.path}
+        return sample

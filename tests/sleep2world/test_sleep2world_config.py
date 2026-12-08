@@ -1,11 +1,14 @@
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
 import yaml
 
-from sleep2world.config import load_pretrain_config
+from sleep2world.common import apply_finetune_config, apply_task_flags
+from sleep2world.config import TaskConfig, load_finetune_config, load_pretrain_config
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
+FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
 
 
 def test_large_pretrain_config():
@@ -71,3 +74,78 @@ def test_view_lengths_must_be_positive_at_load(tmp_path, field):
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match=field):
         load_pretrain_config(path)
+
+
+def test_large_finetune_config():
+    cfg = load_finetune_config(FINETUNE_PATH)
+    pretrain_model = load_pretrain_config(CONFIG_PATH).model
+    assert cfg.model.backbone == pretrain_model.backbone
+    assert cfg.model.channels == pretrain_model.channels
+    assert cfg.data.input_channels == ["ppg"]
+    assert cfg.model.head.temporal_agg.name == "mean"
+    assert cfg.finetune.task.output_dim == 5 and cfg.finetune.task.is_seq
+    assert {name for name in cfg.finetune.tuning.groups if cfg.finetune.tuning.trains(name)} == {
+        "head",
+        "encoder",
+        "fusion",
+    }
+    assert cfg.averaging.params["use_for_eval"] is True
+
+
+@pytest.mark.parametrize(
+    ("block", "key", "value", "error"),
+    [
+        (("model", "head"), "channel_agg", {"name": "mean"}, "channel_agg"),
+        (("data",), "data_channel_names", ["ppg"], "data_channel_names"),
+        (("model",), "projection", {}, "projection"),
+        (("data",), "input_channels", ["unknown"], "input_channels"),
+        (("data",), "input_channels", ["ppg", "ppg"], "duplicates"),
+        (("finetune", "tuning"), "preset", "custom", "requires every group"),
+        (("finetune", "tuning", "groups"), "head", {"train": False}, "must train the head"),
+    ],
+)
+def test_reject_finetune_config(tmp_path, block, key, value, error):
+    raw = yaml.safe_load(FINETUNE_PATH.read_text())
+    target = raw
+    for part in block:
+        target = target[part]
+    target[key] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=error):
+        load_finetune_config(path)
+
+
+def test_finetune_can_disable_ema_and_override_learning_rate(tmp_path):
+    raw = yaml.safe_load(FINETUNE_PATH.read_text())
+    raw["model_averaging"]["params"]["enabled"] = False
+    raw["finetune"]["tuning"] = {"preset": "head_only", "groups": {"fusion": {"train": True, "lr_scale": 0.25}}}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    cfg = load_finetune_config(path)
+    assert cfg.averaging.params["enabled"] is False
+    assert cfg.finetune.tuning.trains("fusion") and cfg.finetune.tuning.lr_scale("fusion") == 0.25
+    assert not cfg.finetune.tuning.trains("encoder")
+
+
+def test_apply_stage_config_keeps_model_channels_and_deployment_subset():
+    args = Namespace(config=FINETUNE_PATH, label_name="stage5")
+    bundle, model = apply_finetune_config(args)
+    assert args.channel_names == [ch.name for ch in model.channels]
+    assert args.input_channels == ["ppg"] and len(args.channel_names) == 11
+    assert args.finetune_tuning is bundle.finetune.tuning
+    assert args.output_dim == 5 and args.label_source_name == "stage5"
+    assert args.monitor == "val_accuracy" and args.monitor_mod == "max"
+
+
+def test_custom_labels_require_explicit_scalar_or_binary_task():
+    args = Namespace(label_name="custom")
+    with pytest.raises(ValueError, match="Define finetune.task"):
+        apply_task_flags(args)
+    with pytest.raises(ValueError, match="binary labels"):
+        apply_task_flags(args, TaskConfig("classification", 3, False, "val_accuracy", "max"))
+    with pytest.raises(ValueError, match="built-in sequence"):
+        apply_task_flags(args, TaskConfig("regression", 1, True, "val_mae", "min"))
+    apply_task_flags(args, TaskConfig("regression", 1, False, "val_mae", "min"))
+    assert args.label_source_name == "custom" and args.output_dim == 1
+    assert not args.is_seq and not args.is_classification

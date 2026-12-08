@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 import typing as t
 
@@ -45,6 +45,19 @@ def extract_pretrain_init_state_dict(
         "Checkpoint does not contain any pretrain-model subtree matching "
         f"{list(prefixes)}. Example keys: [{preview}]"
     )
+
+
+def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> dict[str, torch.Tensor]:
+    ckpt = load_checkpoint(ckpt_path, "cpu")
+    state, _ = extract_pretrain_init_state_dict(ckpt, prefixes=("ema_model.",))
+    stored = ckpt.get("model_config")
+    if not isinstance(stored, dict):
+        raise ValueError("Pretraining checkpoint must contain a stashed model_config.")
+    expected = asdict(model_config)
+    differing = [field for field in ("channels", "backbone") if stored.get(field) != expected[field]]
+    if differing:
+        raise ValueError(f"Pretraining checkpoint model_config differs in: {', '.join(differing)}.")
+    return {name: value for name, value in state.items() if not name.startswith(("proj_head.", "predictor."))}
 
 
 # PEFT wraps a target module as `<name>.base_layer` and adds `<name>.lora_A/lora_B`, so a

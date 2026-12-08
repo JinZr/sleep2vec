@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import MISSING, dataclass, field, fields
+import math
 from pathlib import Path
 from typing import Any
 
@@ -108,27 +109,35 @@ class ModelConfig:
     predictor: PredictorConfig
 
 
-def validate_model_config(model_cfg: ModelConfig) -> int:
+def channel_feature_dim(channels: list[ChannelConfig]) -> int:
     """Check that channel features can be stacked and return their shared width."""
-    out_dims = {ch.tokenizer.out_dim for ch in model_cfg.channels}
+    out_dims = {ch.tokenizer.out_dim for ch in channels}
     if len(out_dims) != 1:
         raise ValueError("All channels must share the same tokenizer.out_dim.")
     return next(iter(out_dims))
 
 
-def _build_model_config(raw) -> ModelConfig:
-    model = _keys(raw, "model", ("channels", "backbone", "projection", "predictor"))
-    if not isinstance(model["channels"], list) or not model["channels"]:
+def validate_model_config(model_cfg: ModelConfig | FinetuneModelConfig) -> int:
+    return channel_feature_dim(model_cfg.channels)
+
+
+def _build_channels(raw) -> list[ChannelConfig]:
+    if not isinstance(raw, list) or not raw:
         raise ValueError("model.channels must be a non-empty list.")
     channels = []
-    for raw_channel in model["channels"]:
+    for raw_channel in raw:
         ch = _keys(raw_channel, "model.channels[]", ("name", "input_dim", "tokenizer"), ("alias",))
         tokenizer = _construct(TokenizerConfig, ch["tokenizer"], "channel.tokenizer")
         channels.append(
             ChannelConfig(name=ch["name"], input_dim=ch["input_dim"], tokenizer=tokenizer, alias=ch.get("alias"))
         )
+    return channels
+
+
+def _build_model_config(raw) -> ModelConfig:
+    model = _keys(raw, "model", ("channels", "backbone", "projection", "predictor"))
     config = ModelConfig(
-        channels=channels,
+        channels=_build_channels(model["channels"]),
         backbone=_construct(BackboneConfig, model["backbone"], "model.backbone"),
         projection=_construct(ProjectionConfig, model["projection"], "model.projection"),
         predictor=_construct(PredictorConfig, model["predictor"], "model.predictor"),
@@ -232,8 +241,8 @@ class ModelAveragingConfig:
             ("enabled",),
             ("base_momentum", "final_momentum", "use_for_eval", "state_prefix"),
         )
-        if self.params["enabled"] is not True:
-            raise ValueError("model_averaging.params.enabled must be true.")
+        if type(self.params["enabled"]) is not bool:
+            raise ValueError("model_averaging.params.enabled must be a boolean.")
 
 
 @dataclass
@@ -262,6 +271,9 @@ def load_pretrain_config(path: str | Path) -> PretrainConfigBundle:
             if not isinstance(channel, str) or channel not in names:
                 raise ValueError(f"data.views.channel_groups.{group} contains unknown channel {channel!r}.")
     loss = _keys(root["loss"], "loss", ("prediction", "contrastive"))
+    averaging = _construct(ModelAveragingConfig, root["model_averaging"], "model_averaging")
+    if not averaging.params["enabled"]:
+        raise ValueError("model_averaging.params.enabled must be true.")
     return PretrainConfigBundle(
         model=model,
         loss=LossConfig(
@@ -269,5 +281,204 @@ def load_pretrain_config(path: str | Path) -> PretrainConfigBundle:
             contrastive=_construct(ContrastiveLossConfig, loss["contrastive"], "loss.contrastive"),
         ),
         data=PretrainDataConfig(max_tokens=data["max_tokens"], views=views),
-        averaging=_construct(ModelAveragingConfig, root["model_averaging"], "model_averaging"),
+        averaging=averaging,
+    )
+
+
+@dataclass
+class TemporalAggConfig:
+    name: str
+
+    def __post_init__(self):
+        if self.name != "mean":
+            raise ValueError("model.head.temporal_agg.name must be mean.")
+
+
+@dataclass
+class HeadConfig:
+    name: str
+    hidden_dim: int | None
+    dropout: float
+    temporal_agg: TemporalAggConfig
+
+    def __post_init__(self):
+        if self.name not in ("classification", "regression"):
+            raise ValueError("model.head.name must be classification or regression.")
+        if self.hidden_dim is not None and type(self.hidden_dim) is not int:
+            raise ValueError("model.head.hidden_dim must be an integer or null.")
+
+
+@dataclass
+class FinetuneModelConfig:
+    channels: list[ChannelConfig]
+    backbone: BackboneConfig
+    head: HeadConfig
+
+
+@dataclass
+class FinetuneDataConfig:
+    max_tokens: int
+    input_channels: list[str]
+    finetune_data_index: str | None
+    finetune_preset_path: str | None
+    train_dataset_names: list[str]
+    test_dataset_names: list[str]
+
+    def __post_init__(self):
+        _positive_int(self.max_tokens, "data.max_tokens")
+        for key in ("input_channels", "train_dataset_names", "test_dataset_names"):
+            names = getattr(self, key)
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                raise ValueError(f"data.{key} must be a list of names.")
+        if not self.input_channels or len(set(self.input_channels)) != len(self.input_channels):
+            raise ValueError("data.input_channels must be non-empty and contain no duplicates.")
+        for key in ("finetune_data_index", "finetune_preset_path"):
+            path = getattr(self, key)
+            if path is not None and not isinstance(path, str):
+                raise ValueError(f"data.{key} must be a path or null.")
+
+
+FINETUNE_TUNING_GROUPS = ("head", "encoder", "fusion", "tokenizers")
+FINETUNE_TUNING_PRESETS = ("full", "head_only", "custom")
+
+
+@dataclass
+class FinetuneGroupConfig:
+    train: bool
+    lr_scale: float = 1.0
+
+
+@dataclass
+class FinetuneTuningConfig:
+    preset: str
+    groups: dict[str, FinetuneGroupConfig]
+
+    def trains(self, group: str) -> bool:
+        entry = self.groups.get(group)
+        return bool(entry is not None and entry.train)
+
+    def lr_scale(self, group: str) -> float:
+        entry = self.groups.get(group)
+        return float(entry.lr_scale) if entry is not None else 1.0
+
+
+def _build_finetune_tuning_config(raw) -> FinetuneTuningConfig:
+    block = _keys(raw, "finetune.tuning", ("preset",), ("groups",))
+    preset = block["preset"]
+    if preset not in FINETUNE_TUNING_PRESETS:
+        raise ValueError(f"finetune.tuning.preset must be one of {FINETUNE_TUNING_PRESETS}.")
+    overrides = _keys(block.get("groups", {}), "finetune.tuning.groups", optional=FINETUNE_TUNING_GROUPS)
+    if preset == "custom" and set(overrides) != set(FINETUNE_TUNING_GROUPS):
+        raise ValueError(f"finetune.tuning.preset 'custom' requires every group: {FINETUNE_TUNING_GROUPS}.")
+    groups = {}
+    for name in FINETUNE_TUNING_GROUPS:
+        if name not in overrides:
+            groups[name] = FinetuneGroupConfig(train=(preset == "full" or name == "head"))
+            continue
+        path = f"finetune.tuning.groups.{name}"
+        group = _construct(FinetuneGroupConfig, overrides[name], path)
+        if type(group.train) is not bool:
+            raise ValueError(f"{path}.train must be a boolean.")
+        if "lr_scale" in overrides[name]:
+            if not group.train:
+                raise ValueError(f"{path}.lr_scale cannot be set when train is false.")
+            _positive_number(group.lr_scale, f"{path}.lr_scale")
+            if not math.isfinite(group.lr_scale):
+                raise ValueError(f"{path}.lr_scale must be finite.")
+        groups[name] = group
+    if not groups["head"].train:
+        raise ValueError("finetune.tuning must train the head.")
+    return FinetuneTuningConfig(preset=preset, groups=groups)
+
+
+@dataclass
+class TaskConfig:
+    type: str
+    output_dim: int
+    is_seq: bool
+    monitor: str
+    monitor_mod: str
+
+    def __post_init__(self):
+        if self.type not in ("classification", "regression"):
+            raise ValueError("finetune.task.type must be classification or regression.")
+        _positive_int(self.output_dim, "finetune.task.output_dim")
+        if self.type == "classification" and self.output_dim < 2:
+            raise ValueError("finetune.task.output_dim must be >= 2 for classification tasks.")
+        if self.type == "regression" and self.output_dim != 1:
+            raise ValueError("finetune.task.output_dim must be 1 for regression tasks.")
+        if type(self.is_seq) is not bool:
+            raise ValueError("finetune.task.is_seq must be a boolean.")
+        if not isinstance(self.monitor, str) or not self.monitor:
+            raise ValueError("finetune.task.monitor must be a non-empty string.")
+        if self.monitor_mod not in ("min", "max"):
+            raise ValueError("finetune.task.monitor_mod must be min or max.")
+
+
+@dataclass
+class FinetuneLossConfig:
+    class_weights: list[float] | None
+    pos_weight: float | list[float] | None
+
+    def __post_init__(self):
+        if self.class_weights is not None:
+            if not isinstance(self.class_weights, list) or not self.class_weights:
+                raise ValueError("finetune.loss.class_weights must be null or a non-empty list of positive numbers.")
+            for weight in self.class_weights:
+                _positive_number(weight, "finetune.loss.class_weights")
+        if isinstance(self.pos_weight, list):
+            if not self.pos_weight:
+                raise ValueError("finetune.loss.pos_weight must be non-empty.")
+            for weight in self.pos_weight:
+                _positive_number(weight, "finetune.loss.pos_weight")
+        elif self.pos_weight is not None:
+            _positive_number(self.pos_weight, "finetune.loss.pos_weight")
+
+
+@dataclass
+class FinetuneConfig:
+    tuning: FinetuneTuningConfig
+    loss: FinetuneLossConfig
+    task: TaskConfig | None = None
+
+
+@dataclass
+class FinetuneConfigBundle:
+    model: FinetuneModelConfig
+    data: FinetuneDataConfig
+    finetune: FinetuneConfig
+    averaging: ModelAveragingConfig | None = None
+
+
+def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
+    root = _keys(yaml.safe_load(Path(path).read_text()), "config", ("model", "data", "finetune"), ("model_averaging",))
+    model_block = _keys(root["model"], "model", ("channels", "backbone", "head"))
+    head = _keys(model_block["head"], "model.head", ("name", "hidden_dim", "dropout", "temporal_agg"))
+    model = FinetuneModelConfig(
+        channels=_build_channels(model_block["channels"]),
+        backbone=_construct(BackboneConfig, model_block["backbone"], "model.backbone"),
+        head=HeadConfig(
+            name=head["name"],
+            hidden_dim=head["hidden_dim"],
+            dropout=head["dropout"],
+            temporal_agg=_construct(TemporalAggConfig, head["temporal_agg"], "model.head.temporal_agg"),
+        ),
+    )
+    validate_model_config(model)
+    data = _construct(FinetuneDataConfig, root["data"], "data")
+    unknown = set(data.input_channels) - {ch.name for ch in model.channels}
+    if unknown:
+        raise ValueError(f"data.input_channels must be a subset of model.channels. Unknown: {sorted(unknown)}.")
+    block = _keys(root["finetune"], "finetune", ("tuning", "loss"), ("task",))
+    task = block.get("task")
+    averaging = root.get("model_averaging")
+    return FinetuneConfigBundle(
+        model=model,
+        data=data,
+        finetune=FinetuneConfig(
+            tuning=_build_finetune_tuning_config(block["tuning"]),
+            loss=_construct(FinetuneLossConfig, block["loss"], "finetune.loss"),
+            task=None if task is None else _construct(TaskConfig, task, "finetune.task"),
+        ),
+        averaging=None if averaging is None else _construct(ModelAveragingConfig, averaging, "model_averaging"),
     )

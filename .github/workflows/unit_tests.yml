@@ -286,6 +286,8 @@ jobs:
             tests/variants/test_sleep2vec2_namespace.py \
             tests/variants/test_sleep2world_namespace.py \
             tests/sleep2world/test_sleep2world_config.py \
+            tests/sleep2world/test_sleep2world_downstream_model.py \
+            tests/sleep2world/test_sleep2world_finetune_data.py \
             tests/sleep2world/test_sleep2world_losses.py \
             tests/sleep2world/test_sleep2world_night_dataset.py \
             tests/sleep2world/test_sleep2world_pretraining.py \

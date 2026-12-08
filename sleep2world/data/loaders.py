@@ -61,3 +61,53 @@ def build_pretrain_dataloaders(
         collate_fn=partial(collate, deterministic=True),
     )
     return train_loader, val_loader
+
+
+def build_finetune_dataloaders(
+    *,
+    channel_names,
+    channel_input_dims,
+    channel_aliases,
+    input_channels,
+    label_name,
+    is_seq,
+    is_classification,
+    max_tokens,
+    index,
+    preset_path,
+    train_dataset_names,
+    test_dataset_names,
+    batch_size,
+    num_workers,
+    load_test: bool,
+) -> tuple[DataLoader, DataLoader, DataLoader | None]:
+    def loader(split, sources):
+        dataset = NightDataset(
+            channel_names=channel_names,
+            channel_input_dims=channel_input_dims,
+            channel_aliases=channel_aliases,
+            input_channels=input_channels,
+            label_name=label_name,
+            is_seq=is_seq,
+            is_classification=is_classification,
+            max_tokens=max_tokens,
+            split=split,
+            index=index,
+            load_preset_path=preset_path,
+            sources=sources,
+        )
+        return DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=split == "train",
+            drop_last=split == "train",
+            num_workers=num_workers,
+            worker_init_fn=_seed_worker,
+            collate_fn=partial(collate_nights, channel_names=channel_names, channel_input_dims=channel_input_dims),
+        )
+
+    return (
+        loader("train", train_dataset_names),
+        loader("val", train_dataset_names),
+        loader("test", test_dataset_names) if load_test else None,
+    )

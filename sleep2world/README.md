@@ -1,6 +1,6 @@
 # sleep2world
 
-This standalone package trains a fused RoFormer encoder on whole nights. Finetuning, inference, downstream tasks for the fused encoder, and `agent_tools` routing are not implemented.
+This standalone package trains a fused RoFormer encoder on whole nights. The downstream model can initialize the encoder from a pretraining checkpoint’s EMA teacher and use a configured subset of sensors. The [PPG stage-5 config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml) pairs PPG inputs with token-level stage labels. Finetuning and inference CLIs and `agent_tools` routing are pending.
 
 ## Paradigm
 
