@@ -62,6 +62,7 @@ def _prepared_record(*, summary_enabled: bool = True) -> metrics_mod.PreparedAHI
         score=np.array([0.1], dtype=np.float32),
         gt_segments=[],
         sleep_mask=np.array([1], dtype=np.int64),
+        scored_mask=np.array([True]),
         true_ahi=1.0,
         tst_hours=4.0,
         summary_enabled=summary_enabled,
@@ -75,6 +76,39 @@ def test_binary_sequence_to_segments_preserves_exact_boundaries():
 def test_merge_intervals_uses_three_second_tolerance():
     merged = merge_intervals([[0, 10], [12, 20], [30, 35]])
     assert merged == [[0, 20], [30, 35]]
+
+
+def test_merge_intervals_never_bridges_unscored_seconds():
+    scored_mask = np.ones(20, dtype=np.bool_)
+    scored_mask[4:6] = False
+    # A two-second unscored gap stays a boundary; a two-second scored gap is still bridged.
+    assert merge_intervals([[0, 3], [6, 10]], scored_mask=scored_mask) == [[0, 3], [6, 10]]
+    assert merge_intervals([[10, 12], [15, 18]], scored_mask=scored_mask) == [[10, 18]]
+
+
+@pytest.mark.parametrize("package", ["sleep2vec", "sleep2vec2", "sleep2expert"])
+def test_ahi_short_unscored_gap_does_not_create_qualifying_event(package: str):
+    ahi_module = importlib.import_module(f"{package}.metrics.ahi")
+    # Positives at seconds 0-3 and 6-10 around unscored seconds 4-5: merging would yield an 11 s event.
+    second_valid_mask = np.ones(30, dtype=np.bool_)
+    second_valid_mask[4:6] = False
+    full_truth = np.zeros(30, dtype=np.int64)
+    full_truth[0:4] = 1
+    full_truth[6:11] = 1
+    truth = full_truth[second_valid_mask]
+    record = {
+        "truth": truth,
+        "score": np.where(truth == 1, 0.9, 0.05).astype(np.float32),
+        "true_ahi": np.float32(0.0),
+        "tst_hours": np.float32(4.0),
+        "stage5": np.array([2], dtype=np.int64),
+        "second_valid_mask": second_valid_mask,
+    }
+
+    prepared = ahi_module._prepare_ahi_record(record)
+    assert prepared.gt_segments == []
+    (tp, fp, fn), _, _ = ahi_module._evaluate_prepared_ahi_record(prepared, threshold=0.5)
+    assert (tp, fp, fn) == (0, 0, 0)
 
 
 def test_filter_segments_by_stage_requires_sleep_overlap():
@@ -378,34 +412,39 @@ def test_compute_ahi_event_metrics_aggregates_windows_by_recording():
     assert metrics["ahi_pearson"] == pytest.approx(1.0)
 
 
-def test_compute_ahi_event_metrics_supports_second_level_masked_stage5_windows():
+@pytest.mark.parametrize("package", ["sleep2vec", "sleep2vec2", "sleep2expert"])
+def test_ahi_events_do_not_merge_across_unscored_gap(package: str):
+    ahi_module = importlib.import_module(f"{package}.metrics.ahi")
+    # Two scored stretches (seconds 0-19 and 40-59) around an unscored gap; each holds one 12 s event.
     second_valid_mask = np.zeros(60, dtype=np.bool_)
-    second_valid_mask[:15] = True
-    second_valid_mask[30:45] = True
-    truth = np.zeros(30, dtype=np.int64)
-    truth[5:19] = 1
-    score = np.full(30, 0.05, dtype=np.float32)
-    score[5:19] = 0.9
-    records = [
-        {
-            "path": "rec_a.npz",
-            "token_start": 0,
-            "truth": truth,
-            "score": score,
-            "true_ahi": np.float32(0.25),
-            "tst_hours": np.float32(4.0),
-            "stage5": np.array([2, 2], dtype=np.int64),
-            "second_valid_mask": second_valid_mask,
-        }
-    ]
+    second_valid_mask[:20] = True
+    second_valid_mask[40:] = True
+    truth = np.zeros(40, dtype=np.int64)
+    truth[8:32] = 1  # Compressed view: seconds 8-19 and 40-51 look like one 24 s event.
+    score = np.where(truth == 1, 0.9, 0.05).astype(np.float32)
+    tst_hours = 4.0
+    record = {
+        "path": "rec_a.npz",
+        "token_start": 0,
+        "truth": truth,
+        "score": score,
+        "true_ahi": np.float32(2 / tst_hours),
+        "tst_hours": np.float32(tst_hours),
+        "stage5": np.array([2, 2], dtype=np.int64),
+        "second_valid_mask": second_valid_mask,
+    }
 
-    metrics, threshold = compute_ahi_event_metrics(records, threshold=0.5)
+    prepared = ahi_module._prepare_ahi_record(record)
+    assert prepared.gt_segments == [[8, 19], [40, 51]]
+    assert not prepared.sleep_mask[20:40].any()
+
+    metrics, threshold = ahi_module.compute_ahi_event_metrics([record], threshold=0.5)
 
     assert threshold == 0.5
     assert metrics["ahi_event_precision"] == 1.0
     assert metrics["ahi_event_recall"] == 1.0
-    assert metrics["ahi_event_f1"] == 1.0
-    assert metrics["ahi_mae"] == 0.0
+    # Two predicted runs over four hours match the scalar AHI; a merged run would halve the prediction.
+    assert metrics["ahi_mae"] == pytest.approx(0.0)
 
 
 def test_compute_ahi_event_metrics_deduplicates_identical_windows_by_recording():
@@ -1851,11 +1890,11 @@ def test_ahi_val_shared_step_accumulates_eval_loss_without_step_logging():
     module = Sleep2vecFinetuning.__new__(Sleep2vecFinetuning)
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max")
     module.model = lambda batch: torch.zeros((1, 1), dtype=torch.float32)
-    module._compute_loss = lambda logits, batch: (torch.tensor(1.5), 3)
+    module._compute_loss = lambda logits, batch: (torch.tensor(1.5), 3, 3.0)
     module._extract_ahi_event_records = lambda batch, logits: [{"truth": np.array([0], dtype=np.int64)}]
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     logged: list[str] = []
     module.log = lambda name, value, **kwargs: logged.append(name)
 
@@ -1863,7 +1902,7 @@ def test_ahi_val_shared_step_accumulates_eval_loss_without_step_logging():
 
     assert logged == []
     assert module._eval_loss_sums["val"] == pytest.approx(4.5)
-    assert module._eval_loss_counts["val"] == 3
+    assert module._eval_loss_weights["val"] == 3
     assert len(module._stage_outputs["val"]) == 1
 
 
@@ -1871,10 +1910,10 @@ def test_ahi_train_shared_step_accumulates_confusion_counts_without_storing_epoc
     module = Sleep2vecFinetuning.__new__(Sleep2vecFinetuning)
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max")
     module.model = lambda batch: torch.tensor([[0.9, -0.9, 0.1]], dtype=torch.float32)
-    module._compute_loss = lambda logits, batch: (torch.tensor(1.0), 2)
+    module._compute_loss = lambda logits, batch: (torch.tensor(1.0), 2, 2.0)
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 0, "fp": 0, "tn": 0, "fn": 0}
     module.log = lambda *args, **kwargs: None
     module._get_targets = lambda batch: torch.tensor([[1.0, 0.0, -1.0]], dtype=torch.float32)
@@ -1900,7 +1939,7 @@ def test_ahi_train_epoch_logs_reduced_pointwise_metrics(monkeypatch: pytest.Monk
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max", device="cpu")
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 1, "fp": 2, "tn": 3, "fn": 4}
     logged: list[tuple[str, float, bool]] = []
     module.log = lambda name, value, **kwargs: logged.append((name, float(value), bool(kwargs.get("sync_dist"))))
@@ -1933,7 +1972,7 @@ def test_ahi_train_epoch_nonzero_rank_still_logs_reduced_metrics(monkeypatch: py
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max", device="cpu")
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 1, "fp": 2, "tn": 3, "fn": 4}
     logged: list[str] = []
     module.log = lambda name, value, **kwargs: logged.append(name)
@@ -1962,7 +2001,7 @@ def test_ahi_train_epoch_omits_roc_auc_from_reduced_metric_set(monkeypatch: pyte
     module.args = argparse.Namespace(label_name="ahi", monitor="val_ahi_pearson", monitor_mod="max", device="cpu")
     module._stage_outputs = {"train": [], "val": [], "test": []}
     module._eval_loss_sums = {"val": 0.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 0, "test": 0}
+    module._eval_loss_weights = {"val": 0.0, "test": 0.0}
     module._ahi_train_pointwise_counts = {"tp": 1, "fp": 0, "tn": 1, "fn": 0}
     logged: list[str] = []
     module.log = lambda name, value, **kwargs: logged.append(name)
@@ -2005,7 +2044,7 @@ def test_ahi_val_epoch_logs_reduced_eval_loss_before_event_metrics(monkeypatch: 
         "test": [],
     }
     module._eval_loss_sums = {"val": 6.0, "test": 0.0}
-    module._eval_loss_counts = {"val": 2, "test": 0}
+    module._eval_loss_weights = {"val": 2.0, "test": 0.0}
     module._gather_ahi_event_records = lambda records: records
     module._compute_ahi_metrics_for_stage = lambda stage, records: (
         {"ahi_pearson": 0.7},
@@ -2027,7 +2066,7 @@ def test_ahi_val_epoch_logs_reduced_eval_loss_before_event_metrics(monkeypatch: 
     assert logged[0] == ("val_loss", 3.0, False)
     assert ("val_ahi_pearson", 0.7, False) in logged
     assert module._eval_loss_sums["val"] == 0.0
-    assert module._eval_loss_counts["val"] == 0
+    assert module._eval_loss_weights["val"] == 0
     assert captured["stage"] == "val"
 
 

@@ -36,6 +36,8 @@ class BaseModelAverager:
         self.use_for_eval = use_for_eval
         self.state_prefix = state_prefix or f"{name}_model"
         self.averaged_model: nn.Module | None = None
+        # Optimizer step of the last averaging update; on_train_start moves it to the resumed step.
+        self._last_update_step = 0
 
     @property
     def enabled(self) -> bool:
@@ -63,5 +65,16 @@ class BaseModelAverager:
     def on_load_checkpoint(self, checkpoint: t.Dict[str, t.Any]) -> None:
         return None
 
+    def on_train_start(self, trainer) -> None:
+        # Lightning restores global_step after on_fit_start, so the resumed step is only known here.
+        self._last_update_step = int(trainer.global_step)
+
     def on_train_batch_end(self, *, trainer, global_step: int) -> None:
+        # Under gradient accumulation only every K-th batch ends with an optimizer step: update once per step.
+        if not self.enabled or global_step <= self._last_update_step:
+            return
+        self._last_update_step = global_step
+        self._update(trainer=trainer, global_step=global_step)
+
+    def _update(self, *, trainer, global_step: int) -> None:
         return None

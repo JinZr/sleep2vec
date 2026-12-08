@@ -526,7 +526,7 @@ def test_scalar_binary_val_shared_step_collects_prediction_records(
     finetuning_cls = finetuning_mod.Sleep2vecFinetuning
     module = _binary_epoch_module(finetuning_cls, "val", [])
     module.args.device = "cpu"
-    object.__setattr__(module, "_eval_loss_counts", {})
+    object.__setattr__(module, "_eval_loss_weights", {})
     object.__setattr__(
         module,
         "_compute_loss",
@@ -954,7 +954,7 @@ def test_compute_loss_ignores_ahi_padding():
         }
     }
 
-    loss, valid_count = module._compute_loss(logits, batch)
+    loss, valid_count, loss_weight = module._compute_loss(logits, batch)
 
     assert valid_count == 5
     assert torch.isclose(loss, torch.tensor(math.log(2.0), dtype=torch.float32))
@@ -976,13 +976,60 @@ def test_compute_loss_applies_class_weights_for_binary_classification():
     targets = torch.tensor([0, 1, -1], dtype=torch.long)
     batch = {"metadata": {"src_isDep": targets}}
 
-    loss, valid_count = module._compute_loss(logits, batch)
+    loss, valid_count, loss_weight = module._compute_loss(logits, batch)
     expected = torch.nn.functional.cross_entropy(logits[:2], targets[:2], weight=class_weights)
     unweighted = torch.nn.functional.cross_entropy(logits[:2], targets[:2])
 
     assert valid_count == 2
+    assert loss_weight == pytest.approx(4.0)  # target-class weights 1.0 + 3.0
     assert torch.isclose(loss, expected)
     assert not torch.isclose(loss, unweighted)
+
+
+class _FixedLogitsModel:
+    def __init__(self, logits: torch.Tensor) -> None:
+        self.logits = logits
+        self.backbone = argparse.Namespace(last_moe_aux=None)
+
+    def __call__(self, batch) -> torch.Tensor:
+        return self.logits
+
+
+@pytest.mark.parametrize("package_name", PREDICTION_EXPORT_PACKAGES)
+def test_class_weighted_eval_loss_matches_dataset_weighted_cross_entropy(package_name: str):
+    finetuning_cls = importlib.import_module(f"{package_name}.sleep2vec_finetuning").Sleep2vecFinetuning
+    module = _binary_epoch_module(finetuning_cls, "val", [])
+    module.args.device = "cpu"
+    class_weights = torch.tensor([1.0, 4.0], dtype=torch.float32)
+    object.__setattr__(module, "_classification_loss", torch.nn.CrossEntropyLoss(ignore_index=-1, weight=class_weights))
+    object.__setattr__(module, "_eval_loss_sums", {"val": 0.0, "test": 0.0})
+    object.__setattr__(module, "_eval_loss_weights", {"val": 0.0, "test": 0.0})
+    # sleep2expert also reads its MoE regularization settings and the backbone's router auxiliaries.
+    object.__setattr__(
+        module, "finetune_config", argparse.Namespace(moe_regularization=argparse.Namespace(enabled=False))
+    )
+    logged: dict[str, float] = {}
+    object.__setattr__(module, "log", lambda name, value, **kwargs: logged.__setitem__(name, value))
+
+    # Batches with different class mixes: a count-weighted mean of the batch means is not the dataset mean.
+    batches = [
+        (torch.tensor([[2.0, 0.0], [0.0, 1.0]]), torch.tensor([0, 1])),
+        (torch.tensor([[1.0, 0.0], [0.5, 0.0], [3.0, 0.0]]), torch.tensor([0, 0, 1])),
+    ]
+    for logits, targets in batches:
+        batch = {
+            "id": [f"sample-{index}" for index in range(len(targets))],
+            "metadata": {"path": [f"episode-{index}.npz" for index in range(len(targets))], "sex": targets},
+            "token_start": torch.zeros(len(targets), dtype=torch.int64),
+        }
+        model = _FixedLogitsModel(logits)
+        finetuning_cls._shared_step(module, batch, stage="val", model=model)
+    finetuning_cls._log_eval_loss(module, "val")
+
+    all_logits = torch.cat([logits for logits, _ in batches])
+    all_targets = torch.cat([targets for _, targets in batches])
+    expected = torch.nn.functional.cross_entropy(all_logits, all_targets, weight=class_weights)
+    assert logged["val_loss"] == pytest.approx(float(expected))
 
 
 def test_compute_loss_applies_ahi_pos_weight_and_ignores_padding():
@@ -1002,7 +1049,7 @@ def test_compute_loss_applies_ahi_pos_weight_and_ignores_padding():
     targets = torch.tensor([[[0.0, 1.0, 0.0], [1.0, 0.0, -1.0]]], dtype=torch.float32)
     batch = {"tokens": {"ahi": targets}}
 
-    loss, valid_count = module._compute_loss(logits, batch)
+    loss, valid_count, loss_weight = module._compute_loss(logits, batch)
     valid_mask = targets != -1.0
     expected = torch.nn.functional.binary_cross_entropy_with_logits(
         logits,
