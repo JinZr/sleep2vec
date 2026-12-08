@@ -1280,7 +1280,6 @@ def build_launch_command(
     checkpoint_sha256: str | None = None,
     planned_command: str | None = None,
     run_id: str = "",
-    preset_launch: bool = False,
 ) -> str:
     workdir = str(execution.get("workdir") or REPO_ROOT)
     env = dict(execution.get("env") or {})
@@ -1355,7 +1354,6 @@ def build_launch_command(
                     "{}",
                     json.dumps(artifacts, sort_keys=True),
                     str(execution["runtime_commit"]),
-                    "preset-launch" if preset_launch else "script",
                 )
             )
     run.append(json.dumps(verification_commands))

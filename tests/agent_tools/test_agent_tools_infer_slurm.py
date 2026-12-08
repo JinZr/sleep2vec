@@ -13,6 +13,7 @@ import sys
 from agent_tool_test_helpers import (
     call_while_run_lock_holder_commits,
     config_payload,
+    git_commit,
     run_execution_preflight_fixture,
     write_survival_sidecars,
     write_yaml,
@@ -78,7 +79,7 @@ def _infer_slurm_recipe(tmp_path: Path, *, variant: str, task: str, runtime_comm
     inputs_dir = workspace / "inputs"
     inputs_dir.mkdir(parents=True)
     workdir = tmp_path / "runtime"
-    workdir.mkdir()
+    workdir.mkdir(exist_ok=True)
     if variant == "sex_age_baseline":
         index = inputs_dir / "index.csv"
         index.write_text("path,split,duration,eid,age,sex\nx.npz,train,60,001,50,0\ny.npz,val,60,002,60,1\n")
@@ -368,8 +369,27 @@ def test_infer_launch_rejects_changed_job_script_before_submission(
     assert not experiment_workspace.has_managed_launch_evidence(row)
 
 
-def test_infer_launch_dry_run_then_one_submit_pass(tmp_path: Path, monkeypatch, _runtime_commit, _runtime_probe):
-    plan_dir, plan = _build_infer_slurm_plan(tmp_path, _runtime_commit)
+def test_infer_launch_dry_run_then_one_submit_pass(tmp_path: Path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    package = runtime / "sleep2vec"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "infer.py").write_text(
+        "import argparse\n"
+        "parser = argparse.ArgumentParser()\n"
+        "for option in ('config', 'ckpt-path', 'label-name', 'eval-split', 'devices', 'precision',\n"
+        "               'batch-size', 'num-workers', 'lr', 'weight-decay'):\n"
+        "    parser.add_argument('--' + option)\n"
+        "parser.parse_args()\n"
+    )
+    (runtime / ".gitignore").write_text("archive/\n")
+    subprocess.run(["git", "init", "-q", str(runtime)], check=True)
+    subprocess.run(["git", "add", "sleep2vec", ".gitignore"], cwd=runtime, check=True)
+    commit = git_commit(runtime, "Track fixture inference CLI")
+    plan_dir, plan = _build_infer_slurm_plan(tmp_path, commit)
+    (runtime / "untracked_module.py").touch()
+    (runtime / "archive").mkdir()
+    (runtime / "archive" / "old_module.py").touch()
     fake = _FakeSlurm(monkeypatch, plan_dir, plan)
     manifest = plan_dir.parent / "run_manifest.tsv"
     before = manifest.read_bytes()
@@ -389,7 +409,7 @@ def test_infer_launch_dry_run_then_one_submit_pass(tmp_path: Path, monkeypatch, 
     assert row["status"] == "queued"
     assert row["scheduler_job_id"] == "3880"
     assert row["launched_at"]
-    assert row["planned_runtime_commit"] == _runtime_commit
+    assert row["planned_runtime_commit"] == commit
     assert launched.started_keys == frozenset({("unit-infer", "run-000")})
     assert (plan_dir / "execution_snapshot.json").is_file()
     assert (fake.count("squeue"), fake.count("bash")) == (1, 1)

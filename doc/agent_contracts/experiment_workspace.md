@@ -198,15 +198,19 @@ launcher's stderr tail in `scheduler_reason`; it is never retried.
 Commit drift does not authorize mutation of registered recipes, plans, configs,
 scripts, or `execution_snapshot.json`. `execution.runtime_commit` remains the
 planned/baseline commit, and a different launch-time HEAD is recorded and
-warned rather than blocked. `runtime-sync` itself still requires a clean tree
-without untracked or ignored importable code. Hparam and ordinary Slurm
-launches retain their owner-specific managed-scheduler gates. Direct hparam launch checks stable Python/route/module origin, live argv,
-clean code, and artifact hashes before starting. Commit drift remains allowed.
-A Slurm job rechecks only its frozen config and launch-script hashes in the
-allocation; the live module and CLI gates run before submission. Direct preset
-launch checks tracked worktree changes and skips enumeration of untracked and
-ignored files and directories. It retains its frozen Python, lifecycle-module
-origin, and script/config/input-hash checks. Preserve current monitoring obligations and
+warned rather than blocked. The shared runtime identity check rejects tracked
+worktree changes, including changes to importable tracked code hidden by Git
+index flags. It skips enumeration of untracked and ignored files and directories,
+so local modules there can affect imports. This applies to hparam registration,
+direct hparam and preset launches, and Slurm submission for hparam and ordinary
+inference. The independent `runtime-sync` check also rejects untracked or ignored
+importable code.
+
+Direct hparam launch checks Python, module origin, live argv, and artifact hashes
+before starting. Slurm checks the live module and CLI before submission and
+rechecks the frozen config and launch-script hashes in the allocation. Direct
+preset launch retains its frozen Python, lifecycle-module origin, and
+script/config/input-hash checks. Preserve current monitoring obligations and
 do not infer a retry from a lost receipt, an uncertain submission, or a `lost` Slurm run.
 
 ### Fixed-commit runtime staging

@@ -188,7 +188,6 @@ def launch_preset_run(plan_dir: str | Path, *, dry_run: bool = True) -> managed_
                     # Dry run previews the same artifact-verifying command that execute records and starts.
                     build_command=functools.partial(
                         managed_scheduler.build_launch_command,
-                        preset_launch=True,
                         config_path=Path(run["config"]),
                         script_sha256=run["script_sha256"],
                         config_sha256=run["config_sha256"],

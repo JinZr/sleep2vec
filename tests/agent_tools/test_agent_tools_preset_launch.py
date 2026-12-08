@@ -99,7 +99,6 @@ def test_preset_launch_preview_does_not_bind_or_spawn(tmp_path, preset_runtime, 
         config_path=Path(run["config"]),
         script_sha256=run["script_sha256"],
         config_sha256=run["config_sha256"],
-        preset_launch=True,
     )
     assert result.launch_rows[0]["command"] == command
     assert result.launch_rows[0]["pid_path"] == str(Path(run["run_dir"]) / "pid")

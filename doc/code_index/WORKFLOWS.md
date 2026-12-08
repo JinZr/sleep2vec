@@ -256,12 +256,13 @@ carry those choices into launch and recovery.
    [queue runner](../agent_contracts/hparam_workflow.md#direct-queue-runner) and returns; `experiment-monitor` reports its liveness.
    For a Slurm plan, `--execute` submits every launchable run once and returns.
    A rolling checkout may use a newer commit, but it must expose the current managed launch protocol before a direct
-   claim or Slurm submission. Direct starts use point-in-time identity and artifact checks under the short runtime
+   claim or Slurm submission. Runtime identity checks cover tracked worktree changes and skip enumeration
+   of untracked and ignored paths. Direct starts use point-in-time identity and artifact checks under the short runtime
    lock; a Slurm job records HEAD in `run_dir/runtime_commit` and checks its frozen run-file hashes.
    Other ordinary routes use the
    [non-hparam runtime contract](../agent_contracts/task_recipe.md#non-hparam-runtime-identity);
-   `preset-launch` checks tracked changes and skips enumeration of untracked and ignored paths
-   during [managed preset preparation](../agent_contracts/task_recipe.md#managed-preset-preparation);
+   `preset-launch` uses
+   [managed preset preparation](../agent_contracts/task_recipe.md#managed-preset-preparation);
    `infer-launch` uses the shared
    [managed ordinary Slurm inference](../agent_contracts/task_recipe.md#managed-ordinary-inference) owner.
    `run-stop` routes a reasoned stop of one named run to the hparam, inference, or preset owner by the
