@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 import yaml
 
 from sleep2world import adapt, pretrain
@@ -99,6 +100,46 @@ def test_adapt_parser_has_pretrain_flags_and_explains_fresh_and_resume():
     help_text = " ".join(parser.format_help().split())
     assert "adapt.new_channels" in help_text
     assert "fresh adaptation" in help_text and "--ckpt-path to resume" in help_text
+
+
+@pytest.mark.parametrize("adapting", [False, True], ids=["pretrain", "adapt"])
+def test_pretrain_and_adapt_reject_patience(adapting, capsys):
+    parser = pretrain.build_parser(adapt=adapting)
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(
+            [
+                "--version-name",
+                "test",
+                "--config",
+                "config.yaml",
+                "--pretrain-data-index",
+                "index.csv",
+                "--patience",
+                "3",
+            ]
+        )
+    assert exc.value.code == 2
+    assert "unrecognized arguments: --patience 3" in capsys.readouterr().err
+
+
+def test_shared_trainer_keeps_every_validation_epoch_checkpoint(adapt_run, monkeypatch):
+    args, _, _, loader = adapt_run
+    loader.side_effect = None
+    loader.return_value = ([], [])
+    monkeypatch.setattr(pretrain, "WandbLogger", Mock())
+    trainer = Mock()
+    monkeypatch.setattr(pretrain.pl, "Trainer", trainer)
+    adapt.sleep2world_adapt(args)
+
+    callbacks = trainer.call_args.kwargs["callbacks"]
+    assert not any(isinstance(callback, EarlyStopping) for callback in callbacks)
+    (checkpoint,) = [callback for callback in callbacks if isinstance(callback, ModelCheckpoint)]
+    assert checkpoint.monitor is None
+    assert checkpoint.save_top_k == -1
+    assert checkpoint._save_on_train_epoch_end is False
+    assert checkpoint.every_n_epochs == 1
+    assert checkpoint.filename == "epoch={epoch}-step={step}"
+    assert trainer.call_args.kwargs["max_epochs"] == args.epochs
 
 
 def test_adaptation_default_preflight_and_ungrouped_warning(adapt_run, caplog):

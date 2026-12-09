@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 
 import pytorch_lightning as pl
-from pytorch_lightning.callbacks import EarlyStopping, LearningRateMonitor, ModelCheckpoint
+from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger, WandbLogger
 from pytorch_lightning.strategies import DDPStrategy, DeepSpeedStrategy
 import torch
@@ -86,17 +86,15 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         id=run_name if args.ckpt_path else None,
         resume="allow" if args.ckpt_path else None,
     )
-    monitor = "val_pred_skill"
+    # No logged validation metric reliably ranks representation quality: val_pred_skill fell as downstream probes rose.
+    # Keep every epoch and train for the full --epochs.
     checkpoint = ModelCheckpoint(
         dirpath=save_path,
-        monitor=monitor,
-        mode="max",
         filename="epoch={epoch}-step={step}",
         save_on_train_epoch_end=False,
         every_n_epochs=1,
-        save_top_k=50,
+        save_top_k=-1,
     )
-    early_stop = EarlyStopping(monitor=monitor, mode="max", patience=args.patience, verbose=True)
     if args.strategy == "ddp":
         strategy = DDPStrategy(find_unused_parameters=True)
     elif args.strategy == "deepspeed":
@@ -110,7 +108,7 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         accelerator="gpu",
         strategy=strategy,
         logger=[logger, CSVLogger(save_dir=str(exp_dir), name="metrics")],
-        callbacks=[checkpoint, early_stop, LearningRateMonitor(logging_interval="step")],
+        callbacks=[checkpoint, LearningRateMonitor(logging_interval="step")],
         max_epochs=args.epochs,
         log_every_n_steps=5,
         num_sanity_val_steps=0,
@@ -188,7 +186,6 @@ def build_parser(*, adapt=False):
         required=True,
         help="version name used for logging and checkpoint directory",
     )
-    parser.add_argument("--patience", type=int, default=20, help="early stopping patience in epochs")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument(
         "--pretrain-data-index",
