@@ -3,11 +3,15 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
+from pytorch_lightning.loggers import WandbLogger
 import torch
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, DistributedSampler
 import yaml
 
 from sleep2vec2.config import load_model_config
@@ -18,6 +22,7 @@ from sleep2world.config import (
     FinetuneModelConfig,
     HeadConfig,
     ModelAveragingConfig,
+    ProbeConfig,
     TemporalAggConfig,
     load_adapt_config,
     load_finetune_config,
@@ -29,6 +34,7 @@ from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.losses import latent_prediction_loss, sample_contrastive_pairs, teacher_sigma, token_info_nce
 from sleep2world.modules.channel_fusion import ChannelSetFusion
 from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
+from sleep2world.probe import StageProbe
 from sleep2world.sleep2world_adaptation import Sleep2worldAdaptation
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
@@ -465,6 +471,191 @@ def test_disabled_ema_rejected(bundle):
     bundle.averaging.params["enabled"] = False
     with pytest.raises(ValueError, match="EMA"):
         Sleep2worldPretraining(SimpleNamespace(), bundle)
+
+
+def _probe_training_nights():
+    x = torch.tensor(
+        [
+            [[3, 0], [2, 1], [0, 3], [1, 2], [-3, -3], [-2, -3]],
+            [[4, -1], [3, 1], [-1, 4], [0, 2], [-3, -2], [99, 99]],
+        ],
+        dtype=torch.float32,
+    )
+    stages = torch.tensor([[0, 0, 1, 1, 2, 2], [0, 0, 1, 1, 2, -1]])
+    return x, stages
+
+
+def test_probe_matches_ridge_and_covariance_from_saved_features():
+    x, labels = _probe_training_nights()
+    x = x * torch.tensor([1.25, 0.875])
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 2)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        probe.accumulate(x.bfloat16(), labels)
+    probe.fit()
+    samples = x[labels >= 0].double()
+    z = F.pad(samples, (0, 1), value=1)
+    targets = F.one_hot(labels[labels >= 0], 3).double()
+    penalty = 1e-4 * samples.square().sum() / 2
+    expected = torch.linalg.solve(z.T @ z + torch.diag(z.new_tensor([penalty, penalty, 0])), z.T @ targets)
+    torch.testing.assert_close(probe.weights, expected)
+    covariance = torch.cov(samples.T, correction=0)
+    eig = torch.linalg.eigvalsh(covariance)
+    torch.testing.assert_close(probe.effective_rank, eig.sum().square() / eig.square().sum())
+    torch.testing.assert_close(probe.planes[1].T @ covariance @ probe.planes[1], eig.flip((0,)).diag())
+    within = samples - (targets @ ((targets.T @ samples) / targets.sum(0)[:, None]))
+    projected = within @ probe.planes[0]
+    torch.testing.assert_close(projected.T @ projected / len(z), torch.eye(2, dtype=z.dtype), atol=1e-5, rtol=1e-5)
+    probe.score(x, labels)
+    metrics = probe.metrics()
+    for name in ("accuracy", "macro_f1", "kappa"):
+        assert metrics[f"val_probe_stage3_{name}"].item() == 1.0
+    assert probe.histograms.sum((2, 3)).tolist() == [[4, 4, 3], [4, 4, 3]]
+    image = probe.image(7, metrics)
+    assert image.dtype == np.uint8 and np.ptp(image) > 0
+
+
+def test_probe_merged_nights_match_single_accumulator():
+    x, labels = _probe_training_nights()
+    combined, left, right = (StageProbe("stage3") for _ in range(3))
+    for probe in (combined, left, right):
+        probe.reset("cpu", 2)
+    combined.accumulate(x, labels)
+    left.accumulate(x[:1], labels[:1])
+    right.accumulate(x[1:], labels[1:])
+    assert torch.equal(left.gram + right.gram, combined.gram)
+    assert torch.equal(left.sums + right.sums, combined.sums)
+    assert torch.equal(torch.minimum(left.extrema, right.extrema), combined.extrema)
+
+
+def test_probe_confusion_scores_classes_with_true_support():
+    x, labels = _probe_training_nights()
+    probe = StageProbe("stage5")
+    probe.reset("cpu", 2)
+    probe.accumulate(x, labels)
+    probe.fit()
+    assert torch.count_nonzero(probe.weights[:, 3:]) == 0
+    probe.score(x[:1, [0, 0, 2, 4, 4]], torch.tensor([[0, 0, 0, 1, 1]]))
+    assert probe.confusion[:2].tolist() == [[2, 1, 0, 0, 0], [0, 0, 2, 0, 0]]
+    metrics = probe.metrics()
+    assert metrics["val_probe_stage5_accuracy"].item() == pytest.approx(2 / 5)
+    assert metrics["val_probe_stage5_macro_f1"].item() == pytest.approx(0.4)
+    assert metrics["val_probe_stage5_kappa"].item() == pytest.approx(2 / 17)
+
+
+@pytest.mark.parametrize("value", [[0.0, 0.0], [0.37, -0.9]])
+def test_probe_scores_constant_features(value):
+    x = torch.tensor(value).expand(2, 11, -1)
+    labels = torch.tensor([[0] * 11, [1] * 6 + [-1] * 5])
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 2)
+    probe.accumulate(x, labels)
+    probe.fit()
+    if value == [0.0, 0.0]:
+        assert torch.count_nonzero(probe.weights[:-1]) == 0
+        torch.testing.assert_close(probe.weights[-1], torch.tensor([11, 6, 0], dtype=torch.float64) / 17)
+    probe.score(x, labels)
+    metrics = probe.metrics()
+    assert metrics["train_teacher_effective_rank"].item() == 0
+    assert metrics["val_probe_stage3_accuracy"].item() == pytest.approx(11 / 17)
+    assert metrics["val_probe_stage3_macro_f1"].item() == pytest.approx(11 / 28)
+    assert metrics["val_probe_stage3_kappa"].item() == pytest.approx(0)
+    assert probe.histograms.sum(dim=(1, 2, 3)).tolist() == [17, 17]
+
+
+def test_probe_refuses_epoch_without_scored_training_tokens():
+    x, labels = _probe_training_nights()
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 2)
+    probe.accumulate(x, torch.full_like(labels, -1))
+    with pytest.raises(ValueError, match="probe.label_name=stage3.*本轮训练没有已评分标签"):
+        probe.fit()
+
+
+def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatch):
+    samples = _samples(bundle)
+    for sample in samples:
+        sample["probe_labels"] = torch.arange(sample["length"]) % 3
+    batch = _batch(bundle, samples)
+    probe_metrics = {
+        "val_probe_stage3_macro_f1",
+        "val_probe_stage3_kappa",
+        "val_probe_stage3_accuracy",
+        "train_teacher_effective_rank",
+    }
+
+    def run(config):
+        torch.manual_seed(177)
+        model = Sleep2worldPretraining(SimpleNamespace(), config)
+        logger = Mock(spec=WandbLogger)
+        model.trainer = SimpleNamespace(val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0)
+        logged = {}
+        monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
+        model.train()
+        model.on_train_epoch_start()
+        loss = model.training_step(batch, 0)
+        loss.backward()
+        gradients = {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+        model.eval()
+        with torch.no_grad():
+            model.on_validation_epoch_start()
+            model.validation_step(batch, 0)
+            model.on_validation_epoch_end()
+        if config.probe:
+            logger.log_image.assert_called_once()
+            assert logger.log_image.call_args.kwargs["key"] == "val_probe_stage3_feature_planes"
+        else:
+            logger.log_image.assert_not_called()
+        return loss.detach(), logged, gradients, model.state_dict().keys(), torch.get_rng_state()
+
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        with torch.random.fork_rng(devices=[]):
+            reference = run(bundle)
+            actual = run(replace(bundle, probe=ProbeConfig(label_name="stage3")))
+    finally:
+        torch.set_num_threads(threads)
+    loss, logged, gradients, keys, rng = actual
+    assert torch.equal(loss, reference[0])
+    assert logged.keys() - reference[1].keys() == probe_metrics
+    assert all(logged[name].isfinite() for name in probe_metrics)
+    for name, value in reference[1].items():
+        torch.testing.assert_close(logged[name], value, rtol=0, atol=0, equal_nan=True)
+    assert gradients.keys() == reference[2].keys()
+    assert all(torch.equal(grad, reference[2][name]) for name, grad in gradients.items())
+    assert keys == reference[3]
+    assert torch.equal(rng, reference[4])
+
+
+@torch.no_grad()
+def test_staging_probe_counts_each_distributed_validation_night_once(bundle, monkeypatch):
+    config = replace(bundle, probe=ProbeConfig(label_name="stage5"))
+    model = Sleep2worldPretraining(SimpleNamespace(), config).eval()
+    monkeypatch.setattr(model, "log_dict", lambda *args, **kwargs: None)
+    lengths = [7, 8, 9, 10, 11]
+    samples = _samples(bundle, lengths=lengths)
+    for stage, sample in enumerate(samples):
+        sample["probe_labels"] = torch.full((sample["length"],), stage)
+    model.on_train_epoch_start()
+    model.shared_step(_batch(bundle, samples), 0, "train")
+
+    counts = torch.zeros(5, dtype=torch.long)
+    for rank in range(2):
+        sampler = DistributedSampler(samples, num_replicas=2, rank=rank, shuffle=False)
+        loader = DataLoader(samples, batch_size=2, sampler=sampler, collate_fn=lambda rows: _batch(bundle, rows))
+        model.trainer = SimpleNamespace(val_dataloaders=loader)
+        model.on_validation_epoch_start()
+        for batch_idx, batch in enumerate(loader):
+            model.validation_step(batch, batch_idx)
+        counts += model.probe.confusion.sum(dim=1)
+    # Each night has its own true class, so these row sums identify omissions and duplicates separately.
+    assert counts.tolist() == lengths
+
+    sampler = DistributedSampler(samples, num_replicas=2, rank=0, shuffle=True)
+    model.trainer.val_dataloaders = DataLoader(samples, sampler=sampler)
+    with pytest.raises(ValueError, match="shuffle"):
+        model.on_validation_epoch_start()
 
 
 @pytest.fixture

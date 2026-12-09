@@ -253,11 +253,21 @@ class ModelAveragingConfig:
 
 
 @dataclass
+class ProbeConfig:
+    label_name: str
+
+    def __post_init__(self):
+        if not isinstance(self.label_name, str):
+            raise ValueError("probe.label_name must be a string.")
+
+
+@dataclass
 class PretrainConfigBundle:
     model: ModelConfig
     loss: LossConfig
     data: PretrainDataConfig
     averaging: ModelAveragingConfig
+    probe: ProbeConfig | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -274,12 +284,12 @@ _PRETRAIN_BLOCKS = ("model", "loss", "data", "model_averaging")
 
 
 def load_pretrain_config(path: str | Path) -> PretrainConfigBundle:
-    root = _keys(yaml.safe_load(Path(path).read_text()), "config", _PRETRAIN_BLOCKS)
+    root = _keys(yaml.safe_load(Path(path).read_text()), "config", _PRETRAIN_BLOCKS, ("probe",))
     return _parse_pretrain_config(root)
 
 
 def load_adapt_config(path: str | Path) -> AdaptConfigBundle:
-    root = _keys(yaml.safe_load(Path(path).read_text()), "config", (*_PRETRAIN_BLOCKS, "adapt"))
+    root = _keys(yaml.safe_load(Path(path).read_text()), "config", (*_PRETRAIN_BLOCKS, "adapt"), ("probe",))
     base = _parse_pretrain_config(root)
     adapt = _construct(AdaptConfig, root["adapt"], "adapt")
     names = adapt.new_channels
@@ -323,6 +333,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         ),
         data=PretrainDataConfig(max_tokens=data["max_tokens"], views=views),
         averaging=averaging,
+        probe=_construct(ProbeConfig, root["probe"], "probe") if "probe" in root else None,
     )
 
 

@@ -35,6 +35,10 @@ def collate_nights(samples, channel_names, view_generator=None, *, deterministic
             for name in ("ahi", "tst"):
                 batch[name] = torch.tensor([s["metadata"][name] for s in samples], dtype=torch.float32)
     else:
+        if "probe_labels" in samples[0]:
+            batch["probe_labels"] = pad_sequence(
+                [s["probe_labels"] for s in samples], batch_first=True, padding_value=-1
+            )
         generators = []
         for night_id in ids:
             if deterministic:

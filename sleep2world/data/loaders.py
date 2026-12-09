@@ -29,6 +29,7 @@ def build_pretrain_dataloaders(
     num_workers,
     val_num_workers,
     new_channels=None,
+    probe_label_name=None,
 ) -> tuple[DataLoader, DataLoader]:
     dataset_args = dict(
         channel_names=channel_names,
@@ -38,6 +39,7 @@ def build_pretrain_dataloaders(
         index=index,
         load_preset_path=preset_path,
         new_channels=new_channels,
+        probe_label_name=probe_label_name,
     )
     collate = partial(
         collate_nights,

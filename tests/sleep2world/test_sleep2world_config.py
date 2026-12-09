@@ -13,6 +13,7 @@ FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yam
 
 def test_large_pretrain_config():
     config = load_pretrain_config(CONFIG_PATH)
+    assert config.probe is None
     channels = [channel.name for channel in config.model.channels]
     assert channels == [
         "heartbeat",
@@ -42,11 +43,13 @@ def test_large_pretrain_config():
 def test_adaptation_extends_the_pretraining_schema(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     raw["adapt"] = {"new_channels": ["ppg", "actigraphy"]}
+    raw["probe"] = {"label_name": "stage3"}
     path = tmp_path / "adapt.yaml"
     path.write_text(yaml.safe_dump(raw))
     config = load_adapt_config(path)
     base = load_pretrain_config(CONFIG_PATH)
     assert config.adapt.new_channels == ["ppg", "actigraphy"]
+    assert config.probe.label_name == "stage3"
     assert (config.model, config.loss, config.data, config.averaging) == (
         base.model,
         base.loss,
@@ -57,6 +60,31 @@ def test_adaptation_extends_the_pretraining_schema(tmp_path):
         load_pretrain_config(path)
     with pytest.raises(ValueError, match="adapt"):
         load_adapt_config(CONFIG_PATH)
+
+
+def test_pretrain_probe_config(tmp_path):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    path = tmp_path / "probe.yaml"
+    raw["probe"] = {"label_name": "stage5"}
+    path.write_text(yaml.safe_dump(raw))
+    assert load_pretrain_config(path).probe.label_name == "stage5"
+
+
+@pytest.mark.parametrize(
+    ("block", "error"),
+    [
+        ({}, "Missing required key probe.label_name"),
+        ({"label_name": "stage5", "bins": 96}, "Unknown key probe.bins"),
+        ({"label_name": 5}, "probe.label_name must be a string"),
+    ],
+)
+def test_pretrain_rejects_invalid_probe_block(tmp_path, block, error):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["probe"] = block
+    path = tmp_path / "probe.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=error):
+        load_pretrain_config(path)
 
 
 @pytest.mark.parametrize(

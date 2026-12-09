@@ -83,6 +83,13 @@ def get_task_stage_names(label_name: str) -> list[str] | None:
     return list(spec["stage_names"])
 
 
+def get_probe_stage_names(label_name: str) -> list[str]:
+    names = get_task_stage_names(label_name)
+    if names is None:
+        raise ValueError(f"probe.label_name must name a built-in staging task, got {label_name!r}.")
+    return names
+
+
 def get_task_class_labels(label_name: str) -> list[str] | None:
     spec = _BUILTIN_TASK_SPECS.get(label_name)
     if spec is None:

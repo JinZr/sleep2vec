@@ -98,6 +98,7 @@ def test_loaders_collate_mixed_nights(night_index, monkeypatch):
     assert train.prefetch_factor is None and val.prefetch_factor is None
     assert not train.pin_memory and not val.pin_memory
     batch = next(iter(train))
+    assert "probe_labels" not in batch and "probe_labels" not in train.dataset[0]
     assert batch["length"].dtype == torch.long
     assert batch["available_channel_mask"].dtype == torch.bool
     assert sorted(batch["length"].tolist()) == [3, 5]
@@ -116,6 +117,54 @@ def test_loaders_collate_mixed_nights(night_index, monkeypatch):
     assert heldout["available_channel_mask"].tolist() == [[False, True]]
     assert heldout["length"].tolist() == [4]
     assert heldout["views"]["night"].tolist() == [0] * (1 + views_cfg.num_crops)
+
+
+@pytest.mark.parametrize("name", ["ahi", "sex", "age", "unknown"])
+def test_probe_rejects_non_staging_task_before_reading_index(tmp_path, name):
+    with pytest.raises(ValueError, match=f"probe.label_name.*{name}"):
+        NightDataset(**DATA_ARGS, index=tmp_path / "unused.csv", split="train", probe_label_name=name)
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [("stage5", [0, 2, 3, 4, -1]), ("stage4", [0, 1, 2, 3, -1]), ("stage3", [0, 1, 1, 2, -1])],
+)
+def test_probe_labels_follow_signal_lengths_and_preserve_nights(tmp_path, label, expected):
+    rows = []
+    for split in ("train", "val"):
+        for name, length, stages in [
+            ("missing", 4, None),
+            ("short", 3, [4, -2]),
+            ("long", 5, [0, 2, 3, 4, 5, 1, 0]),
+        ]:
+            path = tmp_path / f"{split}-{name}.npz"
+            np.savez(path, ecg=np.arange(2 * length), **({"stage5": stages} if stages is not None else {}))
+            rows.append({"path": str(path), "duration": 180, "split": split})
+    index = tmp_path / "index.csv"
+    pd.DataFrame(rows).to_csv(index, index=False)
+    cfg = replace(load_pretrain_config(PRETRAIN_CONFIG).data.views, channel_groups={"ecg": ["ecg"]})
+    loaders = build_pretrain_dataloaders(
+        **DATA_ARGS,
+        views_cfg=cfg,
+        index=index,
+        preset_path=None,
+        probe_label_name=label,
+        batch_size=3,
+        num_workers=0,
+        val_num_workers=0,
+    )
+    for loader in loaders:
+        samples = list(loader.dataset)
+        assert [sample["length"] for sample in samples] == [4, 3, 5]
+        labels = [[-1] * 4, [expected[3], -1, -1], expected]
+        for sample, values in zip(samples, labels):
+            assert torch.equal(sample["probe_labels"], torch.tensor(values))
+        (batch,) = loader
+        assert batch["probe_labels"].dtype == torch.long
+        rows_by_id = {sample["id"]: values for sample, values in zip(samples, labels)}
+        for night_id, row in zip(batch["id"], batch["probe_labels"]):
+            values = rows_by_id[night_id]
+            assert row.tolist() == values + [-1] * (5 - len(values))
 
 
 def test_adaptation_loaders_filter_unpaired_nights_in_both_splits(tmp_path, caplog):

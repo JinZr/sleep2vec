@@ -9,7 +9,7 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
-from sleep2world.common import get_task_label_source_name, remap_stage_labels
+from sleep2world.common import get_probe_stage_names, get_task_label_source_name, remap_stage_labels
 
 from .utils import default_extractor, default_tokenizer, load_builtin_ahi_metadata
 
@@ -65,6 +65,7 @@ class NightDataset(Dataset):
         is_classification=False,
         sources=(),
         new_channels=None,
+        probe_label_name=None,
     ):
         if (index is None) == (load_preset_path is None):
             raise ValueError("Provide exactly one of index and load_preset_path.")
@@ -74,6 +75,10 @@ class NightDataset(Dataset):
         self.channel_aliases = channel_aliases
         self.label_name = label_name
         self.label_channel = get_task_label_source_name(label_name) if is_seq else None
+        self.probe_label_name = probe_label_name
+        if probe_label_name is not None:
+            self.probe_num_classes = len(get_probe_stage_names(probe_label_name))
+            self.probe_label_channel = get_task_label_source_name(probe_label_name)
         splits = {split} if isinstance(split, str) else set(split)
 
         if load_preset_path is not None:
@@ -209,21 +214,32 @@ class NightDataset(Dataset):
     def __len__(self):
         return len(self.data)
 
+    def _probe_labels(self, npz, end, length):
+        labels = torch.full((length,), -1, dtype=torch.long)
+        if self.probe_label_channel in npz.files:
+            raw = default_extractor(npz, self.probe_label_channel, 1, 0, end)[:length]
+            stages = remap_stage_labels(raw, self.probe_label_name)
+            valid = (stages >= 0) & (stages < self.probe_num_classes)
+            labels[: len(stages)] = stages.masked_fill(~valid, -1)
+        return labels
+
     def __getitem__(self, i):
         record = self.data[i]
         with np.load(record.path, allow_pickle=False) as npz:
             tokens = {name: self._tokens(npz, name, record.end) for name in record.payload["available_channels"]}
             targets = self._sequence_targets(npz, record)
-        length = min((len(channel) for channel in tokens.values()), default=0)
-        for target in targets.values():
-            length = min(length, len(target))
-        if length == 0:
-            raise ValueError(f"No complete tokens shared by the available channels at {record.path}.")
-        sample = {
-            "id": record.id,
-            "length": length,
-            "tokens": {name: channel[:length] for name, channel in tokens.items()},
-        }
+            length = min((len(channel) for channel in tokens.values()), default=0)
+            for target in targets.values():
+                length = min(length, len(target))
+            if length == 0:
+                raise ValueError(f"No complete tokens shared by the available channels at {record.path}.")
+            sample = {
+                "id": record.id,
+                "length": length,
+                "tokens": {name: channel[:length] for name, channel in tokens.items()},
+            }
+            if self.probe_label_name is not None:
+                sample["probe_labels"] = self._probe_labels(npz, record.end, length)
         if self.label_name is not None:
             if self.label_channel is None:
                 sample["labels"] = self.metadata_labels[i]

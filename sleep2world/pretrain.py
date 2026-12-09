@@ -67,6 +67,7 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         num_workers=args.num_workers,
         val_num_workers=args.val_num_workers,
         new_channels=config.adapt.new_channels if adapt_config is not None else None,
+        probe_label_name=config.probe.label_name if config.probe is not None else None,
     )
     if adapt_config is None:
         model = Sleep2worldPretraining(args, config)

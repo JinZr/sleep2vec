@@ -48,6 +48,14 @@ The night-mean baseline predicts the same teacher state at every target position
 
 An unobserved horizon has undefined skill. If every horizon is unobserved, `val_pred_skill` is NaN. When persistence has zero error, a tie scores zero and a positive prediction error scores below zero, using float32 machine epsilon for that denominator.
 
+### Online sleep-staging probe
+
+Add an optional top-level YAML block such as `probe: {label_name: stage5}` to pretraining or adaptation. Choose `stage3`, `stage4`, or `stage5`. Each epoch a linear least-squares classifier fits the teacher features of scored 30-second tokens from the training nights and predicts stages on the original validation nights. Nights without scores still participate in pretraining. The current split includes 105 of 223 validation nights whose subjects also have training nights, so these scores measure generalization to held-out nights. During pretraining the teacher sees all available channels, and staging performance primarily reflects EEG where available. During adaptation it sees only available legacy channels.
+
+The logs report `val_probe_<label>_macro_f1` (mean F1 across stages present in validation), `val_probe_<label>_kappa` (chance-corrected agreement), and `val_probe_<label>_accuracy` (fraction of scored tokens classified correctly). Use these curves to track representation quality over epochs. An offline logistic-regression probe fits a different classifier, so its absolute scores are not directly comparable. Stage labels contribute no model gradients. Using these scores to select a checkpoint makes that selection supervised.
+
+`train_teacher_effective_rank` measures how many directions carry variance in the scored training features. In the W&B image `val_probe_<label>_feature_planes`, the upper row shows the two directions that best separate training stages (LDA), and the lower row shows the two directions of greatest training variance (PCA). Each column shows one true stage’s validation-token density, scaled to its own peak, against the pooled density in gray. The axes are refitted each epoch, so compare stage separation across epochs rather than individual coordinates.
+
 ## Adapt channels to a trained model
 
 `python -m sleep2world.adapt` uses the pretraining YAML with one additional required block, `adapt.new_channels`. List the channels whose tokenizers and fusion ID rows should train. A listed channel already in the base checkpoint continues from its EMA tokenizer and ID row. A listed channel absent from the checkpoint starts fresh. Keep every base channel and its configuration, and keep the backbone, projection, and predictor configurations identical to the base. At least one unlisted (legacy) channel must remain.
