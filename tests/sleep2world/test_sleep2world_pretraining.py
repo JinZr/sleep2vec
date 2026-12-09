@@ -525,7 +525,6 @@ def test_probe_merged_nights_match_single_accumulator():
     right.accumulate(x[1:], labels[1:])
     assert torch.equal(left.gram + right.gram, combined.gram)
     assert torch.equal(left.sums + right.sums, combined.sums)
-    assert torch.equal(torch.minimum(left.extrema, right.extrema), combined.extrema)
 
 
 def test_probe_confusion_scores_classes_with_true_support():
@@ -561,6 +560,43 @@ def test_probe_scores_constant_features(value):
     assert metrics["val_probe_stage3_macro_f1"].item() == pytest.approx(11 / 28)
     assert metrics["val_probe_stage3_kappa"].item() == pytest.approx(0)
     assert probe.histograms.sum(dim=(1, 2, 3)).tolist() == [17, 17]
+    assert torch.equal(probe.high, torch.ones_like(probe.high))
+    assert torch.equal(probe.low, -probe.high)
+    assert np.ptp(probe.image(0, metrics)) > 0
+
+
+def test_probe_preserves_one_varying_direction_with_constant_offset():
+    offset = torch.tensor([0.37, -0.9, 1.1, 2.8])
+    direction = torch.tensor([1.0, 2.0, -1.0, 0.5])
+    t = torch.linspace(-1, 1, 93).reshape(3, 31, 1)
+    x = offset + t * direction
+    labels = torch.arange(3)[:, None].expand(3, 31)
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 4)
+    probe.accumulate(x, labels)
+    probe.fit()
+    probe.score(x, labels)
+    metrics = probe.metrics()
+    assert metrics["train_teacher_effective_rank"].item() == pytest.approx(1)
+    for plane in probe.planes:
+        coords = (x.double() - probe.mean) @ plane
+        assert coords[..., 0].std() > 0.1
+        assert coords[..., 1].std() < 1e-5
+    assert probe.high[:, 1].tolist() == [1.0, 1.0]
+    assert probe.low[:, 1].tolist() == [-1.0, -1.0]
+    assert probe.confusion.sum().item() == labels.numel()
+    assert np.ptp(probe.image(0, metrics)) > 0
+
+
+def test_probe_effective_rank_of_isotropic_gaussian():
+    rng = torch.Generator().manual_seed(19)
+    x = torch.randn(8, 128, 4, generator=rng)
+    labels = torch.randint(3, (8, 128), generator=rng)
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 4)
+    probe.accumulate(x, labels)
+    probe.fit()
+    assert probe.effective_rank.item() == pytest.approx(4, rel=0.02)
 
 
 def test_probe_refuses_epoch_without_scored_training_tokens():
@@ -633,24 +669,45 @@ def test_staging_probe_counts_each_distributed_validation_night_once(bundle, mon
     config = replace(bundle, probe=ProbeConfig(label_name="stage5"))
     model = Sleep2worldPretraining(SimpleNamespace(), config).eval()
     monkeypatch.setattr(model, "log_dict", lambda *args, **kwargs: None)
-    lengths = [7, 8, 9, 10, 11]
-    samples = _samples(bundle, lengths=lengths)
-    for stage, sample in enumerate(samples):
-        sample["probe_labels"] = torch.full((sample["length"],), stage)
+    samples = _samples(bundle, lengths=[5] * 223)
+    nights = torch.arange(len(samples))
+    stages = torch.arange(5)
+    features = torch.zeros(len(samples), 5, bundle.model.backbone.hidden_size)
+    features[:, :, :5] = F.one_hot((nights[:, None] + stages) % 5, 5)
+    features[:, :, 5] = nights[:, None]
+    for i, sample in enumerate(samples):
+        sample.update(id=i, probe_labels=(i // 5 + stages) % 5)
+    monkeypatch.setattr(model.ema_model, "encode_night", lambda batch: features[batch["id"]])
     model.on_train_epoch_start()
-    model.shared_step(_batch(bundle, samples), 0, "train")
+    model.probe.accumulate(features[:1], stages[None])
 
-    counts = torch.zeros(5, dtype=torch.long)
-    for rank in range(2):
-        sampler = DistributedSampler(samples, num_replicas=2, rank=rank, shuffle=False)
-        loader = DataLoader(samples, batch_size=2, sampler=sampler, collate_fn=lambda rows: _batch(bundle, rows))
+    seen = []
+    score = model.probe.score
+
+    def record_and_score(x, labels):
+        seen.extend(x[:, 0, 5].long().tolist())
+        score(x, labels)
+
+    monkeypatch.setattr(model.probe, "score", record_and_score)
+
+    def validate(sampler=None):
+        loader = DataLoader(samples, batch_size=17, sampler=sampler, collate_fn=lambda rows: _batch(bundle, rows))
         model.trainer = SimpleNamespace(val_dataloaders=loader)
         model.on_validation_epoch_start()
         for batch_idx, batch in enumerate(loader):
             model.validation_step(batch, batch_idx)
-        counts += model.probe.confusion.sum(dim=1)
-    # Each night has its own true class, so these row sums identify omissions and duplicates separately.
-    assert counts.tolist() == lengths
+        return model.probe.confusion.clone()
+
+    reference = validate()
+    assert seen == nights.tolist()
+    assert reference.sum() == 223 * 5
+    for world_size in (2, 4):
+        seen.clear()
+        combined = torch.zeros_like(reference)
+        for rank in range(world_size):
+            combined += validate(DistributedSampler(samples, num_replicas=world_size, rank=rank, shuffle=False))
+        assert sorted(seen) == nights.tolist()
+        assert torch.equal(combined, reference)
 
     sampler = DistributedSampler(samples, num_replicas=2, rank=0, shuffle=True)
     model.trainer.val_dataloaders = DataLoader(samples, sampler=sampler)

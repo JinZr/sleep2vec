@@ -6,7 +6,9 @@ from sleep2world.common import get_probe_stage_names
 from sleep2world.distributed import is_torch_distributed_ready
 
 _BINS = 96
-# A collapsed PCA axis still needs a finite plotting interval.
+# Per-night FP32 Gram products can leave spurious variance after centering. Scale the cutoff by mean squared norm.
+_RELATIVE_VARIANCE_FLOOR = 1e-4
+# A collapsed axis still needs a finite plotting interval.
 _ZERO_VARIANCE_HALF_WIDTH = 1.0
 
 
@@ -27,8 +29,6 @@ class StageProbe:
     def reset(self, device, hidden_size):
         self.gram = torch.zeros(hidden_size + 1, hidden_size + 1, device=device, dtype=torch.float64)
         self.sums = self.gram.new_zeros(self.classes, hidden_size + 1)
-        # FP32 Gram roundoff can give constant features spurious variance. Track min(x) and min(-x).
-        self.extrema = torch.full((2, hidden_size), torch.inf, device=device, dtype=torch.float32)
 
     @torch.no_grad()
     def accumulate(self, full_target, labels):
@@ -38,8 +38,6 @@ class StageProbe:
                 z = F.pad(x, (0, 1), value=1)
                 self.gram.add_((z.T @ z).double())
                 self.sums.add_((F.one_hot(stages, self.classes).float().T @ z).double())
-                low, high = torch.aminmax(x, dim=0)
-                torch.minimum(self.extrema, torch.stack((low, -high)), out=self.extrema)
 
     @torch.no_grad()
     def fit(self):
@@ -47,7 +45,6 @@ class StageProbe:
         if distributed:
             torch.distributed.all_reduce(self.gram)
             torch.distributed.all_reduce(self.sums)
-            torch.distributed.all_reduce(self.extrema, op=torch.distributed.ReduceOp.MIN)
         counts = self.sums[:, -1]
         n = counts.sum()
         if n == 0:
@@ -55,46 +52,54 @@ class StageProbe:
 
         second = self.gram[:-1, :-1]
         energy = second.trace()
-        if energy == 0:
-            self.weights = torch.zeros_like(self.sums.T)
-            self.weights[-1] = counts / n
-        else:
-            regularized = self.gram.clone()
-            regularized.diagonal()[:-1].add_(1e-4 * energy / len(second))
-            self.weights = torch.linalg.solve(regularized, self.sums.T)
+        ridge = (1e-4 * energy / len(second)).clamp_min(torch.finfo(second.dtype).eps)
+        regularized = self.gram.clone()
+        regularized.diagonal()[:-1].add_(ridge)
+        self.weights = torch.linalg.solve(regularized, self.sums.T)
 
         self.mean = self.gram[:-1, -1] / n
         present = counts > 0
         offsets = self.sums[present, :-1] / counts[present, None] - self.mean
         cov = second / n - torch.outer(self.mean, self.mean)
-        if torch.equal(self.extrema[0], -self.extrema[1]):
-            self.mean = self.extrema[0].double()
-            offsets.zero_()
-            cov.zero_()
         eigenvalues, axes = torch.linalg.eigh(cov)
-        eigenvalues = eigenvalues.clamp_min(0)
+        cutoff = _RELATIVE_VARIANCE_FLOOR * energy / n
+        active = eigenvalues > cutoff
+        eigenvalues = eigenvalues.masked_fill(~active, 0)
         total = eigenvalues.sum()
-        self.effective_rank = total.square() / eigenvalues.square().sum() if cov.trace() > 0 else total.new_zeros(())
+        self.effective_rank = total.square() / eigenvalues.square().sum() if total > 0 else total
         pca = axes[:, -2:].flip((1,))
         half_width = 4 * eigenvalues[-2:].flip((0,)).sqrt()
         half_width = torch.where(half_width == 0, _ZERO_VARIANCE_HALF_WIDTH, half_width)
 
-        weighted = offsets * (counts[present, None] / n).sqrt()
-        within = cov - weighted.T @ weighted
-        variance, basis = torch.linalg.eigh(within)
-        # Discard negative roundoff before regularizing the pooled within-class covariance.
-        whiten = (basis * (variance.clamp_min(0) + 1e-6).rsqrt()) @ basis.T
-        if torch.count_nonzero(weighted):
-            centers = weighted @ whiten
-            _, directions = torch.linalg.eigh(centers.T @ centers)
-            lda = whiten @ directions[:, -2:].flip((1,))
+        # Solve LDA only in the retained PCA subspace so whitening cannot amplify discarded directions.
+        lda = pca.clone()
+        if active.any():
+            retained = axes[:, active]
+            centers = (offsets @ retained) * (counts[present, None] / n).sqrt()
+            within = eigenvalues[active].diag() - centers.T @ centers
+            variance, basis = torch.linalg.eigh(within)
+            whiten = (basis * (variance.masked_fill(variance <= cutoff, 0) + 1e-6).rsqrt()) @ basis.T
+            # Filter between-stage variance in feature units before changing scale by whitening.
+            _, spread, directions = torch.linalg.svd(centers, full_matrices=False)
+            separated = spread.square() > cutoff
+            transform = retained @ whiten
+            if separated.any():
+                centers = (spread[separated, None] * directions[separated]) @ whiten
+                _, axes = torch.linalg.eigh(centers.T @ centers)
+                transform = transform @ axes
+            lda[:, : min(2, len(variance))] = transform[:, -2:].flip((1,))
         else:
-            # Without between-class scatter every direction ties. Use the first two whitened coordinate axes.
-            lda = whiten[:, :2]
+            # All directions tie; use fixed coordinate axes for the completely collapsed plane.
+            lda = torch.eye(len(second), 2, dtype=second.dtype, device=second.device)
         projected = offsets @ lda
         self.planes = torch.stack((lda, pca))
-        self.low = torch.stack((projected.amin(dim=0) - 4, -half_width))
-        self.high = torch.stack((projected.amax(dim=0) + 4, half_width))
+        collapsed = ~active[-2:].flip((0,))
+        self.low = torch.stack(
+            ((projected.amin(dim=0) - 4).masked_fill(collapsed, -_ZERO_VARIANCE_HALF_WIDTH), -half_width)
+        )
+        self.high = torch.stack(
+            ((projected.amax(dim=0) + 4).masked_fill(collapsed, _ZERO_VARIANCE_HALF_WIDTH), half_width)
+        )
         if distributed:
             # Eigensolvers may choose different signs or bases for tied directions across devices.
             for tensor in (self.planes, self.low, self.high):

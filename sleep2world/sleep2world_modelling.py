@@ -84,9 +84,14 @@ class Sleep2worldPretraining(pl.LightningModule):
                     self.probe.accumulate(full_target, batch["probe_labels"])
                 else:
                     count = len(full_target)
-                    if self._probe_nights_remaining is not None:
-                        count = min(count, self._probe_nights_remaining)
-                        self._probe_nights_remaining -= count
+                    sampler = self._probe_val_sampler
+                    if sampler is not None:
+                        for row in range(count):
+                            position = self._probe_nights_seen + row
+                            if position * sampler.num_replicas + sampler.rank >= len(sampler.dataset):
+                                count = row
+                                break
+                        self._probe_nights_seen += len(full_target)
                     self.probe.score(full_target[:count], batch["probe_labels"][:count])
             raw_sigma = teacher_sigma(full_target, batch["length"])
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)[night, None]
@@ -159,12 +164,10 @@ class Sleep2worldPretraining(pl.LightningModule):
         if self.probe is not None:
             loader = self.trainer.val_dataloaders if self._trainer is not None else None
             sampler = getattr(loader, "sampler", None)
-            self._probe_nights_remaining = None
-            if isinstance(sampler, DistributedSampler):
-                if sampler.shuffle:
-                    raise ValueError("The validation probe requires a DistributedSampler with shuffle=False.")
-                # Each rank gets these original positions, followed only by sampler padding.
-                self._probe_nights_remaining = len(range(sampler.rank, len(sampler.dataset), sampler.num_replicas))
+            self._probe_val_sampler = sampler if isinstance(sampler, DistributedSampler) else None
+            self._probe_nights_seen = 0
+            if self._probe_val_sampler is not None and sampler.shuffle:
+                raise ValueError("The validation probe requires a DistributedSampler with shuffle=False.")
             self.probe.fit()
 
     def validation_step(self, batch, batch_idx):
