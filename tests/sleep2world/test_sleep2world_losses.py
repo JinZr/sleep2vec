@@ -155,6 +155,8 @@ def test_empty_negative_pools_are_invalid_and_no_overlap_gives_no_anchors():
     assert empty.anchor_view.numel() == 0
     loss, accuracy = token_info_nce(torch.ones(2, 2, 3), empty, temperature=0.1)
     assert loss == 0 and accuracy == 0
+    _, _, correct = token_info_nce(torch.ones(2, 2, 3), empty, 0.1, return_correct=True)
+    assert correct.dtype == torch.bool and correct.numel() == 0
 
 
 def test_info_nce_normalizes_ignores_invalid_negatives_and_counts_strict_wins():
@@ -171,3 +173,6 @@ def test_info_nce_normalizes_ignores_invalid_negatives_and_counts_strict_wins():
     loss, acc = token_info_nce(z, sample, 0.5)
     torch.testing.assert_close(loss, torch.tensor((math.log1p(math.exp(-2)) + math.log(2)) / 2))
     torch.testing.assert_close(acc, torch.tensor(0.5))
+    observed_loss, observed_acc, correct = token_info_nce(z, sample, 0.5, return_correct=True)
+    assert torch.equal(loss, observed_loss) and torch.equal(acc, observed_acc)
+    assert correct.tolist() == [True, False]

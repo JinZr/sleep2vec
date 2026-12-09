@@ -9,6 +9,7 @@ from pytorch_lightning.strategies import DDPStrategy, DeepSpeedStrategy
 import torch
 import wandb
 
+from sleep2world.callbacks.pair_acc_logger import PairAccLoggerCallback
 from sleep2world.checkpoints import load_adapt_init_weights, load_pretrain_init_weights
 from sleep2world.common import apply_model_config_args, persist_run_config_and_args
 from sleep2world.config import load_pretrain_config
@@ -104,12 +105,15 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         strategy = DeepSpeedStrategy(config=args.deepspeed_config)
     else:
         strategy = "auto"
+    callbacks = [checkpoint, LearningRateMonitor(logging_interval="step")]
+    if config.eval_visualizations.contrastive_heatmap.enabled:
+        callbacks.append(PairAccLoggerCallback(args.channel_names))
     trainer = pl.Trainer(
         devices=args.devices,
         accelerator="gpu",
         strategy=strategy,
         logger=[logger, CSVLogger(save_dir=str(exp_dir), name="metrics")],
-        callbacks=[checkpoint, LearningRateMonitor(logging_interval="step")],
+        callbacks=callbacks,
         max_epochs=args.epochs,
         log_every_n_steps=5,
         num_sanity_val_steps=0,

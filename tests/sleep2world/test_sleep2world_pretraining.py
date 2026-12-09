@@ -17,8 +17,11 @@ import yaml
 from sleep2vec2.config import load_model_config
 from sleep2vec2.pretrain_model import Sleep2vecPretrainModel
 from sleep2world.averagings.ema import EmaModelAverager
+from sleep2world.callbacks import pair_acc_logger
 from sleep2world.checkpoints import load_adapt_init_weights, load_pretrain_init_weights
 from sleep2world.config import (
+    EvalVisualizationPlotConfig,
+    EvalVisualizationsConfig,
     FinetuneModelConfig,
     HeadConfig,
     ModelAveragingConfig,
@@ -31,7 +34,13 @@ from sleep2world.config import (
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
-from sleep2world.losses import latent_prediction_loss, sample_contrastive_pairs, teacher_sigma, token_info_nce
+from sleep2world.losses import (
+    ContrastiveSample,
+    latent_prediction_loss,
+    sample_contrastive_pairs,
+    teacher_sigma,
+    token_info_nce,
+)
 from sleep2world.modules.channel_fusion import ChannelSetFusion
 from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
 from sleep2world.probe import StageProbe
@@ -769,7 +778,7 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             model.on_validation_epoch_start()
             model.validation_step(batch, 0)
             model.on_validation_epoch_end()
-        if config.probe:
+        if config.probe and config.eval_visualizations.probe_feature_planes.enabled:
             logger.log_image.assert_called_once()
             assert logger.log_image.call_args.kwargs["key"] == "val_probe_stage3_feature_planes"
             assert logger.log_image.call_args.kwargs["step"] == 37
@@ -782,12 +791,25 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         torch.set_num_threads(1)
         with torch.random.fork_rng(devices=[]):
             reference = run(bundle)
-            actual = run(replace(bundle, probe=ProbeConfig(label_name="stage3")))
+            probe_config = replace(bundle, probe=ProbeConfig(label_name="stage3"))
+            actual = run(probe_config)
+            scalar_only = run(
+                replace(
+                    probe_config,
+                    eval_visualizations=replace(
+                        probe_config.eval_visualizations,
+                        probe_feature_planes=EvalVisualizationPlotConfig(enabled=False),
+                    ),
+                )
+            )
     finally:
         torch.set_num_threads(threads)
     loss, logged, gradients, keys, rng = actual
     assert torch.equal(loss, reference[0])
     assert logged.keys() - reference[1].keys() == probe_metrics
+    assert scalar_only[1].keys() == logged.keys()
+    for name in logged:
+        torch.testing.assert_close(scalar_only[1][name], logged[name], equal_nan=True)
     assert all(logged[name].isfinite() for name in probe_metrics)
     for name, value in reference[1].items():
         torch.testing.assert_close(logged[name], value, rtol=0, atol=0, equal_nan=True)
@@ -846,6 +868,77 @@ def test_staging_probe_counts_each_distributed_validation_night_once(bundle, mon
     model.trainer.val_dataloaders = DataLoader(samples, sampler=sampler)
     with pytest.raises(ValueError, match="shuffle"):
         model.on_validation_epoch_start()
+
+
+@torch.no_grad()
+def test_validation_pair_heatmap_uses_ordered_actual_masks_and_counts_each_night_once(bundle, monkeypatch):
+    plots = EvalVisualizationsConfig(contrastive_heatmap=EvalVisualizationPlotConfig(enabled=True))
+    config = replace(bundle, eval_visualizations=plots)
+    model = Sleep2worldPretraining(SimpleNamespace(), config).eval()
+    monkeypatch.setattr(model, "log_dict", Mock())
+    monkeypatch.setattr(model, "log", Mock())
+    # All logits tie, so only anchors without a valid negative win.
+    monkeypatch.setattr(model.model.proj_head, "forward", lambda x: torch.ones(len(x), 2))
+    anchor = torch.tensor([0, 0, 1, 2, 3, 3])
+    positive = torch.tensor([1, 1, 0, 1, 4, 5])
+    zero = torch.zeros_like(anchor)
+    correct = torch.tensor([False, True, True, True, True, False])
+    sample = ContrastiveSample(anchor, zero, positive, zero, zero[:, None], zero[:, None], ~correct[:, None])
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.sample_contrastive_pairs", lambda *args, **kwargs: sample)
+    samples = _samples(bundle, lengths=[9, 9, 9])
+    channels = [ch.name for ch in bundle.model.channels]
+    callbacks = []
+    trainers = []
+    for rank in range(2):
+        sampler = DistributedSampler(samples, num_replicas=2, rank=rank, shuffle=False)
+        loader = DataLoader(samples, batch_size=2, sampler=sampler, collate_fn=lambda items: _batch(bundle, items))
+        trainer = SimpleNamespace(val_dataloaders=loader, is_global_zero=rank == 0, global_rank=rank)
+        model.trainer = trainer
+        callback = pair_acc_logger.PairAccLoggerCallback(channels)
+        callback.on_validation_epoch_start(trainer, model)
+        model.on_validation_epoch_start()
+        batch = next(iter(loader))
+        batch["views"]["channel_mask"] = torch.tensor(
+            [[True, False], [False, True], [True, True], [True, True], [True, False], [True, True]]
+        )
+        outputs = model.validation_step(batch, 0)
+        assert torch.equal(outputs["correct"], correct)
+        callback.on_validation_batch_end(trainer, model, outputs, batch, 0)
+        callbacks.append(callback)
+        trainers.append(trainer)
+
+    def gather(shards, local):
+        shards[:] = [local, callbacks[1]._pair_counts]
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(pair_acc_logger, "is_torch_distributed_ready", lambda: True)
+    monkeypatch.setattr(pair_acc_logger.wandb, "run", object())
+    monkeypatch.setattr(pair_acc_logger.wandb, "Image", lambda figure: figure)
+    wandb_log = Mock()
+    monkeypatch.setattr(pair_acc_logger.wandb, "log", wandb_log)
+    render = Mock(wraps=pair_acc_logger.render_pair_acc_heatmap)
+    monkeypatch.setattr(pair_acc_logger, "render_pair_acc_heatmap", render)
+    model.trainer = trainers[0]
+    callbacks[0].on_validation_epoch_end(trainers[0], model)
+    wandb_log.assert_called_once()
+    assert "val_pair_acc_matrix" in wandb_log.call_args.args[0]
+    matrix, counts, names = render.call_args.args
+    cells = {(names[i], names[j]): (count, matrix[i, j]) for (i, j), count in np.ndenumerate(counts) if count}
+    assert cells == {
+        ("heartbeat", "breath"): (4, 0.5),
+        ("breath", "heartbeat"): (2, 1.0),
+        ("heartbeat+breath", "breath"): (2, 1.0),
+        # Only rank 0's second night counts. Rank 1's second night is sampler padding.
+        ("heartbeat+breath", "heartbeat"): (1, 1.0),
+        ("heartbeat+breath", "heartbeat+breath"): (1, 0.0),
+    }
+    assert np.isnan(matrix[counts == 0]).all()
+    logged = {call.args[0]: call.args[1] for call in model.log.call_args_list}
+    assert logged == {f"val_pair_acc/{a}__{b}": acc for (a, b), (_, acc) in cells.items()}
+    figure = wandb_log.call_args.args[0]["val_pair_acc_matrix"]
+    annotations = {label.get_text() for label in figure.axes[0].texts}
+    assert {"0.500\nn=4", "0.000\nn=1", "—\nn=0"} <= annotations
 
 
 @pytest.fixture

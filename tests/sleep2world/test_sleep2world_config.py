@@ -37,6 +37,7 @@ def test_large_pretrain_config():
     assert config.data.max_tokens == 1535
     assert config.model.predictor.hidden_size == 384
     assert config.loss.prediction.sigma_floor == 0.05
+    assert config.eval_visualizations.contrastive_heatmap.enabled is False
     assert config.averaging.params["use_for_eval"] is False
 
 
@@ -66,8 +67,17 @@ def test_pretrain_probe_config(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     path = tmp_path / "probe.yaml"
     raw["probe"] = {"label_name": "stage5"}
+    raw["eval_visualizations"] = {"contrastive_heatmap": {"enabled": True}, "probe_feature_planes": {"enabled": False}}
     path.write_text(yaml.safe_dump(raw))
-    assert load_pretrain_config(path).probe.label_name == "stage5"
+    config = load_pretrain_config(path)
+    assert config.probe.label_name == "stage5"
+    assert config.eval_visualizations.contrastive_heatmap.enabled is True
+    assert config.eval_visualizations.probe_feature_planes.enabled is False
+
+    raw["eval_visualizations"]["contrastive_heatmap"]["enabled"] = "false"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=r"eval_visualizations\.contrastive_heatmap\.enabled"):
+        load_pretrain_config(path)
 
 
 @pytest.mark.parametrize(

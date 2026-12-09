@@ -22,8 +22,9 @@ def _scored_nights(features, labels):
 
 
 class StageProbe:
-    def __init__(self, label_name):
+    def __init__(self, label_name, *, feature_planes=True):
         self.label_name = label_name
+        self.feature_planes = feature_planes
         self.stage_names = get_probe_stage_names(label_name)
         self.classes = len(self.stage_names)
 
@@ -59,15 +60,19 @@ class StageProbe:
         self.weights = torch.linalg.solve(regularized, self.sums.T)
 
         self.mean = self.gram[:-1, -1] / n
-        present = counts > 0
-        offsets = self.sums[present, :-1] / counts[present, None] - self.mean
         cov = second / n - torch.outer(self.mean, self.mean)
         eigenvalues, axes = torch.linalg.eigh(cov)
         cutoff = _RELATIVE_VARIANCE_FLOOR * energy / (n * hidden_size)
         eigenvalues = eigenvalues.masked_fill(eigenvalues < cutoff, 0)
-        active = eigenvalues > 0
         total = eigenvalues.sum()
         self.effective_rank = total.square() / eigenvalues.square().sum() if total > 0 else total
+        self.confusion = counts.new_zeros((self.classes, self.classes), dtype=torch.long)
+        if not self.feature_planes:
+            return
+
+        active = eigenvalues > 0
+        present = counts > 0
+        offsets = self.sums[present, :-1] / counts[present, None] - self.mean
         pca = axes[:, -2:].flip((1,))
         half_width = 4 * eigenvalues[-2:].flip((0,)).sqrt()
         half_width = torch.where(half_width == 0, _ZERO_VARIANCE_HALF_WIDTH, half_width)
@@ -109,7 +114,6 @@ class StageProbe:
             # Eigensolvers may choose different signs or bases for tied directions across devices.
             for tensor in (self.planes, self.low, self.high):
                 torch.distributed.broadcast(tensor, src=0)
-        self.confusion = counts.new_zeros((self.classes, self.classes), dtype=torch.long)
         self.histograms = self.confusion.new_zeros(2, self.classes, _BINS, _BINS)
 
     @torch.no_grad()
@@ -119,6 +123,8 @@ class StageProbe:
             pred = (x @ self.weights[:-1] + self.weights[-1]).argmax(dim=1)
             pairs = stages * self.classes + pred
             self.confusion.add_(torch.bincount(pairs, minlength=self.classes**2).view_as(self.confusion))
+            if not self.feature_planes:
+                continue
             coords = (x - self.mean) @ self.planes
             for pos, low, high, hist in zip(coords, self.low, self.high, self.histograms):
                 inside = ((pos >= low) & (pos <= high)).all(dim=1)
@@ -130,7 +136,8 @@ class StageProbe:
     def metrics(self):
         if is_torch_distributed_ready():
             torch.distributed.all_reduce(self.confusion)
-            torch.distributed.all_reduce(self.histograms)
+            if self.feature_planes:
+                torch.distributed.all_reduce(self.histograms)
         matrix = self.confusion.double()
         actual, predicted = matrix.sum(dim=1), matrix.sum(dim=0)
         active = actual > 0

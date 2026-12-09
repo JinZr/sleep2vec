@@ -27,9 +27,15 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.args = args
         self.model_config = config_bundle.model
         self.loss_config = config_bundle.loss
+        self.contrastive_heatmap = config_bundle.eval_visualizations.contrastive_heatmap.enabled
         self.val_seed = config_bundle.data.views.val_seed
         self.horizons = tuple(dict.fromkeys(config_bundle.data.views.future_tokens))
-        self.probe = StageProbe(config_bundle.probe.label_name) if config_bundle.probe is not None else None
+        self.probe = None
+        if config_bundle.probe is not None:
+            self.probe = StageProbe(
+                config_bundle.probe.label_name,
+                feature_planes=config_bundle.eval_visualizations.probe_feature_planes.enabled,
+            )
         self.model = Sleep2worldPretrainModel(self.model_config)
         self.model_averager = self._build_model_averager(config_bundle)
         if self.model_averager is None or not self.model_averager.enabled:
@@ -69,7 +75,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         if self.probe is not None:
             self.probe.reset(self.device, self.model_config.backbone.hidden_size)
 
-    def shared_step(self, batch, batch_idx, prefix):
+    def shared_step(self, batch, batch_idx, prefix, *, pair_results=None):
         views = batch["views"]
         night = views["night"]
         prediction_cfg = self.loss_config.prediction
@@ -79,19 +85,17 @@ class Sleep2worldPretraining(pl.LightningModule):
             teacher = self.model_averager.averaged_model
             teacher.eval()
             full_target = teacher.encode_night(self._teacher_batch(batch))
+            count = len(full_target)
+            if prefix == "val" and (self.probe is not None or pair_results is not None):
+                sampler = self._val_sampler
+                if sampler is not None:
+                    real_nights = len(range(sampler.rank, len(sampler.dataset), sampler.num_replicas))
+                    count = min(count, max(0, real_nights - self._val_nights_seen))
+                    self._val_nights_seen += len(full_target)
             if self.probe is not None:
                 if prefix == "train":
                     self.probe.accumulate(full_target, batch["probe_labels"])
                 else:
-                    count = len(full_target)
-                    sampler = self._probe_val_sampler
-                    if sampler is not None:
-                        for row in range(count):
-                            position = self._probe_nights_seen + row
-                            if position * sampler.num_replicas + sampler.rank >= len(sampler.dataset):
-                                count = row
-                                break
-                        self._probe_nights_seen += len(full_target)
                     self.probe.score(full_target[:count], batch["probe_labels"][:count])
             raw_sigma = teacher_sigma(full_target, batch["length"])
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)[night, None]
@@ -126,7 +130,15 @@ class Sleep2worldPretraining(pl.LightningModule):
             guard_band_tokens=contrastive_cfg.guard_band_tokens,
             generator=generator,
         )
-        contrastive_loss, contrastive_acc = token_info_nce(z, sample, contrastive_cfg.temperature)
+        if pair_results is None:
+            contrastive_loss, contrastive_acc = token_info_nce(z, sample, contrastive_cfg.temperature)
+        else:
+            contrastive_loss, contrastive_acc, correct = token_info_nce(
+                z, sample, contrastive_cfg.temperature, return_correct=True
+            )
+            pair_results.update(
+                anchor_view=sample.anchor_view, positive_view=sample.positive_view, correct=correct, valid_nights=count
+            )
         total_loss = prediction_cfg.weight * pred_loss + contrastive_cfg.weight * contrastive_loss
         metrics = {
             "loss": total_loss.detach(),
@@ -161,17 +173,19 @@ class Sleep2worldPretraining(pl.LightningModule):
 
     def on_validation_epoch_start(self):
         self._val_horizon_totals = torch.zeros(len(self.horizons), 4, device=self.device, dtype=torch.float64)
-        if self.probe is not None:
+        if self.probe is not None or self.contrastive_heatmap:
             loader = self.trainer.val_dataloaders if self._trainer is not None else None
             sampler = getattr(loader, "sampler", None)
-            self._probe_val_sampler = sampler if isinstance(sampler, DistributedSampler) else None
-            self._probe_nights_seen = 0
-            if self._probe_val_sampler is not None and sampler.shuffle:
-                raise ValueError("The validation probe requires a DistributedSampler with shuffle=False.")
+            self._val_sampler = sampler if isinstance(sampler, DistributedSampler) else None
+            self._val_nights_seen = 0
+            if self._val_sampler is not None and sampler.shuffle:
+                raise ValueError("Validation monitoring requires a DistributedSampler with shuffle=False.")
+        if self.probe is not None:
             self.probe.fit()
 
     def validation_step(self, batch, batch_idx):
-        loss, metrics = self.shared_step(batch, batch_idx, "val")
+        pair_results = {} if self.contrastive_heatmap else None
+        loss, metrics = self.shared_step(batch, batch_idx, "val", pair_results=pair_results)
         with torch.no_grad():
             for i, k in enumerate(self.horizons):
                 count = (batch["views"]["target_horizon"] == k).sum()
@@ -183,7 +197,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                         (pred * count, persist * count, mean_loss * count, count)
                     )
         self.log_dict(metrics, on_step=False, on_epoch=True, sync_dist=True, batch_size=len(batch["length"]))
-        return loss
+        return pair_results if pair_results is not None else loss
 
     @torch.no_grad()
     def on_validation_epoch_end(self):
@@ -209,7 +223,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         if self.probe is not None:
             probe_metrics = self.probe.metrics()
             metrics.update(probe_metrics)
-            if self.global_rank == 0:
+            if self.probe.feature_planes and self.global_rank == 0:
                 for logger in self.loggers:
                     if isinstance(logger, WandbLogger):
                         logger.log_image(

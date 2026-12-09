@@ -48,9 +48,15 @@ The night-mean baseline predicts the same teacher state at every target position
 
 An unobserved horizon has undefined skill. If every horizon is unobserved, `val_pred_skill` is NaN. When persistence has zero error, a tie scores zero and a positive prediction error scores below zero, using float32 machine epsilon for that denominator.
 
+### Validation heatmap
+
+To monitor contrastive alignment, set `eval_visualizations.contrastive_heatmap.enabled: true` (default `false`). After each validation epoch, the W&B heatmap `val_pair_acc_matrix` groups sampled anchors by the actual channels of their anchor view (rows) and positive view (columns). Each observed cell shows the fraction whose positive score strictly beats every valid negative score and the number of sampled anchors.
+
 ### Online sleep-staging probe
 
 Add an optional top-level YAML block such as `probe: {label_name: stage5}` to pretraining or adaptation. Choose `stage3`, `stage4`, or `stage5`. Each epoch a linear least-squares classifier fits the teacher features of scored 30-second tokens from the training nights and predicts stages on the original validation nights. Nights without scores still participate in pretraining. When a multi-night cohort is split by night, a validation subject may have other nights in training. This applies to 105 of the 223 validation nights in the PSG5 whole-night preset. The scores measure generalization to held-out nights. Assessing generalization to unseen subjects requires a subject-level split. During pretraining the teacher sees all available channels, and staging performance primarily reflects EEG where available. During adaptation it sees only available legacy channels.
+
+Set `eval_visualizations.probe_feature_planes.enabled: false` to skip the LDA/PCA image while retaining the probe metrics. The image defaults to enabled when a probe is configured.
 
 The logs report `val_probe_<label>_macro_f1` (mean F1 across stages present in validation), `val_probe_<label>_kappa` (chance-corrected agreement), and `val_probe_<label>_accuracy` (fraction of scored tokens classified correctly). Use these curves to track representation quality over epochs. An offline logistic-regression probe fits a different classifier, so its absolute scores are not directly comparable. Stage labels contribute no model gradients. Using these scores to select a checkpoint makes that selection supervised.
 

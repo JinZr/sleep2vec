@@ -113,9 +113,11 @@ def sample_contrastive_pairs(
     )
 
 
-def token_info_nce(z, sample, temperature):
+def token_info_nce(z, sample, temperature, *, return_correct=False):
     if sample.anchor_view.numel() == 0:
         zero = z[:0].sum()
+        if return_correct:
+            return zero, zero.detach(), sample.anchor_view.bool()
         return zero, zero.detach()
     if z.dtype in (torch.float16, torch.bfloat16):
         z = z.float()
@@ -128,5 +130,8 @@ def token_info_nce(z, sample, temperature):
     negative_logits = negative_logits.masked_fill(~sample.negative_valid, -torch.inf)
     logits = torch.cat((positive_logits, negative_logits), dim=1)
     loss = F.cross_entropy(logits, torch.zeros_like(sample.anchor_view))
-    accuracy = (positive_logits > negative_logits).all(dim=1).float().mean()
+    correct = (positive_logits > negative_logits).all(dim=1)
+    accuracy = correct.float().mean()
+    if return_correct:
+        return loss, accuracy, correct
     return loss, accuracy

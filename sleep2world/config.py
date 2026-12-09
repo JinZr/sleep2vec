@@ -262,12 +262,24 @@ class ProbeConfig:
 
 
 @dataclass
+class EvalVisualizationPlotConfig:
+    enabled: bool = False
+
+
+@dataclass
+class EvalVisualizationsConfig:
+    contrastive_heatmap: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
+    probe_feature_planes: EvalVisualizationPlotConfig = field(default_factory=lambda: EvalVisualizationPlotConfig(True))
+
+
+@dataclass
 class PretrainConfigBundle:
     model: ModelConfig
     loss: LossConfig
     data: PretrainDataConfig
     averaging: ModelAveragingConfig
     probe: ProbeConfig | None = field(default=None, kw_only=True)
+    eval_visualizations: EvalVisualizationsConfig = field(default_factory=EvalVisualizationsConfig, kw_only=True)
 
 
 @dataclass
@@ -284,12 +296,14 @@ _PRETRAIN_BLOCKS = ("model", "loss", "data", "model_averaging")
 
 
 def load_pretrain_config(path: str | Path) -> PretrainConfigBundle:
-    root = _keys(yaml.safe_load(Path(path).read_text()), "config", _PRETRAIN_BLOCKS, ("probe",))
+    root = _keys(yaml.safe_load(Path(path).read_text()), "config", _PRETRAIN_BLOCKS, ("probe", "eval_visualizations"))
     return _parse_pretrain_config(root)
 
 
 def load_adapt_config(path: str | Path) -> AdaptConfigBundle:
-    root = _keys(yaml.safe_load(Path(path).read_text()), "config", (*_PRETRAIN_BLOCKS, "adapt"), ("probe",))
+    root = _keys(
+        yaml.safe_load(Path(path).read_text()), "config", (*_PRETRAIN_BLOCKS, "adapt"), ("probe", "eval_visualizations")
+    )
     base = _parse_pretrain_config(root)
     adapt = _construct(AdaptConfig, root["adapt"], "adapt")
     names = adapt.new_channels
@@ -325,7 +339,17 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     averaging = _construct(ModelAveragingConfig, root["model_averaging"], "model_averaging")
     if not averaging.params["enabled"]:
         raise ValueError("model_averaging.params.enabled must be true.")
+    visualizations = EvalVisualizationsConfig()
+    plots = _keys(root.get("eval_visualizations", {}), "eval_visualizations", optional=vars(visualizations))
+    for name, raw in plots.items():
+        path = f"eval_visualizations.{name}"
+        plot = getattr(visualizations, name)
+        options = _keys(raw, path, optional=("enabled",))
+        plot.enabled = options.get("enabled", plot.enabled)
+        if type(plot.enabled) is not bool:
+            raise ValueError(f"{path}.enabled must be a boolean.")
     return PretrainConfigBundle(
+        eval_visualizations=visualizations,
         model=model,
         loss=LossConfig(
             prediction=_construct(PredictionLossConfig, loss["prediction"], "loss.prediction"),
