@@ -95,6 +95,7 @@ def test_loaders_collate_mixed_nights(night_index, monkeypatch):
     assert isinstance(train.sampler, RandomSampler) and train.drop_last
     assert isinstance(val.sampler, SequentialSampler) and not val.drop_last
     assert not train.persistent_workers and not val.persistent_workers
+    assert train.prefetch_factor is None and val.prefetch_factor is None
     assert not train.pin_memory and not val.pin_memory
     batch = next(iter(train))
     assert batch["length"].dtype == torch.long
@@ -156,6 +157,7 @@ def test_persistent_workers_redraw_training_views_and_repeat_validation_views(tm
         val_num_workers=1,
     )
     assert train.persistent_workers and val.persistent_workers
+    assert train.prefetch_factor == 1 and val.prefetch_factor == 2
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(17)
         (first_train,) = train

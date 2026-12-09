@@ -48,6 +48,7 @@ def build_pretrain_dataloaders(
         shuffle=True,
         drop_last=True,
         num_workers=num_workers,
+        prefetch_factor=1 if num_workers > 0 else None,
         persistent_workers=num_workers > 0,
         worker_init_fn=_seed_worker,
         collate_fn=partial(collate, deterministic=False),
