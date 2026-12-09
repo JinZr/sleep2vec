@@ -215,6 +215,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                         logger.log_image(
                             key=f"val_probe_{self.probe.label_name}_feature_planes",
                             images=[self.probe.image(self.current_epoch, probe_metrics)],
+                            step=self.global_step,
                         )
         self.log_dict(metrics)
 

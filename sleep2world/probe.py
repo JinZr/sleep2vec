@@ -6,8 +6,9 @@ from sleep2world.common import get_probe_stage_names
 from sleep2world.distributed import is_torch_distributed_ready
 
 _BINS = 96
-# Per-night FP32 Gram products can leave spurious variance after centering. Scale the cutoff by mean squared norm.
-_RELATIVE_VARIANCE_FLOOR = 1e-4
+# Measure variance relative to the mean squared feature coordinate before centering.
+_RELATIVE_VARIANCE_FLOOR = 1e-6
+_RELATIVE_RIDGE = 1e-4
 # A collapsed axis still needs a finite plotting interval.
 _ZERO_VARIANCE_HALF_WIDTH = 1.0
 
@@ -34,10 +35,9 @@ class StageProbe:
     def accumulate(self, full_target, labels):
         with torch.autocast(device_type=full_target.device.type, enabled=False):
             for night, stages in _scored_nights(full_target, labels):
-                x = night.float()
-                z = F.pad(x, (0, 1), value=1)
-                self.gram.add_((z.T @ z).double())
-                self.sums.add_((F.one_hot(stages, self.classes).float().T @ z).double())
+                z = F.pad(night.double(), (0, 1), value=1)
+                self.gram.add_(z.T @ z)
+                self.sums.add_(F.one_hot(stages, self.classes).double().T @ z)
 
     @torch.no_grad()
     def fit(self):
@@ -48,11 +48,12 @@ class StageProbe:
         counts = self.sums[:, -1]
         n = counts.sum()
         if n == 0:
-            raise ValueError(f"probe.label_name={self.label_name}: 本轮训练没有已评分标签")
+            raise ValueError(f"probe.label_name={self.label_name}: no scored labels were seen in this training epoch.")
 
         second = self.gram[:-1, :-1]
         energy = second.trace()
-        ridge = (1e-4 * energy / len(second)).clamp_min(torch.finfo(second.dtype).eps)
+        hidden_size = len(second)
+        ridge = (_RELATIVE_RIDGE * energy / hidden_size).clamp_min(torch.finfo(second.dtype).eps)
         regularized = self.gram.clone()
         regularized.diagonal()[:-1].add_(ridge)
         self.weights = torch.linalg.solve(regularized, self.sums.T)
@@ -62,9 +63,9 @@ class StageProbe:
         offsets = self.sums[present, :-1] / counts[present, None] - self.mean
         cov = second / n - torch.outer(self.mean, self.mean)
         eigenvalues, axes = torch.linalg.eigh(cov)
-        cutoff = _RELATIVE_VARIANCE_FLOOR * energy / n
-        active = eigenvalues > cutoff
-        eigenvalues = eigenvalues.masked_fill(~active, 0)
+        cutoff = _RELATIVE_VARIANCE_FLOOR * energy / (n * hidden_size)
+        eigenvalues = eigenvalues.masked_fill(eigenvalues < cutoff, 0)
+        active = eigenvalues > 0
         total = eigenvalues.sum()
         self.effective_rank = total.square() / eigenvalues.square().sum() if total > 0 else total
         pca = axes[:, -2:].flip((1,))
@@ -75,13 +76,17 @@ class StageProbe:
         lda = pca.clone()
         if active.any():
             retained = axes[:, active]
-            centers = (offsets @ retained) * (counts[present, None] / n).sqrt()
+            weighted_offsets = offsets * (counts[present, None] / n).sqrt()
+            # The regularizer uses within-stage variance over all original features.
+            within_trace = cov.trace() - weighted_offsets.square().sum()
+            epsilon = torch.where(within_trace > 0, _RELATIVE_RIDGE * within_trace / hidden_size, _RELATIVE_RIDGE)
+            centers = weighted_offsets @ retained
             within = eigenvalues[active].diag() - centers.T @ centers
             variance, basis = torch.linalg.eigh(within)
-            whiten = (basis * (variance.masked_fill(variance <= cutoff, 0) + 1e-6).rsqrt()) @ basis.T
+            whiten = (basis * (variance.masked_fill(variance < cutoff, 0) + epsilon).rsqrt()) @ basis.T
             # Filter between-stage variance in feature units before changing scale by whitening.
             _, spread, directions = torch.linalg.svd(centers, full_matrices=False)
-            separated = spread.square() > cutoff
+            separated = spread.square() >= cutoff
             transform = retained @ whiten
             if separated.any():
                 centers = (spread[separated, None] * directions[separated]) @ whiten
@@ -146,6 +151,7 @@ class StageProbe:
         fig = Figure(figsize=(2.5 * self.classes, 5.3), layout="constrained")
         canvas = FigureCanvasAgg(fig)
         axes = fig.subplots(2, self.classes, sharex="row", sharey="row")
+        scored_tokens = self.confusion.sum().item()
         for row, name in enumerate(("LDA", "PCA")):
             hist = self.histograms[row].cpu().numpy()
             total = hist.sum(axis=0)
@@ -165,7 +171,8 @@ class StageProbe:
                     ax.set_title(stage)
                 ax.set_xlabel(f"{name} 1")
                 if col == 0:
-                    ax.set_ylabel(f"{name} 2")
+                    fraction = f"{total.sum() / scored_tokens:.1%}" if scored_tokens else "N/A"
+                    ax.set_ylabel(f"{name} 2\n{fraction} in range")
         prefix = f"val_probe_{self.label_name}"
         title = (
             f"Macro-F1 {metrics[f'{prefix}_macro_f1']:.3f}   "

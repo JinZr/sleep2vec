@@ -504,8 +504,11 @@ def test_probe_matches_ridge_and_covariance_from_saved_features():
     torch.testing.assert_close(probe.effective_rank, eig.sum().square() / eig.square().sum())
     torch.testing.assert_close(probe.planes[1].T @ covariance @ probe.planes[1], eig.flip((0,)).diag())
     within = samples - (targets @ ((targets.T @ samples) / targets.sum(0)[:, None]))
-    projected = within @ probe.planes[0]
-    torch.testing.assert_close(projected.T @ projected / len(z), torch.eye(2, dtype=z.dtype), atol=1e-5, rtol=1e-5)
+    pooled = within.T @ within / len(z)
+    identity = torch.eye(2, dtype=z.dtype)
+    regularized = pooled + 1e-4 * pooled.trace() / 2 * identity
+    lda = probe.planes[0]
+    torch.testing.assert_close(lda.T @ regularized @ lda, identity, atol=1e-12, rtol=1e-12)
     probe.score(x, labels)
     metrics = probe.metrics()
     for name in ("accuracy", "macro_f1", "kappa"):
@@ -527,6 +530,77 @@ def test_probe_merged_nights_match_single_accumulator():
     assert torch.equal(left.sums + right.sums, combined.sums)
 
 
+def test_probe_products_retain_terms_below_fp32_precision():
+    x = torch.tensor([[[4096.0, 1.0], [2**-14, -1.0]]], dtype=torch.bfloat16)
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 2)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        probe.accumulate(x, torch.tensor([[0, 0]]))
+    # Both increments are representable in FP64 but disappear if the products are accumulated in FP32.
+    assert probe.gram[0, 0].item() == 4096**2 + 2**-28
+    assert probe.sums[0, 0].item() == 4096 + 2**-14
+
+
+@pytest.mark.parametrize(("amplitude", "rank"), [(0.9999, 0), (1.0, 1), (1.0001, 1)])
+def test_probe_retains_variance_at_per_coordinate_floor(amplitude, rank):
+    # At amplitude 1, uncentered energy per token is exactly 4,000,000 and the sole eigenvalue is 1.
+    x = torch.tensor([1999, 63, 5, 2], dtype=torch.float64).repeat(2, 1)
+    x[:, -1] += torch.tensor([-amplitude, amplitude], dtype=x.dtype)
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 4)
+    probe.accumulate(x[None], torch.tensor([[0, 1]]))
+    probe.fit()
+    assert probe.effective_rank.item() == rank
+
+
+def test_probe_scales_preserve_whitening_metrics_and_plane_coverage(monkeypatch):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+
+    x, labels = _probe_training_nights()
+    samples = x[labels >= 0].double().repeat_interleave(2, dim=0)
+    labels = labels[labels >= 0].repeat_interleave(2)
+    # The offset raises the variance floor enough to discard the third coordinate but preserve its within-class trace.
+    extra = samples.new_tensor([0.025, 120]).repeat(len(samples), 1)
+    extra[::2, 0] *= -1
+    samples = torch.cat((samples, extra), dim=1)
+    val = torch.cat((samples.new_tensor([[3, 0], [-3, -3], [5, 5], [20, 20]]), extra[:4]), dim=1)
+    targets = F.one_hot(labels, 3).double()
+    within = samples - targets @ ((targets.T @ samples) / targets.sum(0)[:, None])
+    pooled = within.T @ within / len(samples)
+    identity = torch.eye(4, dtype=samples.dtype)
+    regularized = pooled + 1e-4 * pooled.trace() / 4 * identity
+    annotations = []
+    draw = FigureCanvasAgg.draw
+
+    def capture_labels(canvas):
+        annotations[:] = [ax.get_ylabel() for ax in canvas.figure.axes if ax.get_ylabel()]
+        return draw(canvas)
+
+    monkeypatch.setattr(FigureCanvasAgg, "draw", capture_labels)
+    for scale in (1, 30, 0.03):
+        probe = StageProbe("stage3")
+        probe.reset("cpu", 4)
+        probe.accumulate(scale * samples[None], labels[None])
+        probe.fit()
+        lda = probe.planes[0]
+        torch.testing.assert_close(lda.T @ (scale**2 * regularized) @ lda, identity[:2, :2], atol=1e-10, rtol=1e-10)
+        probe.score(scale * val[None], torch.tensor([[0, 2, 1, 0]]))
+        metrics = probe.metrics()
+        width = probe.high[0] - probe.low[0]
+        fraction = probe.histograms.sum(dim=(1, 2, 3)) / probe.confusion.sum()
+        torch.testing.assert_close(fraction, torch.tensor([0.5, 0.75]))
+        if scale == 1:
+            reference_metrics, reference_width = metrics, width
+            probe.image(0, metrics)
+            assert annotations == ["LDA 2\n50.0% in range", "PCA 2\n75.0% in range"]
+            probe.fit()
+            probe.image(0, probe.metrics())
+            assert annotations == ["LDA 2\nN/A in range", "PCA 2\nN/A in range"]
+        else:
+            torch.testing.assert_close(metrics, reference_metrics)
+            torch.testing.assert_close(width, reference_width)
+
+
 def test_probe_confusion_scores_classes_with_true_support():
     x, labels = _probe_training_nights()
     probe = StageProbe("stage5")
@@ -542,9 +616,11 @@ def test_probe_confusion_scores_classes_with_true_support():
     assert metrics["val_probe_stage5_kappa"].item() == pytest.approx(2 / 17)
 
 
-@pytest.mark.parametrize("value", [[0.0, 0.0], [0.37, -0.9]])
-def test_probe_scores_constant_features(value):
+@pytest.mark.parametrize(("value", "jitter"), [([0.0, 0.0], 0), ([0.37, -0.9], 0), ([0.37, -0.9], 1e-6)])
+def test_probe_scores_collapsed_features(value, jitter):
     x = torch.tensor(value).expand(2, 11, -1)
+    if jitter:
+        x = x * (1 + jitter * torch.randn(x.shape, generator=torch.Generator().manual_seed(29)))
     labels = torch.tensor([[0] * 11, [1] * 6 + [-1] * 5])
     probe = StageProbe("stage3")
     probe.reset("cpu", 2)
@@ -604,7 +680,9 @@ def test_probe_refuses_epoch_without_scored_training_tokens():
     probe = StageProbe("stage3")
     probe.reset("cpu", 2)
     probe.accumulate(x, torch.full_like(labels, -1))
-    with pytest.raises(ValueError, match="probe.label_name=stage3.*本轮训练没有已评分标签"):
+    with pytest.raises(
+        ValueError, match=r"^probe\.label_name=stage3: no scored labels were seen in this training epoch\.$"
+    ):
         probe.fit()
 
 
@@ -624,7 +702,9 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         torch.manual_seed(177)
         model = Sleep2worldPretraining(SimpleNamespace(), config)
         logger = Mock(spec=WandbLogger)
-        model.trainer = SimpleNamespace(val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0)
+        model.trainer = SimpleNamespace(
+            val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=37
+        )
         logged = {}
         monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
         model.train()
@@ -640,6 +720,7 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         if config.probe:
             logger.log_image.assert_called_once()
             assert logger.log_image.call_args.kwargs["key"] == "val_probe_stage3_feature_planes"
+            assert logger.log_image.call_args.kwargs["step"] == 37
         else:
             logger.log_image.assert_not_called()
         return loss.detach(), logged, gradients, model.state_dict().keys(), torch.get_rng_state()
