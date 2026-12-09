@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sleep2world.checkpoints import average_checkpoints, select_checkpoints
+from sleep2world.checkpoints import average_checkpoints, select_checkpoints, validate_checkpoint_channels
 from sleep2world.common import apply_finetune_config
 from sleep2world.data.loaders import build_finetune_loader
 from sleep2world.distributed import is_rank_zero_process
@@ -164,7 +164,11 @@ def run_inference(args):
     model = Sleep2worldFinetuning(model_args, config_bundle)
     if selected_ckpt_paths is not None:
         logging.info("Averaging checkpoints: %s", ", ".join(str(p) for p in selected_ckpt_paths))
-        avg_state = average_checkpoints(selected_ckpt_paths, device=torch.device("cpu"))
+        avg_state = average_checkpoints(
+            selected_ckpt_paths,
+            device=torch.device("cpu"),
+            validate_checkpoint=lambda ckpt: validate_checkpoint_channels(ckpt, config_bundle.model),
+        )
         missing_keys, unexpected_keys = model.load_state_dict(avg_state, strict=False)
         if missing_keys:
             logging.warning("Missing keys when loading averaged checkpoint: %s", missing_keys)

@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from sleep2world.checkpoints import average_checkpoints, select_checkpoints
@@ -106,6 +107,19 @@ def test_periodic_selection_and_checkpoint_average(tmp_path):
     state = average_checkpoints(selected)
     torch.testing.assert_close(state["weight"], torch.tensor([3.0, 6.0]))
     torch.testing.assert_close(state["count"], torch.tensor(10))
+
+
+def test_averaging_channel_embeddings_requires_a_validator(tmp_path):
+    path = tmp_path / "epoch=01.ckpt"
+    torch.save(
+        {
+            "state_dict": {"model.backbone.fusion.channel_embedding.weight": torch.ones(2, 4)},
+            "model_config": {"channels": [{"name": "breath"}, {"name": "heartbeat"}]},
+        },
+        path,
+    )
+    with pytest.raises(ValueError, match="channel-order validator"):
+        average_checkpoints([path])
 
 
 def test_inference_run_paths_csv_and_manifest_round_trip(tmp_path, monkeypatch):

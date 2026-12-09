@@ -11,6 +11,7 @@ import torch
 _EPOCH_RE = re.compile(r"epoch[=\-](\d+)")
 # Lightning's periodic checkpoints; `best-epoch=NN.ckpt`, `best.ckpt` and `last.ckpt` copy one of them.
 _PERIODIC_CKPT_RE = re.compile(r"epoch=(\d+)(?:-step=\d+)?\.ckpt")
+_CHANNEL_EMBEDDING = "fusion.channel_embedding.weight"
 
 
 @dataclass
@@ -42,6 +43,8 @@ def _load_state_dict(
     state = get_state_dict_from_checkpoint(ckpt)
     if validate_checkpoint is not None:
         validate_checkpoint(ckpt)
+    elif any(key == _CHANNEL_EMBEDDING or key.endswith("." + _CHANNEL_EMBEDDING) for key in state):
+        raise ValueError("Averaging channel embeddings requires a checkpoint channel-order validator.")
     return state
 
 
@@ -73,12 +76,28 @@ def extract_pretrain_init_state_dict(
     )
 
 
+def _checkpoint_channel_names(checkpoint, current_names):
+    stored = checkpoint.get("model_config")
+    if not isinstance(stored, dict) or not isinstance(stored.get("channels"), list):
+        raise ValueError(f"Checkpoint model_config.channels is missing; current channels: {current_names}.")
+    names = [channel["name"] for channel in stored["channels"]]
+    if len(names) != len(set(names)):
+        raise ValueError(f"Duplicate names in checkpoint channels: {names}; current channels: {current_names}.")
+    return names
+
+
+def validate_checkpoint_channels(checkpoint, model_config) -> None:
+    current = [channel.name for channel in model_config.channels]
+    stored = _checkpoint_channel_names(checkpoint, current)
+    if stored != current:
+        raise ValueError(f"Checkpoint channels differ in name or order: checkpoint={stored}, current={current}.")
+
+
 def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> dict[str, torch.Tensor]:
     ckpt = load_checkpoint(ckpt_path, "cpu")
     state, _ = extract_pretrain_init_state_dict(ckpt, prefixes=("ema_model.",))
-    stored = ckpt.get("model_config")
-    if not isinstance(stored, dict):
-        raise ValueError("Pretraining checkpoint must contain a stashed model_config.")
+    validate_checkpoint_channels(ckpt, model_config)
+    stored = ckpt["model_config"]
     expected = asdict(model_config)
     differing = [field for field in ("channels", "backbone") if stored.get(field) != expected[field]]
     if differing:
@@ -114,7 +133,8 @@ def load_pretrain_init_weights(
             "encoder weights sit under PEFT's renamed modules. Merge the adapters into the base model "
             f"first, or start from a pretrain checkpoint. Adapter keys: [{preview}]"
         )
-    target_keys = module.state_dict().keys()
+    target_state = module.state_dict()
+    target_keys = target_state.keys()
     target_uses_standalone_roformer = any(".attention.self_attention." in key for key in target_keys)
     legacy_roformer_keys = [key for key in filtered_state_dict if ".attention.self." in key or ".LayerNorm." in key]
     if target_uses_standalone_roformer and legacy_roformer_keys:
@@ -123,22 +143,43 @@ def load_pretrain_init_weights(
             "sleep2world does not support loading legacy sleep2vec/HF RoFormer checkpoints into the standalone "
             f"RoFormer backbone. Train or convert a sleep2world checkpoint instead. Legacy keys: {preview}"
         )
+    loadable_keys = filtered_state_dict.keys() & target_keys
+    missing_rows = []
+    unexpected_rows = []
+    if _CHANNEL_EMBEDDING in filtered_state_dict:
+        # The encoder builds its ModuleDict in config order and stacks channels in that same order.
+        current = list(module.tokenizer_mapping)
+        stored = _checkpoint_channel_names(ckpt, current)
+        weight = filtered_state_dict[_CHANNEL_EMBEDDING]
+        if weight.size(0) != len(stored):
+            raise ValueError(f"Checkpoint has {weight.size(0)} channel embedding rows for channels {stored}.")
+        if stored != current:
+            rows = dict(zip(stored, weight))
+            fresh = target_state[_CHANNEL_EMBEDDING]
+            missing_rows = [f"{_CHANNEL_EMBEDDING}[{name}]" for name in current if name not in rows]
+            unexpected_rows = [f"{_CHANNEL_EMBEDDING}[{name}]" for name in stored if name not in current]
+            if strict and (missing_rows or unexpected_rows):
+                raise RuntimeError(f"Missing channel rows: {missing_rows}. Unexpected channel rows: {unexpected_rows}.")
+            filtered_state_dict[_CHANNEL_EMBEDDING] = torch.stack(
+                [rows[name].to(fresh) if name in rows else fresh[i] for i, name in enumerate(current)]
+            )
+            if len(missing_rows) == len(current):
+                loadable_keys.discard(_CHANNEL_EMBEDDING)
     load_info = module.load_state_dict(filtered_state_dict, strict=strict)
     # A subtree matched but the module took nothing from it: this checkpoint holds a different
     # model. `strict=False` is there to tolerate a partial mismatch -- a renamed channel, a
     # dropped CLS head -- not a total one, which leaves every parameter at its random
     # initialization while the caller logs a successful load and trains on.
-    if filtered_state_dict and len(load_info.unexpected_keys) == len(filtered_state_dict):
-        preview = ", ".join(list(load_info.unexpected_keys)[:3])
+    if not loadable_keys:
+        preview = ", ".join(list(filtered_state_dict)[:3])
         raise ValueError(
-            f"No weights loaded from {ckpt_path}: all {len(filtered_state_dict)} keys under prefix "
-            f"'{used_prefix}' were unexpected for this module. Unexpected: [{preview}]"
+            f"No weights loaded from {ckpt_path}: no matching weights under prefix '{used_prefix}'. Keys: [{preview}]"
         )
     return PretrainInitLoadResult(
         used_prefix=used_prefix,
         loaded_keys=len(filtered_state_dict),
-        missing_keys=list(load_info.missing_keys),
-        unexpected_keys=list(load_info.unexpected_keys),
+        missing_keys=load_info.missing_keys + missing_rows,
+        unexpected_keys=load_info.unexpected_keys + unexpected_rows,
     )
 
 

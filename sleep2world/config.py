@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import MISSING, dataclass, field, fields
 import math
 from pathlib import Path
@@ -131,6 +132,10 @@ def _build_channels(raw) -> list[ChannelConfig]:
         channels.append(
             ChannelConfig(name=ch["name"], input_dim=ch["input_dim"], tokenizer=tokenizer, alias=ch.get("alias"))
         )
+    counts = Counter(channel.name for channel in channels)
+    duplicates = [name for name, count in counts.items() if count > 1]
+    if duplicates:
+        raise ValueError(f"model.channels contains duplicate names: {duplicates}")
     return channels
 
 

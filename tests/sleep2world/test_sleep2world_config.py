@@ -39,6 +39,20 @@ def test_large_pretrain_config():
     assert config.averaging.params["use_for_eval"] is False
 
 
+@pytest.mark.parametrize(
+    ("source", "loader"), [(CONFIG_PATH, load_pretrain_config), (FINETUNE_PATH, load_finetune_config)]
+)
+def test_model_channels_reject_duplicate_names(tmp_path, source, loader):
+    raw = yaml.safe_load(source.read_text())
+    channels = raw["model"]["channels"]
+    channels.extend(channels[:2])
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=r"model\.channels.*duplicate") as exc:
+        loader(path)
+    assert "heartbeat" in str(exc.value) and "breath" in str(exc.value)
+
+
 def test_missing_future_tokens(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     del raw["data"]["views"]["future_tokens"]

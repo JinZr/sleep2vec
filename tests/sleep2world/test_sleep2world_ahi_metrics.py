@@ -114,7 +114,7 @@ def test_validation_threshold_persists_and_scores_test_without_search(module, ni
     checkpoint = {"state_dict": module.state_dict()}
     module.on_save_checkpoint(checkpoint)
     assert checkpoint["ahi_eval_threshold"] == 0.7
-    module.on_load_checkpoint({"state_dict": checkpoint["state_dict"]})
+    module.on_load_checkpoint({key: value for key, value in checkpoint.items() if key != "ahi_eval_threshold"})
     with pytest.raises(ValueError, match="ahi_eval_threshold"):
         module.on_test_start()
     module.on_load_checkpoint(checkpoint)

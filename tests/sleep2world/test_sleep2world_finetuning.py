@@ -12,6 +12,7 @@ import yaml
 from sleep2world.common import apply_finetune_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
+from sleep2world.infer import build_parser, run_inference
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
 
@@ -214,6 +215,53 @@ def test_backbone_initialized_once_only_for_fresh_run(tmp_path, resuming):
     assert load.call_count == (0 if resuming else 1)
     assert module._get_eval_model() is module.ema_model
     assert not any(p.requires_grad for p in module.ema_model.parameters())
+
+
+def test_finetune_checkpoint_requires_matching_channel_order(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "age")
+    module = Sleep2worldFinetuning(args, bundle)
+    checkpoint = {"state_dict": module.state_dict()}
+    module.on_save_checkpoint(checkpoint)
+    module.on_load_checkpoint(checkpoint)
+    checkpoint["model_config"]["channels"].reverse()
+    with pytest.raises(ValueError, match="channels"):
+        module.on_load_checkpoint(checkpoint)
+    del checkpoint["model_config"]
+    with pytest.raises(ValueError, match="model_config"):
+        module.on_load_checkpoint(checkpoint)
+
+
+@pytest.mark.parametrize("reordered_epoch", [None, 0, 1])
+def test_averaged_inference_checks_every_checkpoint_order(tmp_path, reordered_epoch):
+    args, bundle = _module_inputs(tmp_path, "age")
+    module = Sleep2worldFinetuning(args, bundle)
+    for epoch in range(2):
+        checkpoint = {"state_dict": module.state_dict()}
+        module.on_save_checkpoint(checkpoint)
+        if epoch == reordered_epoch:
+            checkpoint["model_config"]["channels"].reverse()
+        path = tmp_path / f"epoch={epoch}.ckpt"
+        torch.save(checkpoint, path)
+
+    inference_args = build_parser().parse_args(
+        ["--config", str(args.config), "--label-name", "age", "--ckpt-path", str(path), "--avg-ckpts", "2"]
+    )
+    inference_args.device = inference_args.accelerator = "cpu"
+    inference_args.results_root = tmp_path
+    with patch("sleep2world.infer.pl.Trainer") as trainer, patch("sleep2world.infer._build_inference_loader"):
+        trainer.return_value.test.return_value = []
+        if reordered_epoch is not None:
+            with pytest.raises(ValueError, match="channels"):
+                run_inference(inference_args)
+            trainer.return_value.test.assert_not_called()
+        else:
+            run_inference(inference_args)
+            trainer.return_value.test.assert_called_once()
+            loaded = trainer.return_value.test.call_args.kwargs["model"]
+            assert torch.equal(
+                loaded.model.backbone.fusion.channel_embedding.weight,
+                module.model.backbone.fusion.channel_embedding.weight,
+            )
 
 
 @pytest.mark.parametrize("weighted_resume", [False, True])

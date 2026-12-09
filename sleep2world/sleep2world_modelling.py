@@ -5,6 +5,7 @@ import torch
 import yaml
 
 from sleep2world.averagings import build_model_averager
+from sleep2world.checkpoints import validate_checkpoint_channels
 from sleep2world.distributed import is_torch_distributed_ready
 from sleep2world.losses import latent_prediction_loss, sample_contrastive_pairs, teacher_sigma, token_info_nce
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
@@ -41,6 +42,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.model_averager.on_fit_start(self.trainer)
 
     def on_load_checkpoint(self, checkpoint):
+        validate_checkpoint_channels(checkpoint, self.model_config)
         super().on_load_checkpoint(checkpoint)
         self.model_averager.on_load_checkpoint(checkpoint)
 

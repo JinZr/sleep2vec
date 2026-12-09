@@ -462,6 +462,116 @@ def test_disabled_ema_rejected(bundle):
         Sleep2worldPretraining(SimpleNamespace(), bundle)
 
 
+@pytest.fixture
+def pretrain_checkpoint(module):
+    checkpoint = {"state_dict": module.state_dict()}
+    module.on_save_checkpoint(checkpoint)
+    return checkpoint
+
+
+@torch.no_grad()
+def test_init_reordered_channels_preserves_night_and_view_encodings(module, bundle, pretrain_checkpoint, tmp_path):
+    path = tmp_path / "source.ckpt"
+    torch.save(pretrain_checkpoint, path)
+    reordered = replace(bundle.model, channels=bundle.model.channels[::-1])
+    dest = Sleep2worldPretrainModel(reordered).eval()
+    result = load_pretrain_init_weights(dest, path)
+    assert result.missing_keys == result.unexpected_keys == []
+    source = module.ema_model.eval()
+    assert torch.equal(dest.fusion.channel_embedding.weight, source.fusion.channel_embedding.weight.flip(0))
+    samples = _samples(bundle, available=[["breath", "heartbeat"], ["breath"]])
+    original_batch = _batch(bundle, samples)
+    reordered_batch = _batch(replace(bundle, model=reordered), samples)
+    torch.testing.assert_close(
+        dest.encode_night(reordered_batch), source.encode_night(original_batch), rtol=1e-6, atol=1e-6
+    )
+    torch.testing.assert_close(
+        dest.encode_views(reordered_batch), source.encode_views(original_batch), rtol=1e-6, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("change", ["same", "add", "drop"])
+def test_init_preserves_weights_and_reports_unmatched_channels(module, bundle, pretrain_checkpoint, tmp_path, change):
+    path = tmp_path / "source.ckpt"
+    torch.save(pretrain_checkpoint, path)
+    source = module.ema_model.state_dict()
+    first, second = bundle.model.channels
+    channels = {"same": [first, second], "add": [first, replace(first, name="new"), second], "drop": [second]}[change]
+    dest = Sleep2worldPretrainModel(replace(bundle.model, channels=channels))
+    fresh = {key: value.clone() for key, value in dest.state_dict().items()}
+    result = load_pretrain_init_weights(dest, path)
+    weights = dest.state_dict()
+    ids = "fusion.channel_embedding.weight"
+    source_names = [ch.name for ch in bundle.model.channels]
+    for key, value in weights.items():
+        if key == ids and change != "same":
+            for index, ch in enumerate(channels):
+                reference = source[ids][source_names.index(ch.name)] if ch.name in source_names else fresh[ids][index]
+                assert torch.equal(value[index], reference), ch.name
+        else:
+            assert torch.equal(value, source[key] if key in source else fresh[key]), key
+    missing = weights.keys() - source.keys()
+    unexpected = source.keys() - weights.keys()
+    if change == "add":
+        missing.add(f"{ids}[new]")
+    if change == "drop":
+        unexpected.add(f"{ids}[{first.name}]")
+    assert set(result.missing_keys) == missing
+    assert set(result.unexpected_keys) == unexpected
+
+
+@pytest.mark.parametrize("metadata", ["missing", "duplicate"])
+def test_init_requires_unambiguous_saved_channels(bundle, pretrain_checkpoint, tmp_path, metadata):
+    if metadata == "missing":
+        del pretrain_checkpoint["model_config"]
+    else:
+        channels = pretrain_checkpoint["model_config"]["channels"]
+        channels[1]["name"] = channels[0]["name"]
+    path = tmp_path / "invalid.ckpt"
+    torch.save(pretrain_checkpoint, path)
+    with pytest.raises(ValueError, match="model_config|channel"):
+        load_pretrain_init_weights(Sleep2worldPretrainModel(bundle.model), path)
+
+
+def test_init_rejects_embedding_only_checkpoint_without_matching_rows(bundle, pretrain_checkpoint, tmp_path):
+    key = "ema_model.fusion.channel_embedding.weight"
+    pretrain_checkpoint["state_dict"] = {key: pretrain_checkpoint["state_dict"][key]}
+    path = tmp_path / "embedding.ckpt"
+    torch.save(pretrain_checkpoint, path)
+    config = replace(bundle.model, channels=[replace(bundle.model.channels[0], name="new")])
+    with pytest.raises(ValueError, match="No weights loaded"):
+        load_pretrain_init_weights(Sleep2worldPretrainModel(config), path)
+
+
+@pytest.mark.parametrize("metadata", ["missing", "reordered"])
+def test_resume_rejects_unknown_channel_order_before_ema_fallback(module, pretrain_checkpoint, metadata):
+    state = {"model.fusion.channel_embedding.weight": module.model.fusion.channel_embedding.weight.detach()}
+    pretrain_checkpoint["state_dict"] = state
+    if metadata == "missing":
+        del pretrain_checkpoint["model_config"]
+    else:
+        pretrain_checkpoint["model_config"]["channels"].reverse()
+    with pytest.raises(ValueError, match="model_config|channel") as exc:
+        module.on_load_checkpoint(pretrain_checkpoint)
+    if metadata == "reordered":
+        names = [ch.name for ch in module.model_config.channels]
+        assert str(names) in str(exc.value) and str(names[::-1]) in str(exc.value)
+    assert set(state) == {"model.fusion.channel_embedding.weight"}
+
+
+@pytest.mark.parametrize("has_teacher", [False, True])
+def test_resume_with_matching_channels_preserves_ema_restore(module, pretrain_checkpoint, has_teacher):
+    key = "fusion.channel_embedding.weight"
+    student = module.model.state_dict()[key]
+    teacher = student + 1
+    state = {f"model.{key}": student}
+    if has_teacher:
+        state[f"ema_model.{key}"] = teacher
+    pretrain_checkpoint["state_dict"] = state
+    module.on_load_checkpoint(pretrain_checkpoint)
+    assert torch.equal(state[f"ema_model.{key}"], teacher if has_teacher else student)
+
+
 def test_sleep2vec2_checkpoint_initializes_shared_components(bundle, tmp_path):
     old_config = asdict(bundle.model)
     del old_config["predictor"]

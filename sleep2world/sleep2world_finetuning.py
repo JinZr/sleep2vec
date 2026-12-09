@@ -8,6 +8,7 @@ from torch.nn import functional as F
 import yaml
 
 from sleep2world.averagings import build_model_averager
+from sleep2world.checkpoints import validate_checkpoint_channels
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.metrics.ahi import AHI_FINE_THRESHOLD_GRID, compute_ahi_event_metrics
@@ -84,6 +85,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
             self.model_averager.on_fit_start(self.trainer)
 
     def on_load_checkpoint(self, checkpoint):
+        validate_checkpoint_channels(checkpoint, self.model_config)
         super().on_load_checkpoint(checkpoint)
         if self.model_averager is not None:
             self.model_averager.on_load_checkpoint(checkpoint)
