@@ -12,10 +12,10 @@ from sleep2world.pretrain_model import Sleep2worldPretrainModel
 from sleep2world.schedulers import build_warmup_cosine_scheduler
 
 
-def _prediction_skill(prediction_loss, persistence_loss):
-    # Perfect persistence gives zero skill for a tie and negative skill for any prediction error.
-    denominator = torch.where(persistence_loss == 0, torch.finfo(torch.float32).eps, persistence_loss)
-    return (persistence_loss - prediction_loss) / denominator
+def _prediction_skill(prediction_loss, baseline_loss):
+    # A perfect baseline gives zero skill for a tie and negative skill for any prediction error.
+    denominator = torch.where(baseline_loss == 0, torch.finfo(torch.float32).eps, baseline_loss)
+    return (baseline_loss - prediction_loss) / denominator
 
 
 class Sleep2worldPretraining(pl.LightningModule):
@@ -66,6 +66,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         night = views["night"]
         prediction_cfg = self.loss_config.prediction
         contrastive_cfg = self.loss_config.contrastive
+        beta = prediction_cfg.smooth_l1_beta
         with torch.no_grad():
             teacher = self.model_averager.averaged_model
             teacher.eval()
@@ -73,11 +74,15 @@ class Sleep2worldPretraining(pl.LightningModule):
             raw_sigma = teacher_sigma(full_target, batch["length"])
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)[night, None]
             target = full_target[night[:, None], views["target_pos"]]
+            target_mask = torch.arange(target.shape[1], device=target.device) < views["target_len"][:, None]
+            night_mean = torch.stack(
+                [row[:n].mean(dim=0, dtype=torch.float32) for row, n in zip(full_target, batch["length"].tolist())]
+            )
+            mean_prediction = night_mean[night, None].expand_as(target)
+            night_mean_loss = latent_prediction_loss(mean_prediction, target, sigma, target_mask, beta)
 
         hidden = self.model.encode_views(batch)
         prediction = self.model.predict_views(hidden, views)
-        target_mask = torch.arange(target.shape[1], device=target.device) < views["target_len"][:, None]
-        beta = prediction_cfg.smooth_l1_beta
         pred_loss = latent_prediction_loss(prediction, target, sigma, target_mask, beta)
 
         visible_mask = torch.arange(hidden.shape[1], device=hidden.device) < views["visible_len"][:, None]
@@ -104,6 +109,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         metrics = {
             "loss": total_loss.detach(),
             "pred_loss": pred_loss.detach(),
+            "night_mean_loss": night_mean_loss,
             "contrastive_loss": contrastive_loss.detach(),
             "contrastive_acc": contrastive_acc.detach(),
             "teacher_sigma_mean": raw_sigma.mean(),
@@ -115,9 +121,11 @@ class Sleep2worldPretraining(pl.LightningModule):
                 mask = target_mask & (views["target_horizon"] == k)
                 pred = latent_prediction_loss(prediction, target, sigma, mask, beta)
                 persist = latent_prediction_loss(persistence, target, sigma, mask, beta)
+                mean_loss = latent_prediction_loss(mean_prediction, target, sigma, mask, beta)
                 has_target = mask.any()
                 metrics[f"pred_loss_h{k}"] = pred.masked_fill(~has_target, float("nan"))
                 metrics[f"persist_loss_h{k}"] = persist.masked_fill(~has_target, float("nan"))
+                metrics[f"night_mean_loss_h{k}"] = mean_loss.masked_fill(~has_target, float("nan"))
                 if prefix == "train":
                     metrics[f"pred_skill_h{k}"] = _prediction_skill(pred, persist).masked_fill(
                         ~has_target, float("nan")
@@ -130,32 +138,44 @@ class Sleep2worldPretraining(pl.LightningModule):
         return loss
 
     def on_validation_epoch_start(self):
-        self._val_horizon_totals = torch.zeros(len(self.horizons), 3, device=self.device, dtype=torch.float64)
+        self._val_horizon_totals = torch.zeros(len(self.horizons), 4, device=self.device, dtype=torch.float64)
 
     def validation_step(self, batch, batch_idx):
         loss, metrics = self.shared_step(batch, batch_idx, "val")
-        for i, k in enumerate(self.horizons):
-            count = (batch["views"]["target_horizon"] == k).sum()
-            pred = metrics.pop(f"val_pred_loss_h{k}").double()
-            persist = metrics.pop(f"val_persist_loss_h{k}").double()
-            if count > 0:
-                self._val_horizon_totals[i] += torch.stack((pred * count, persist * count, count))
+        with torch.no_grad():
+            for i, k in enumerate(self.horizons):
+                count = (batch["views"]["target_horizon"] == k).sum()
+                pred = metrics.pop(f"val_pred_loss_h{k}").double()
+                persist = metrics.pop(f"val_persist_loss_h{k}").double()
+                mean_loss = metrics.pop(f"val_night_mean_loss_h{k}").double()
+                if count > 0:
+                    self._val_horizon_totals[i] += torch.stack(
+                        (pred * count, persist * count, mean_loss * count, count)
+                    )
         self.log_dict(metrics, on_step=False, on_epoch=True, sync_dist=True, batch_size=len(batch["length"]))
         return loss
 
+    @torch.no_grad()
     def on_validation_epoch_end(self):
         totals = self._val_horizon_totals
         if is_torch_distributed_ready():
             torch.distributed.all_reduce(totals)
-        pred_sum, persist_sum, count = totals.unbind(dim=1)
+        pred_sum, persist_sum, mean_sum, count = totals.unbind(dim=1)
         pred = pred_sum / count
         persist = persist_sum / count
         skill = _prediction_skill(pred, persist)
-        metrics = {"val_pred_skill": skill[count > 0].mean()}
+        mean_loss = mean_sum / count
+        skill_vs_mean = _prediction_skill(pred, mean_loss)
+        metrics = {
+            "val_pred_skill": skill[count > 0].mean(),
+            "val_pred_skill_vs_night_mean": skill_vs_mean[count > 0].mean(),
+        }
         for i, k in enumerate(self.horizons):
             metrics[f"val_pred_loss_h{k}"] = pred[i]
             metrics[f"val_persist_loss_h{k}"] = persist[i]
             metrics[f"val_pred_skill_h{k}"] = skill[i]
+            metrics[f"val_night_mean_loss_h{k}"] = mean_loss[i]
+            metrics[f"val_pred_skill_vs_night_mean_h{k}"] = skill_vs_mean[i]
         self.log_dict(metrics)
 
     def configure_optimizers(self):

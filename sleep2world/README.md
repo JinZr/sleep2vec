@@ -42,6 +42,8 @@ Use `--pretrain-preset-path` for a whole-night preset. To initialize matching st
 
 Checkpoint selection and early stopping maximize `val_pred_skill`. For each sampled future horizon, validation compares the predictor with a persistence baseline that copies the teacher state at the crop's last time step. Both losses use the same teacher, targets, and per-night scale. Skill is one minus the ratio of their loss sums across all validation targets and ranks for that horizon. The monitor averages the skills of horizons with observations. A positive skill means the predictor improves on persistence, a comparison that stays interpretable as the EMA target changes.
 
+The night-mean baseline predicts the same teacher state at every target position by averaging all valid tokens in that night. It is an oracle reference because it uses the whole night, including future tokens. A `val_pred_skill_vs_night_mean` near zero means the predictor gains little on average over that time-constant prediction, even when its skill against persistence is large.
+
 An unobserved horizon has undefined skill. If every horizon is unobserved, the monitor is NaN. When persistence has zero error, a tie scores zero and a positive prediction error scores below zero, using float32 machine epsilon for that denominator.
 
 ## Adapt channels to a trained model

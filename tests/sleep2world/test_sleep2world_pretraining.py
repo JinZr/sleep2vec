@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ from sleep2world.config import (
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
+from sleep2world.losses import latent_prediction_loss, sample_contrastive_pairs, teacher_sigma, token_info_nce
 from sleep2world.modules.channel_fusion import ChannelSetFusion
 from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
 from sleep2world.sleep2world_adaptation import Sleep2worldAdaptation
@@ -599,6 +601,58 @@ def test_sleep2vec2_checkpoint_initializes_shared_components(bundle, tmp_path):
 
 
 @torch.no_grad()
+def test_night_mean_baseline_uses_only_valid_float32_teacher_tokens(module, bundle, monkeypatch):
+    module.eval()
+    samples = _samples(bundle, lengths=(11, 7))
+    names = [ch.name for ch in bundle.model.channels]
+    batch = collate_nights(samples, names, ViewGenerator(bundle.data.views, names), deterministic=True)
+    views = batch["views"]
+    width = bundle.model.backbone.hidden_size
+    teacher = torch.full((2, 11, width), 8192, dtype=torch.bfloat16)
+    valid = []
+    for row, n in enumerate(batch["length"].tolist()):
+        teacher[row, :n] = 257 * (row + 1) + torch.arange(n)[:, None].square() + torch.arange(width)
+        valid.append(teacher[row, :n].float())
+    means = torch.stack([tokens.mean(dim=0) for tokens in valid])
+    assert not torch.equal(means[1], teacher[1].float().mean(dim=0))
+    assert not torch.equal(means, means.bfloat16().float())
+    monkeypatch.setattr(module.ema_model, "encode_night", lambda batch: teacher)
+    monkeypatch.setattr(
+        module.model,
+        "predict_views",
+        lambda hidden, views: means[views["night"], None].expand(*views["target_pos"].shape, width),
+    )
+
+    cfg = bundle.loss.prediction
+    errors, horizons = [], []
+    for row, night in enumerate(views["night"].tolist()):
+        n = views["target_len"][row]
+        positions = views["target_pos"][row, :n]
+        sigma = valid[night].std(dim=0, unbiased=False).clamp_min(cfg.sigma_floor)
+        residuals = (means[night] - valid[night][positions]) / sigma
+        errors.append(
+            F.smooth_l1_loss(residuals, torch.zeros_like(residuals), reduction="none", beta=cfg.smooth_l1_beta)
+        )
+        horizons.append(views["target_horizon"][row, :n])
+    errors, horizons = torch.cat(errors), torch.cat(horizons)
+    for prefix in ("train", "val"):
+        _, metrics = module.shared_step(batch, 0, prefix)
+        torch.testing.assert_close(metrics[f"{prefix}_night_mean_loss"], errors.mean())
+        assert torch.equal(metrics[f"{prefix}_pred_loss"], metrics[f"{prefix}_night_mean_loss"])
+        for k in module.horizons:
+            assert (horizons == k).any()
+            torch.testing.assert_close(metrics[f"{prefix}_night_mean_loss_h{k}"], errors[horizons == k].mean())
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    module.on_validation_epoch_start()
+    module.validation_step(batch, 0)
+    module.on_validation_epoch_end()
+    assert logged["val_pred_skill_vs_night_mean"] == 0
+    for k in module.horizons:
+        assert logged[f"val_pred_skill_vs_night_mean_h{k}"] == 0
+
+
+@torch.no_grad()
 def test_persistence_and_validation_epoch_skill_use_target_position_sums(module, bundle, monkeypatch):
     module.eval()
     batches = [_batch(bundle, _samples(bundle, lengths=[n])) for n in (5, 11)]
@@ -616,7 +670,7 @@ def test_persistence_and_validation_epoch_skill_use_target_position_sums(module,
     logged = {}
     monkeypatch.setattr(module, "log", lambda name, value, **kwargs: logged.update({name: value}))
     monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
-    pred_sum = persist_sum = 0.0
+    pred_sum = persist_sum = mean_sum = 0.0
     n_future = 0
     module.on_validation_epoch_start()
     for i, batch in enumerate(batches):
@@ -626,16 +680,97 @@ def test_persistence_and_validation_epoch_skill_use_target_position_sums(module,
         sigma = torch.arange(length, dtype=torch.float32).std(unbiased=False)
         pred = F.smooth_l1_loss(future / sigma, torch.zeros_like(future))
         persist = F.smooth_l1_loss((future - 3) / sigma, torch.zeros_like(future))
+        mean_loss = F.smooth_l1_loss((future - (length - 1) / 2) / sigma, torch.zeros_like(future))
         pred_sum += len(future) * pred
         persist_sum += len(future) * persist
+        mean_sum += len(future) * mean_loss
         n_future += len(future)
         module.validation_step(batch, i)
     module.on_validation_epoch_end()
     assert logged["val_persist_loss_h2"].item() == pytest.approx((persist_sum / n_future).item())
     assert logged["val_pred_loss_h2"].item() == pytest.approx((pred_sum / n_future).item())
     assert logged["val_pred_skill_h2"].item() == pytest.approx((1 - pred_sum / persist_sum).item())
+    assert logged["val_night_mean_loss_h2"].item() == pytest.approx((mean_sum / n_future).item())
+    assert logged["val_pred_skill_vs_night_mean_h2"].item() == pytest.approx((1 - pred_sum / mean_sum).item())
+    torch.testing.assert_close(logged["val_pred_skill_vs_night_mean"], logged["val_pred_skill_vs_night_mean_h2"])
     torch.testing.assert_close(logged["val_pred_skill"], logged["val_pred_skill_h2"])
     assert torch.isnan(logged["val_pred_skill_h6"])
+    assert torch.isnan(logged["val_night_mean_loss_h6"])
+    assert torch.isnan(logged["val_pred_skill_vs_night_mean_h6"])
+
+
+def test_night_mean_logging_preserves_pretraining_metrics_gradients_and_rng(module, bundle):
+    # Reconstruct the pre-baseline (5849443e) objective on the same device for a bitwise comparison.
+    reference = deepcopy(module).train()
+    module.train()
+    names = [channel.name for channel in bundle.model.channels]
+    batch = collate_nights(
+        _samples(bundle, lengths=(11, 7)), names, ViewGenerator(bundle.data.views, names), deterministic=True
+    )
+    views = batch["views"]
+    night = views["night"]
+    teacher = reference.ema_model.eval().encode_night(batch)
+    raw_sigma = teacher_sigma(teacher, batch["length"])
+    sigma = raw_sigma.clamp_min(bundle.loss.prediction.sigma_floor)[night, None]
+    target = teacher[night[:, None], views["target_pos"]]
+    valid = torch.arange(target.size(1)) < views["target_len"][:, None]
+    beta = bundle.loss.prediction.smooth_l1_beta
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(594)
+        hidden = reference.model.encode_views(batch)
+        predicted = reference.model.predict_views(hidden, views)
+        pred_loss = latent_prediction_loss(predicted, target, sigma, valid, beta)
+        visible = torch.arange(hidden.size(1)) < views["visible_len"][:, None]
+        projected = reference.model.proj_head(hidden[visible])
+        z = projected.new_zeros((*visible.shape, projected.size(-1)))
+        z[visible] = projected
+        cfg = bundle.loss.contrastive
+        pairs = sample_contrastive_pairs(
+            views["visible_pos"],
+            views["visible_len"],
+            night,
+            views["is_crop"],
+            anchors_per_night=cfg.anchors_per_night,
+            within_night_negatives=cfg.within_night_negatives,
+            cross_night_negatives=cfg.cross_night_negatives,
+            guard_band_tokens=cfg.guard_band_tokens,
+            generator=None,
+        )
+        contrastive_loss, accuracy = token_info_nce(z, pairs, cfg.temperature)
+        expected_loss = bundle.loss.prediction.weight * pred_loss + cfg.weight * contrastive_loss
+        expected_rng = torch.get_rng_state()
+        torch.manual_seed(594)
+        loss, actual = module.shared_step(batch, 0, "train")
+        assert torch.equal(torch.get_rng_state(), expected_rng)
+
+    expected = {
+        "train_loss": expected_loss,
+        "train_pred_loss": pred_loss,
+        "train_contrastive_loss": contrastive_loss,
+        "train_contrastive_acc": accuracy,
+        "train_teacher_sigma_mean": raw_sigma.mean(),
+        "train_teacher_sigma_floor_frac": (raw_sigma < bundle.loss.prediction.sigma_floor).float().mean(),
+    }
+    persistence = teacher[night, views["crop_end"] - 1][:, None].expand_as(target)
+    for k in reference.horizons:
+        mask = valid & (views["target_horizon"] == k)
+        assert mask.any()
+        pred = latent_prediction_loss(predicted, target, sigma, mask, beta)
+        persist = latent_prediction_loss(persistence, target, sigma, mask, beta)
+        expected[f"train_pred_loss_h{k}"] = pred
+        expected[f"train_persist_loss_h{k}"] = persist
+        expected[f"train_pred_skill_h{k}"] = (persist - pred) / persist
+    assert {key for key in actual if "night_mean" not in key} == expected.keys()
+    for key, value in expected.items():
+        assert torch.equal(actual[key], value), key
+    assert torch.equal(loss, expected_loss)
+    loss.backward()
+    expected_loss.backward()
+    for (name, param), other in zip(module.model.named_parameters(), reference.model.parameters(), strict=True):
+        if other.grad is None:
+            assert param.grad is None, name
+        else:
+            assert torch.equal(param.grad, other.grad), name
 
 
 def _init_adaptation(module, tmp_path, listed):
