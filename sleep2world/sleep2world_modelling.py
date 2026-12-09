@@ -27,10 +27,16 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.val_seed = config_bundle.data.views.val_seed
         self.horizons = tuple(dict.fromkeys(config_bundle.data.views.future_tokens))
         self.model = Sleep2worldPretrainModel(self.model_config)
-        self.model_averager = build_model_averager(config_bundle.averaging, self.model)
+        self.model_averager = self._build_model_averager(config_bundle)
         if self.model_averager is None or not self.model_averager.enabled:
             raise ValueError("sleep2world pretraining requires an enabled EMA teacher.")
         self.model_averager.attach_to_module(self)
+
+    def _build_model_averager(self, config_bundle):
+        return build_model_averager(config_bundle.averaging, self.model)
+
+    def _teacher_batch(self, batch):
+        return batch
 
     def on_save_checkpoint(self, checkpoint):
         super().on_save_checkpoint(checkpoint)
@@ -63,7 +69,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         with torch.no_grad():
             teacher = self.model_averager.averaged_model
             teacher.eval()
-            full_target = teacher.encode_night(batch)
+            full_target = teacher.encode_night(self._teacher_batch(batch))
             raw_sigma = teacher_sigma(full_target, batch["length"])
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)[night, None]
             target = full_target[night[:, None], views["target_pos"]]

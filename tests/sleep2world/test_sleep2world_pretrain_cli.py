@@ -3,8 +3,9 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import yaml
 
-from sleep2world import pretrain
+from sleep2world import adapt, pretrain
 
 
 @pytest.fixture
@@ -63,3 +64,81 @@ def test_pretraining_allows_data_scan(pretrain_run, monkeypatch, case):
     with pytest.raises(RuntimeError, match="reached data scan"):
         pretrain.sleep2world_pretrain(args)
     loader.assert_called_once()
+
+
+@pytest.fixture
+def adapt_run(pretrain_run, monkeypatch, tmp_path):
+    pretrain_args, _, loader = pretrain_run
+    raw = yaml.safe_load(pretrain_args.config.read_text())
+    raw["adapt"] = {"new_channels": ["heartbeat", "ppg"]}
+    raw["data"]["views"]["channel_groups"] = {"mixed": ["ppg", "breath"]}
+    config = tmp_path / "adapt.yaml"
+    config.write_text(yaml.safe_dump(raw))
+    args = adapt.build_parser(adapt=True).parse_args(
+        [
+            "--config",
+            str(config),
+            "--version-name",
+            "example",
+            "--pretrain-data-index",
+            "index.csv",
+            "--pretrained-backbone-path",
+            "base.ckpt",
+        ]
+    )
+    model = Mock()
+    monkeypatch.setattr(pretrain, "Sleep2worldAdaptation", Mock(return_value=model))
+    init = Mock()
+    monkeypatch.setattr(pretrain, "load_adapt_init_weights", init)
+    return args, model, init, loader
+
+
+def test_adapt_parser_has_pretrain_flags_and_explains_fresh_and_resume():
+    parser = adapt.build_parser(adapt=True)
+    assert set(parser._option_string_actions) == set(pretrain.build_parser()._option_string_actions)
+    help_text = " ".join(parser.format_help().split())
+    assert "adapt.new_channels" in help_text
+    assert "fresh adaptation" in help_text and "--ckpt-path to resume" in help_text
+
+
+def test_adaptation_default_preflight_and_ungrouped_warning(adapt_run, caplog):
+    args, model, init, loader = adapt_run
+    assert (args.precision, args.strategy) == ("bf16", "ddp")
+    with pytest.raises(RuntimeError, match="reached data scan"):
+        adapt.sleep2world_adapt(args)
+    init.assert_called_once()
+    model.model_averager.sync_from_student.assert_called_once_with()
+    assert loader.call_args.kwargs["new_channels"] == ["heartbeat", "ppg"]
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("channel_groups" in w and "heartbeat" in w and "ppg" not in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "error"),
+    [
+        ("strategy", "deepspeed", "deepspeed"),
+        ("precision", "16-true", "16-true"),
+        ("precision", "bf16-true", "bf16-true"),
+        ("precision", "transformer-engine", "transformer-engine"),
+        ("pretrained_backbone_path", None, "--pretrained-backbone-path"),
+    ],
+)
+def test_adaptation_rejects_invalid_fresh_run_before_scan(adapt_run, field, value, error):
+    args, _, init, loader = adapt_run
+    setattr(args, field, value)
+    with pytest.raises(ValueError, match=error):
+        adapt.sleep2world_adapt(args)
+    init.assert_not_called()
+    loader.assert_not_called()
+
+
+def test_adaptation_rejects_used_run_directory_before_init_or_scan(adapt_run):
+    args, _, init, loader = adapt_run
+    checkpoint = Path("log-adapt/example-roformer-adapt/checkpoints/epoch=2.ckpt")
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"previous run")
+    with pytest.raises(FileExistsError, match="log-adapt.*already contains files"):
+        adapt.sleep2world_adapt(args)
+    assert checkpoint.read_bytes() == b"previous run"
+    init.assert_not_called()
+    loader.assert_not_called()

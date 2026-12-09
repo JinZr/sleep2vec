@@ -28,6 +28,7 @@ def build_pretrain_dataloaders(
     batch_size,
     num_workers,
     val_num_workers,
+    new_channels=None,
 ) -> tuple[DataLoader, DataLoader]:
     dataset_args = dict(
         channel_names=channel_names,
@@ -36,11 +37,12 @@ def build_pretrain_dataloaders(
         max_tokens=max_tokens,
         index=index,
         load_preset_path=preset_path,
+        new_channels=new_channels,
     )
     collate = partial(
         collate_nights,
         channel_names=channel_names,
-        view_generator=ViewGenerator(views_cfg, channel_names),
+        view_generator=ViewGenerator(views_cfg, channel_names, new_channels=new_channels),
     )
     train_loader = DataLoader(
         NightDataset(split="train", **dataset_args),

@@ -260,8 +260,42 @@ class PretrainConfigBundle:
     averaging: ModelAveragingConfig
 
 
+@dataclass
+class AdaptConfig:
+    new_channels: list[str]
+
+
+@dataclass
+class AdaptConfigBundle(PretrainConfigBundle):
+    adapt: AdaptConfig
+
+
+_PRETRAIN_BLOCKS = ("model", "loss", "data", "model_averaging")
+
+
 def load_pretrain_config(path: str | Path) -> PretrainConfigBundle:
-    root = _keys(yaml.safe_load(Path(path).read_text()), "config", ("model", "loss", "data", "model_averaging"))
+    root = _keys(yaml.safe_load(Path(path).read_text()), "config", _PRETRAIN_BLOCKS)
+    return _parse_pretrain_config(root)
+
+
+def load_adapt_config(path: str | Path) -> AdaptConfigBundle:
+    root = _keys(yaml.safe_load(Path(path).read_text()), "config", (*_PRETRAIN_BLOCKS, "adapt"))
+    base = _parse_pretrain_config(root)
+    adapt = _construct(AdaptConfig, root["adapt"], "adapt")
+    names = adapt.new_channels
+    if not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names):
+        raise ValueError("adapt.new_channels must be a non-empty list of channel names.")
+    if len(names) != len(set(names)):
+        raise ValueError(f"adapt.new_channels contains duplicates: {names}.")
+    model_names = {channel.name for channel in base.model.channels}
+    if unknown := set(names) - model_names:
+        raise ValueError(f"adapt.new_channels contains names absent from model.channels: {sorted(unknown)}.")
+    if set(names) == model_names:
+        raise ValueError("Adaptation requires at least one legacy channel outside adapt.new_channels.")
+    return AdaptConfigBundle(**vars(base), adapt=adapt)
+
+
+def _parse_pretrain_config(root) -> PretrainConfigBundle:
     model = _build_model_config(root["model"])
     data = _keys(root["data"], "data", ("max_tokens", "views"))
     views = _construct(ViewsConfig, data["views"], "data.views")

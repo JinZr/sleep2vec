@@ -9,16 +9,18 @@ from pytorch_lightning.strategies import DDPStrategy, DeepSpeedStrategy
 import torch
 import wandb
 
-from sleep2world.checkpoints import load_pretrain_init_weights
+from sleep2world.checkpoints import load_adapt_init_weights, load_pretrain_init_weights
 from sleep2world.common import apply_model_config_args, persist_run_config_and_args
 from sleep2world.config import load_pretrain_config
 from sleep2world.data.loaders import build_pretrain_dataloaders
 from sleep2world.distributed import is_rank_zero_process
+from sleep2world.sleep2world_adaptation import Sleep2worldAdaptation
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
 
-def sleep2world_pretrain(args):
-    config = load_pretrain_config(args.config)
+def sleep2world_pretrain(args, *, adapt_config=None):
+    config = adapt_config if adapt_config is not None else load_pretrain_config(args.config)
+    task = "adapt" if adapt_config is not None else "pretrain"
     apply_model_config_args(args, config.model, set_backbone_arch=True)
 
     if args.ckpt_path is not None:
@@ -28,22 +30,31 @@ def sleep2world_pretrain(args):
         run_name = save_path.parent.name
     else:
         tag = args.exp_info.strip().replace(" ", "_")
-        run_name = "-".join(filter(None, [args.version_name, args.backbone_arch, tag, "unsupervised"]))
-        save_path = Path("log-pretrain") / run_name / "checkpoints"
+        suffix = "adapt" if adapt_config is not None else "unsupervised"
+        run_name = "-".join(filter(None, [args.version_name, args.backbone_arch, tag, suffix]))
+        save_path = Path(f"log-{task}") / run_name / "checkpoints"
         # Run directories are single-use: refuse to write into a previous run before any expensive work.
         # Only rank zero checks, because spawned DDP ranks re-enter after rank zero has populated it; files
         # (not directories) are checked because concurrently launched ranks may already have run makedirs.
         run_dir = save_path.parent
         if is_rank_zero_process() and any(path.is_file() for path in run_dir.rglob("*")):
+            run_type = "Adaptation" if adapt_config is not None else "Pretraining"
             raise FileExistsError(
-                f"Pretraining run directory {run_dir} already contains files. Resume it with --ckpt-path, "
+                f"{run_type} run directory {run_dir} already contains files. Resume it with --ckpt-path, "
                 "or choose a new run name (--version-name / --exp-info)."
             )
     exp_dir = save_path.parent
-    persist_run_config_and_args(args, exp_dir)
+    if adapt_config is None:
+        persist_run_config_and_args(args, exp_dir)
 
     pl.seed_everything(12345)
     torch.set_float32_matmul_precision("high")
+    if adapt_config is not None:
+        model = Sleep2worldAdaptation(args, config)
+        if args.ckpt_path is None:
+            load_adapt_init_weights(model.model, args.pretrained_backbone_path, config.model, config.adapt.new_channels)
+            model.model_averager.sync_from_student()
+            persist_run_config_and_args(args, exp_dir)
     train_loader, val_loader = build_pretrain_dataloaders(
         channel_names=args.channel_names,
         channel_input_dims=args.channel_input_dims,
@@ -55,20 +66,22 @@ def sleep2world_pretrain(args):
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         val_num_workers=args.val_num_workers,
+        new_channels=config.adapt.new_channels if adapt_config is not None else None,
     )
-    model = Sleep2worldPretraining(args, config)
-    if args.pretrained_backbone_path and args.ckpt_path is None:
-        result = load_pretrain_init_weights(model.model, args.pretrained_backbone_path, device="cpu", strict=False)
-        logging.info("Initialized student from %s (%s)", args.pretrained_backbone_path, result.used_prefix)
-        if result.missing_keys:
-            logging.warning("Missing init keys: %s", result.missing_keys)
-        if result.unexpected_keys:
-            logging.warning("Unexpected init keys: %s", result.unexpected_keys)
-        model.model_averager.sync_from_student()
+    if adapt_config is None:
+        model = Sleep2worldPretraining(args, config)
+        if args.pretrained_backbone_path and args.ckpt_path is None:
+            result = load_pretrain_init_weights(model.model, args.pretrained_backbone_path, device="cpu", strict=False)
+            logging.info("Initialized student from %s (%s)", args.pretrained_backbone_path, result.used_prefix)
+            if result.missing_keys:
+                logging.warning("Missing init keys: %s", result.missing_keys)
+            if result.unexpected_keys:
+                logging.warning("Unexpected init keys: %s", result.unexpected_keys)
+            model.model_averager.sync_from_student()
 
     logger = WandbLogger(
-        project="sleep2world-pretrain",
-        name=f"sleep2world-pretrain-{run_name}",
+        project=f"sleep2world-{task}",
+        name=f"sleep2world-{task}-{run_name}",
         save_dir=str(exp_dir),
         id=run_name if args.ckpt_path else None,
         resume="allow" if args.ckpt_path else None,
@@ -108,15 +121,19 @@ def sleep2world_pretrain(args):
     trainer.fit(model, train_dataloaders=train_loader, val_dataloaders=val_loader, ckpt_path=args.ckpt_path)
 
 
-if __name__ == "__main__":
-    wandb.login()
-
-    parser = argparse.ArgumentParser()
+def build_parser(*, adapt=False):
+    parser = argparse.ArgumentParser(
+        description="Adapt listed channel tokenizers and ID rows to a frozen legacy-channel teacher." if adapt else None
+    )
     parser.add_argument(
         "--config",
         type=Path,
         required=True,
-        help="YAML file containing model and loss configuration.",
+        help=(
+            "Pretraining YAML with required adapt.new_channels."
+            if adapt
+            else "YAML file containing model and loss configuration."
+        ),
     )
     parser.add_argument("--epochs", type=int, default=120, help="number of epochs")
     parser.add_argument("--lr", type=float, default=5e-5, help="learning rate")
@@ -158,7 +175,11 @@ if __name__ == "__main__":
         "--pretrained-backbone-path",
         type=Path,
         default=None,
-        help="Optional pretrain-model init checkpoint. Loads ema_model. first and falls back to model.",
+        help=(
+            "Required EMA checkpoint for fresh adaptation. Use --ckpt-path to resume."
+            if adapt
+            else "Optional pretrain-model init checkpoint. Loads ema_model. first and falls back to model."
+        ),
     )
 
     parser.add_argument(
@@ -186,7 +207,7 @@ if __name__ == "__main__":
         type=str,
         default="",
         help=(
-            "Extra tag inserted into log-pretrain/<run_name>; useful for noting "
+            f"Extra tag inserted into log-{'adapt' if adapt else 'pretrain'}/<run_name>; useful for noting "
             "backbone variants or ablation identifiers."
         ),
     )
@@ -209,7 +230,11 @@ if __name__ == "__main__":
             "16",
             "bf16",
         ],
-        help="mixed precision setting passed to Lightning Trainer",
+        help=(
+            "Adaptation accepts 32, 32-true, bf16, bf16-mixed, and 16-mixed."
+            if adapt
+            else "mixed precision setting passed to Lightning Trainer"
+        ),
     )
     parser.add_argument("--gradient-clip-val", type=float, default=1.0, help="gradient clipping value")
     parser.add_argument(
@@ -223,7 +248,7 @@ if __name__ == "__main__":
         type=str,
         default="ddp",
         choices=["ddp", "deepspeed", "none"],
-        help="distributed training strategy",
+        help="Adaptation supports ddp and none (auto)." if adapt else "distributed training strategy",
     )
     parser.add_argument(
         "--deepspeed-config",
@@ -232,4 +257,9 @@ if __name__ == "__main__":
         help="DeepSpeed config JSON path when strategy is 'deepspeed'",
     )
 
-    sleep2world_pretrain(parser.parse_args())
+    return parser
+
+
+if __name__ == "__main__":
+    wandb.login()
+    sleep2world_pretrain(build_parser().parse_args())

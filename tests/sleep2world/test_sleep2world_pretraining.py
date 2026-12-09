@@ -12,12 +12,14 @@ import yaml
 from sleep2vec2.config import load_model_config
 from sleep2vec2.pretrain_model import Sleep2vecPretrainModel
 from sleep2world.averagings.ema import EmaModelAverager
-from sleep2world.checkpoints import load_pretrain_init_weights
+from sleep2world.checkpoints import load_adapt_init_weights, load_pretrain_init_weights
 from sleep2world.config import (
     FinetuneModelConfig,
     HeadConfig,
     ModelAveragingConfig,
     TemporalAggConfig,
+    load_adapt_config,
+    load_finetune_config,
     load_pretrain_config,
 )
 from sleep2world.data.collate import collate_nights
@@ -25,6 +27,7 @@ from sleep2world.data.views import ViewGenerator
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.modules.channel_fusion import ChannelSetFusion
 from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
+from sleep2world.sleep2world_adaptation import Sleep2worldAdaptation
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
 
@@ -633,3 +636,182 @@ def test_persistence_and_validation_epoch_skill_use_target_position_sums(module,
     assert logged["val_pred_skill_h2"].item() == pytest.approx((1 - pred_sum / persist_sum).item())
     torch.testing.assert_close(logged["val_pred_skill"], logged["val_pred_skill_h2"])
     assert torch.isnan(logged["val_pred_skill_h6"])
+
+
+def _init_adaptation(module, tmp_path, listed):
+    raw = yaml.safe_load((tmp_path / "small.yaml").read_text())
+    channels = raw["model"]["channels"]
+    if "extra" in listed:
+        channels.insert(1, {**channels[0], "name": "extra"})
+    raw["adapt"] = {"new_channels": listed}
+    raw["data"]["views"]["channel_groups"] = {"all": [ch["name"] for ch in channels]}
+    raw["model_averaging"]["params"].update(base_momentum=0.73, final_momentum=0.73)
+    path = tmp_path / "adapt.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    cfg = load_adapt_config(path)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(29)
+        adapt = Sleep2worldAdaptation(module.args, cfg)
+
+    with torch.no_grad():
+        module.ema_model.fusion.channel_embedding.weight.add_(0.25)
+    checkpoint = {"state_dict": module.state_dict()}
+    module.on_save_checkpoint(checkpoint)
+    path = tmp_path / "base.ckpt"
+    torch.save(checkpoint, path)
+    fresh = {k: v.clone() for k, v in adapt.model.state_dict().items()}
+    load_adapt_init_weights(adapt.model, path, cfg.model, listed)
+    adapt.model_averager.sync_from_student()
+
+    base = module.ema_model.state_dict()
+    old_names = list(module.model.tokenizer_mapping)
+    for key, value in adapt.model.state_dict().items():
+        if key == "fusion.channel_embedding.weight":
+            for i, name in enumerate(adapt.model.tokenizer_mapping):
+                expected = base[key][old_names.index(name)] if name in old_names else fresh[key][i]
+                assert torch.equal(value[i], expected), name
+        else:
+            assert torch.equal(value, base.get(key, fresh[key])), key
+        assert torch.equal(value, adapt.ema_model.state_dict()[key]), key
+    return adapt, cfg
+
+
+@pytest.mark.parametrize("listed", [["breath"], ["extra", "breath"]])
+def test_adaptation_updates_only_listed_tokenizers_and_id_rows(module, tmp_path, listed):
+    adapt, cfg = _init_adaptation(module, tmp_path, listed)
+    adapt.trainer = SimpleNamespace(estimated_stepping_batches=10, global_step=0)
+    adapt.on_fit_start()
+    adapt.on_train_start()
+    adapt.eval()
+    adapt.train()
+    assert not any(m.training for m in (adapt.model.encoder, adapt.model.predictor, adapt.model.proj_head))
+    for name, tokenizer in adapt.model.tokenizer_mapping.items():
+        assert tokenizer.training == (name in listed)
+
+    before = {key: value.clone() for key, value in adapt.model.state_dict().items()}
+    names = list(adapt.model.tokenizer_mapping)
+    rows = [names.index(name) for name in listed]
+    legacy_rows = [i for i, name in enumerate(names) if name not in listed]
+    embedding = adapt.model.fusion.channel_embedding.weight
+    trainable = [embedding] + [p for name in listed for p in adapt.model.tokenizer_mapping[name].parameters()]
+    (optimizer,), _ = adapt.configure_optimizers()
+    assert {id(p) for group in optimizer.param_groups for p in group["params"]} == {id(p) for p in trainable}
+    assert any(
+        group["weight_decay"] > 0 and any(p is embedding for p in group["params"]) for group in optimizer.param_groups
+    )
+    batch = _batch(cfg)
+    assert batch["views"]["channel_mask"].all()
+    for step in range(2):
+        optimizer.zero_grad()
+        loss, _ = adapt.shared_step(batch, step, "train")
+        loss.backward()
+        assert all(embedding.grad[row].count_nonzero() for row in rows)
+        for name in listed:
+            assert any(
+                p.grad is not None and p.grad.count_nonzero() for p in adapt.model.tokenizer_mapping[name].parameters()
+            )
+        adapt.on_before_optimizer_step(optimizer)
+        torch.nn.utils.clip_grad_norm_(trainable, max_norm=0.01)
+        optimizer.step()
+        adapt.trainer.global_step += 1
+        adapt.on_train_batch_end(loss, batch, step)
+
+        for model in (adapt.model, adapt.ema_model):
+            for key, value in model.state_dict().items():
+                if key == "fusion.channel_embedding.weight":
+                    assert torch.equal(value[legacy_rows], before[key][legacy_rows])
+                    assert all(not torch.equal(value[i], before[key][i]) for i in rows)
+                elif not key.startswith(tuple(f"tokenizer_mapping.{name}." for name in listed)):
+                    assert torch.equal(value, before[key]), key
+            for name in listed:
+                assert any(
+                    not torch.equal(value, before[f"tokenizer_mapping.{name}.{key}"])
+                    for key, value in model.tokenizer_mapping[name].state_dict().items()
+                )
+        assert not torch.equal(adapt.ema_model.fusion.channel_embedding.weight[rows], embedding[rows])
+
+    checkpoint = {"state_dict": adapt.state_dict()}
+    adapt.on_save_checkpoint(checkpoint)
+    path = tmp_path / "adapt.ckpt"
+    torch.save(checkpoint, path)
+    joint = Sleep2worldPretraining(module.args, cfg)
+    assert joint.state_dict().keys() == checkpoint["state_dict"].keys()
+    result = load_pretrain_init_weights(joint.model, path)
+    assert result.missing_keys == result.unexpected_keys == []
+    teacher = adapt.ema_model.state_dict()
+    assert all(torch.equal(value, teacher[key]) for key, value in joint.model.state_dict().items())
+
+    finetune = yaml.safe_load(
+        (
+            Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml"
+        ).read_text()
+    )
+    finetune["model"].update(channels=checkpoint["model_config"]["channels"], backbone=asdict(cfg.model.backbone))
+    finetune["data"]["input_channels"] = listed
+    config_path = tmp_path / "finetune.yaml"
+    config_path.write_text(yaml.safe_dump(finetune))
+    ft = load_finetune_config(config_path)
+    assert ft.data.input_channels == listed
+    downstream = Sleep2worldDownstreamModel(ft.model, output_dim=5, is_seq=True)
+    downstream.load_pretrained_backbone(path)
+    assert all(torch.equal(value, teacher[key]) for key, value in downstream.backbone.state_dict().items())
+
+
+def test_singleton_adaptation_has_tokenizer_gradient_but_zero_id_gradient(module, tmp_path):
+    adapt, cfg = _init_adaptation(module, tmp_path, ["extra"])
+    names = list(adapt.model.tokenizer_mapping)
+    views = ViewGenerator(replace(cfg.data.views, single_channel_view_ratio=1), names, new_channels=["extra"])
+    batch = collate_nights(_samples(cfg), names, views, deterministic=True)
+    assert (batch["views"]["channel_mask"].sum(dim=1) == 1).all()
+    assert batch["views"]["channel_mask"][:, names.index("extra")].all()
+    adapt.trainer = SimpleNamespace(estimated_stepping_batches=10, global_step=0)
+    (optimizer,), _ = adapt.configure_optimizers()
+    adapt.train()
+    tokenizer = adapt.model.tokenizer_mapping["extra"]
+    before = {k: v.clone() for k, v in tokenizer.state_dict().items()}
+    loss, _ = adapt.shared_step(batch, 0, "train")
+    loss.backward()
+    assert any(p.grad is not None and p.grad.count_nonzero() for p in tokenizer.parameters())
+    assert adapt.model.fusion.channel_embedding.weight.grad.count_nonzero() == 0
+    optimizer.step()
+    assert any(not torch.equal(value, before[key]) for key, value in tokenizer.state_dict().items())
+
+
+@torch.no_grad()
+def test_adaptation_teacher_sees_only_packed_legacy_tokens(module, tmp_path, monkeypatch):
+    adapt, cfg = _init_adaptation(module, tmp_path, ["extra"])
+    samples = _samples(
+        cfg,
+        lengths=(5, 9, 7),
+        available=[["extra", "breath"], ["heartbeat", "extra"], ["heartbeat", "breath", "extra"]],
+    )
+    batch = _batch(cfg, samples)
+    legacy = [{**s, "tokens": {k: v for k, v in s["tokens"].items() if k != "extra"}} for s in samples]
+    adapt.eval()
+    encode = adapt.ema_model.encode_night
+    expected = encode(_batch(cfg, legacy))
+    targets = []
+
+    def capture(teacher_batch):
+        targets.append(encode(teacher_batch))
+        return targets[-1]
+
+    monkeypatch.setattr(adapt.ema_model, "encode_night", capture)
+    available = batch["available_channel_mask"].clone()
+    adapt.shared_step(batch, 0, "val")
+    batch["tokens"]["extra"].mul_(-9).add_(23)
+    adapt.shared_step(batch, 0, "val")
+    assert torch.equal(batch["available_channel_mask"], available)
+    assert torch.equal(targets[0], targets[1])
+    assert torch.equal(targets[0], expected)
+
+
+def test_adaptation_resume_requires_matching_listed_channels(module, tmp_path):
+    adapt, _ = _init_adaptation(module, tmp_path, ["breath"])
+    checkpoint = {"state_dict": adapt.state_dict()}
+    adapt.on_save_checkpoint(checkpoint)
+    adapt.on_load_checkpoint(checkpoint)
+    with pytest.raises(ValueError, match="adapt|channel"):
+        adapt.on_load_checkpoint({**checkpoint, "adapt": {"new_channels": ["heartbeat"]}})
+    with pytest.raises(ValueError, match="adapt"):
+        adapt.on_load_checkpoint({k: v for k, v in checkpoint.items() if k != "adapt"})

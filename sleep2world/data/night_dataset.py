@@ -64,6 +64,7 @@ class NightDataset(Dataset):
         is_seq=False,
         is_classification=False,
         sources=(),
+        new_channels=None,
     ):
         if (index is None) == (load_preset_path is None):
             raise ValueError("Provide exactly one of index and load_preset_path.")
@@ -113,6 +114,21 @@ class NightDataset(Dataset):
         if index is not None or self.require_all_channels or self.label_channel is not None:
             with ThreadPoolExecutor() as executor:
                 records = [record for record in executor.map(self._scan_night, records) if record is not None]
+        if new_channels is not None:
+            listed = set(new_channels)
+            legacy = set(channel_names) - listed
+            before = len(records)
+            records = [
+                record
+                for record in records
+                if listed.intersection(record.payload["available_channels"])
+                and legacy.intersection(record.payload["available_channels"])
+            ]
+            logging.info(
+                "Adaptation %s dropped %d of %d nights without a channel pair.", split, before - len(records), before
+            )
+            if not records:
+                raise ValueError(f"No {split} nights have both a listed channel and a legacy channel.")
         if self.label_channel == "ahi" and not records:
             raise ValueError(
                 "No valid samples remain for the Built-in AHI contract. "

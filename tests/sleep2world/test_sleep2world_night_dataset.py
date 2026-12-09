@@ -118,6 +118,45 @@ def test_loaders_collate_mixed_nights(night_index, monkeypatch):
     assert heldout["views"]["night"].tolist() == [0] * (1 + views_cfg.num_crops)
 
 
+def test_adaptation_loaders_filter_unpaired_nights_in_both_splits(tmp_path, caplog):
+    records = [
+        SampleIndex(name, str(tmp_path / f"{name}.npz"), 0, 3, {"available_channels": names}, {"split": split})
+        for split in ("train", "val")
+        for name, names in [("paired", ["ecg", "breath"]), ("listed_only", ["ecg"]), ("legacy_only", ["breath"])]
+    ]
+    preset = tmp_path / "nights.pkl"
+    preset.write_bytes(pickle.dumps(records))
+    np.savez(tmp_path / "paired.npz", ecg=np.arange(6), breath=np.arange(9))
+    views_cfg = replace(
+        load_pretrain_config(PRETRAIN_CONFIG).data.views,
+        channel_groups={"legacy": ["breath"]},
+        single_channel_view_ratio=0.0,
+    )
+    with caplog.at_level("INFO"):
+        train, val = build_pretrain_dataloaders(
+            **DATA_ARGS,
+            views_cfg=views_cfg,
+            index=None,
+            preset_path=preset,
+            new_channels=["ecg"],
+            batch_size=1,
+            num_workers=0,
+            val_num_workers=0,
+        )
+    for split, loader in [("train", train), ("val", val)]:
+        assert f"Adaptation {split} dropped 2 of 3 nights" in caplog.text
+        (batch,) = loader
+        assert batch["id"] == ["paired"]
+        assert batch["views"]["channel_mask"].tolist() == [[True, False]] * (views_cfg.num_crops + 1)
+
+
+def test_adaptation_index_filters_after_scan_and_rejects_an_empty_split(night_index):
+    train = NightDataset(**DATA_ARGS, index=night_index, split="train", new_channels=["ecg"])
+    assert [Path(record.path).stem for record in train.data] == ["paired"]
+    with pytest.raises(ValueError, match="No val nights.*listed channel.*legacy channel"):
+        NightDataset(**DATA_ARGS, index=night_index, split="val", new_channels=["ecg"])
+
+
 def test_collate_casts_each_present_channel_to_float32():
     first = torch.tensor([[100_001], [100_003]], dtype=torch.int64)
     second = torch.tensor([[0.125]], dtype=torch.float16)

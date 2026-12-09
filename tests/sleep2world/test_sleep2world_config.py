@@ -5,7 +5,7 @@ import pytest
 import yaml
 
 from sleep2world.common import apply_finetune_config, apply_task_flags
-from sleep2world.config import TaskConfig, load_finetune_config, load_pretrain_config
+from sleep2world.config import TaskConfig, load_adapt_config, load_finetune_config, load_pretrain_config
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
@@ -37,6 +37,55 @@ def test_large_pretrain_config():
     assert config.model.predictor.hidden_size == 384
     assert config.loss.prediction.sigma_floor == 0.05
     assert config.averaging.params["use_for_eval"] is False
+
+
+def test_adaptation_extends_the_pretraining_schema(tmp_path):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["adapt"] = {"new_channels": ["ppg", "actigraphy"]}
+    path = tmp_path / "adapt.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    config = load_adapt_config(path)
+    base = load_pretrain_config(CONFIG_PATH)
+    assert config.adapt.new_channels == ["ppg", "actigraphy"]
+    assert (config.model, config.loss, config.data, config.averaging) == (
+        base.model,
+        base.loss,
+        base.data,
+        base.averaging,
+    )
+    with pytest.raises(ValueError, match="adapt"):
+        load_pretrain_config(path)
+    with pytest.raises(ValueError, match="adapt"):
+        load_adapt_config(CONFIG_PATH)
+
+
+@pytest.mark.parametrize(
+    ("block", "error"),
+    [
+        ({}, "new_channels"),
+        ({"new_channels": []}, "non-empty"),
+        ({"new_channels": "ppg"}, "list"),
+        ({"new_channels": ["ppg", "ppg"]}, "duplicates"),
+        ({"new_channels": ["unconfigured"]}, "unconfigured"),
+        ({"new_channels": ["ppg"], "init_from": "old"}, "init_from"),
+    ],
+)
+def test_adaptation_rejects_invalid_channel_selection(tmp_path, block, error):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["adapt"] = block
+    path = tmp_path / "adapt.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=error):
+        load_adapt_config(path)
+
+
+def test_adaptation_requires_a_legacy_channel(tmp_path):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["adapt"] = {"new_channels": [channel["name"] for channel in raw["model"]["channels"]]}
+    path = tmp_path / "adapt.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="legacy channel"):
+        load_adapt_config(path)
 
 
 @pytest.mark.parametrize(

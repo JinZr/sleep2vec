@@ -9,10 +9,13 @@ def _randint(low, high, generator):
 
 
 class ViewGenerator:
-    def __init__(self, views_cfg: ViewsConfig, channel_names):
+    def __init__(self, views_cfg: ViewsConfig, channel_names, *, new_channels=None):
         self.cfg = views_cfg
         self.channel_groups = torch.tensor(
             [[name in group for name in channel_names] for group in views_cfg.channel_groups.values()]
+        )
+        self.new_channel_mask = (
+            None if new_channels is None else torch.tensor([name in new_channels for name in channel_names])
         )
 
     def _hidden_mask(self, length, ratio_bounds, generator):
@@ -40,9 +43,10 @@ class ViewGenerator:
         views_per_night = 1 + cfg.num_crops
 
         for n, available, generator in zip(length.tolist(), available_channel_mask, generators, strict=True):
-            present = torch.where(available)[0]
+            eligible = available if self.new_channel_mask is None else available & self.new_channel_mask
+            present = torch.where(eligible)[0]
             groups = self.channel_groups & available
-            groups = groups[groups.any(dim=1)]
+            groups = groups[(self.channel_groups & eligible).any(dim=1)]
             for view in range(views_per_night):
                 start, end = 0, n
                 horizon = 0

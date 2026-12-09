@@ -91,6 +91,49 @@ def test_channel_sampling_modes_and_fixed_seed(views_cfg, single):
         assert first["channel_mask"].tolist() == [[True, True, False]] * (cfg.num_crops + 1)
 
 
+def test_pretraining_views_match_original_seeded_draw(views_cfg):
+    generator = ViewGenerator(replace(views_cfg, num_crops=1), CHANNELS)
+    views = generator.generate(
+        torch.tensor([7]), torch.ones(1, 3, dtype=torch.bool), [torch.Generator().manual_seed(93)]
+    )
+    assert {key: value.tolist() for key, value in views.items()} == {
+        "night": [0, 0],
+        "is_crop": [False, True],
+        "channel_mask": [[True, False, False], [True, True, False]],
+        "visible_pos": [[5, 6], [0, 0]],
+        "visible_len": [2, 1],
+        "target_pos": [[0, 1, 2, 3, 4, 0], [1, 2, 3, 4, 5, 6]],
+        "target_len": [5, 6],
+        "target_horizon": [[0, 0, 0, 0, 0, 0], [0, 0, 0, 6, 6, 6]],
+        "crop_start": [0, 0],
+        "crop_end": [7, 4],
+    }
+
+
+@pytest.mark.parametrize("single", [0.0, 1.0])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_adaptation_views_require_available_listed_channels(views_cfg, single, deterministic):
+    config = replace(
+        views_cfg, single_channel_view_ratio=single, channel_groups={"mixed": ["ppg", "ecg"], "legacy": ["ecg"]}
+    )
+    generator = ViewGenerator(config, CHANNELS, new_channels=["ppg", "breath"])
+    samples = [
+        {"id": index, "length": 12, "tokens": {name: torch.ones(12, 1) for name in names}}
+        for index, names in enumerate((CHANNELS, ["ecg", "breath"]))
+    ]
+    views = collate_nights(samples, CHANNELS, generator, deterministic=deterministic)["views"]
+    first = views["channel_mask"][views["night"] == 0]
+    if single:
+        assert (first.sum(dim=1) == 1).all() and not first[:, 1].any()
+    else:
+        assert first.tolist() == [[True, True, False]] * (config.num_crops + 1)
+    # Only breath is eligible on the second night. It belongs to no group.
+    assert views["channel_mask"][views["night"] == 1].tolist() == [[False, False, True]] * (config.num_crops + 1)
+    if deterministic:
+        repeated = collate_nights(samples, CHANNELS, generator, deterministic=True)["views"]
+        assert all(torch.equal(value, repeated[key]) for key, value in views.items())
+
+
 def test_validation_views_follow_night_across_batches(views_cfg):
     generator = ViewGenerator(views_cfg, CHANNELS)
     night = {"id": "night-12", "length": 15, "tokens": {"ecg": torch.ones(15, 1), "ppg": torch.ones(15, 1)}}

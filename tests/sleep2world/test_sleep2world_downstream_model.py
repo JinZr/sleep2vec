@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sleep2world.checkpoints import load_adapt_init_weights
 from sleep2world.config import TokenizerConfig, load_finetune_config, load_pretrain_config
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
@@ -135,3 +136,52 @@ def test_backbone_rejects_incompatible_checkpoint(tmp_path, models, checkpoint, 
     model = Sleep2worldDownstreamModel(finetune, output_dim=5, is_seq=True)
     with pytest.raises(error, match=match):
         model.load_pretrained_backbone(path)
+
+
+@pytest.mark.parametrize(
+    ("mismatch", "error"),
+    [
+        ("channel", "heartbeat"),
+        ("backbone", "backbone"),
+        ("predictor", "predictor"),
+        ("projection", "projection"),
+        ("dropped", "heartbeat"),
+        ("unlisted", "new"),
+        ("missing", "fusion.query"),
+        ("missing_buffer", "proj_head.bn1.num_batches_tracked"),
+        ("unexpected", "extra"),
+        ("dtype", "dtype.*fusion.channel_embedding.weight"),
+        ("student_only", "ema_model"),
+    ],
+)
+def test_adaptation_requires_compatible_complete_ema(tmp_path, models, checkpoint, mismatch, error):
+    config, _ = models
+    stored = checkpoint["model_config"]
+    state = checkpoint["state_dict"]
+    if mismatch == "channel":
+        stored["channels"][0]["alias"] = "different"
+    elif mismatch == "backbone":
+        stored["backbone"]["hidden_size"] += 1
+    elif mismatch == "predictor":
+        stored["predictor"]["num_hidden_layers"] += 1
+    elif mismatch == "projection":
+        stored["projection"]["out_dim"] += 1
+    elif mismatch == "dropped":
+        config = replace(config, channels=config.channels[1:])
+    elif mismatch == "unlisted":
+        config = replace(config, channels=[*config.channels, replace(config.channels[0], name="new")])
+    elif mismatch == "missing":
+        del state["ema_model.fusion.query"]
+    elif mismatch == "missing_buffer":
+        del state["ema_model.proj_head.bn1.num_batches_tracked"]
+    elif mismatch == "unexpected":
+        state["ema_model.extra"] = torch.zeros(1)
+    elif mismatch == "dtype":
+        key = "ema_model.fusion.channel_embedding.weight"
+        state[key] = state[key].bfloat16()
+    else:
+        checkpoint["state_dict"] = {key: value for key, value in state.items() if key.startswith("model.")}
+    path = tmp_path / "base.ckpt"
+    torch.save(checkpoint, path)
+    with pytest.raises(ValueError, match=error):
+        load_adapt_init_weights(Sleep2worldPretrainModel(config), path, config, ["breath"])

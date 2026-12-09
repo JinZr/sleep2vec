@@ -124,6 +124,57 @@ def load_pretrain_init_weights(
 ) -> PretrainInitLoadResult:
     ckpt = load_checkpoint(ckpt_path, device)
     filtered_state_dict, used_prefix = extract_pretrain_init_state_dict(ckpt, prefixes=prefixes)
+    return _load_pretrain_init_state(module, ckpt_path, ckpt, filtered_state_dict, used_prefix, strict)
+
+
+def load_adapt_init_weights(module, ckpt_path, model_config, new_channels) -> PretrainInitLoadResult:
+    ckpt = load_checkpoint(ckpt_path, "cpu")
+    state, prefix = extract_pretrain_init_state_dict(ckpt, prefixes=("ema_model.",))
+    current = {channel.name: asdict(channel) for channel in model_config.channels}
+    stored_names = _checkpoint_channel_names(ckpt, list(current))
+    stored = ckpt["model_config"]
+    for field in ("backbone", "projection", "predictor"):
+        if stored.get(field) != asdict(getattr(model_config, field)):
+            raise ValueError(f"Adaptation checkpoint model_config differs in {field}.")
+    for channel in stored["channels"]:
+        name = channel["name"]
+        if name not in current:
+            raise ValueError(f"Checkpoint channel {name!r} is missing from the adaptation model.")
+        if channel != current[name]:
+            raise ValueError(f"Adaptation channel config differs for {name!r}.")
+    fresh = current.keys() - stored_names
+    if unlisted := fresh.difference(new_channels):
+        raise ValueError(f"Channels absent from the checkpoint must be in adapt.new_channels: {sorted(unlisted)}.")
+
+    target = module.state_dict()
+    for key in state.keys() & target.keys():
+        if state[key].dtype != target[key].dtype:
+            raise ValueError(
+                f"Adaptation dtype mismatch for {key}: checkpoint={state[key].dtype}, model={target[key].dtype}."
+            )
+    fresh_prefixes = tuple(f"tokenizer_mapping.{name}." for name in fresh)
+    fresh_tensors = {key for key in target if key.startswith(fresh_prefixes)}
+    # PyTorch can silently synthesize some missing buffers (e.g. BatchNorm.num_batches_tracked).
+    absent = target.keys() - state.keys()
+    # A tokenizer with no channel entry in the source metadata must start fresh.
+    undeclared = fresh_tensors & state.keys()
+    result = _load_pretrain_init_state(module, ckpt_path, ckpt, state, prefix, strict=False)
+    allowed = fresh_tensors | {f"{_CHANNEL_EMBEDDING}[{name}]" for name in fresh}
+    missing = (absent | set(result.missing_keys)) - allowed
+    unexpected = undeclared | set(result.unexpected_keys)
+    if missing or unexpected:
+        raise ValueError(
+            f"Adaptation checkpoint mismatch. Missing: {sorted(missing)}. Unexpected: {sorted(unexpected)}."
+        )
+    logging.info(
+        "Adaptation channels continued from EMA: %s; freshly initialized: %s",
+        sorted(set(new_channels) - fresh),
+        sorted(fresh),
+    )
+    return result
+
+
+def _load_pretrain_init_state(module, ckpt_path, ckpt, filtered_state_dict, used_prefix, strict):
     # Wrapped encoder keys can be missed even when the projection weights load.
     adapter_keys = _adapter_keys(filtered_state_dict)
     if adapter_keys:

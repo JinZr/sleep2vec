@@ -44,6 +44,18 @@ Checkpoint selection and early stopping maximize `val_pred_skill`. For each samp
 
 An unobserved horizon has undefined skill. If every horizon is unobserved, the monitor is NaN. When persistence has zero error, a tie scores zero and a positive prediction error scores below zero, using float32 machine epsilon for that denominator.
 
+## Adapt channels to a trained model
+
+`python -m sleep2world.adapt` uses the pretraining YAML with one additional required block, `adapt.new_channels`. List the channels whose tokenizers and fusion ID rows should train. A listed channel already in the base checkpoint continues from its EMA tokenizer and ID row. A listed channel absent from the checkpoint starts fresh. Keep every base channel and its configuration, and keep the backbone, projection, and predictor configurations identical to the base. At least one unlisted (legacy) channel must remain.
+
+Both the training and validation splits retain only nights with at least one available listed channel and one available legacy channel. The teacher encodes the legacy channels. Each student view includes an available listed channel. The frozen stage can learn only what the legacy channels already express in the teacher's latent space. The backbone, predictor, projection head, and legacy tokenizers run in eval mode, keeping their dropout disabled and BatchNorm statistics fixed.
+
+Put each listed channel in a `data.views.channel_groups` group with legacy channels that occur on the same nights. Its ID row receives a task gradient only when the channel is visible alongside another channel. A single-channel draw uses an available listed channel. If no eligible group exists on a night, group draws also fall back to singletons. In singleton-only views the loss can train the tokenizer, while the ID row has zero task gradient and can still move under AdamW weight decay.
+
+Supply the base checkpoint with `--pretrained-backbone-path` for a fresh run. Adaptation loads the `ema_model.` subtree and requires matching tensor dtypes. Use `--ckpt-path` to resume an adaptation run with the same listed channels. Adaptation uses `log-adapt/<run_name>/checkpoints` and the `sleep2world-adapt` W&B project. Supported strategies are `ddp` and `none` (auto). Use FP32 (`32`, `32-true`) or native mixed precision (`bf16`, `bf16-mixed`, `16-mixed`) to preserve FP32 weight storage. See `python -m sleep2world.adapt --help` for the shared runtime flags.
+
+For joint training, use ordinary `sleep2world.pretrain` with the full channel list, a pretraining YAML without the `adapt` block, and the adaptation checkpoint as `--pretrained-backbone-path`. This initializes the student from the adapted EMA weights. The same checkpoint can initialize finetuning with matching model channels and backbone and a smaller deployment subset in `data.input_channels`.
+
 ## Finetune on whole nights
 
 Start with a copy of the [PPG stage-5 finetune config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml). Set exactly one of `data.finetune_data_index` (CSV) and `data.finetune_preset_path` (whole-night pickle). Set `data.input_channels` to the sensors available at deployment. Each retained night must have every requested sensor. The channel mask excludes all other sensors from fusion.
