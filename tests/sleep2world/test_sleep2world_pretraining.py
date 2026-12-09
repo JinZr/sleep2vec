@@ -485,6 +485,11 @@ def _probe_training_nights():
     return x, stages
 
 
+def _assert_rgb_image(image):
+    assert image.dtype == np.uint8
+    assert image.ndim == 3 and image.shape[2] == 3 and min(image.shape[:2]) > 0
+
+
 def test_probe_matches_ridge_and_covariance_from_saved_features():
     x, labels = _probe_training_nights()
     x = x * torch.tensor([1.25, 0.875])
@@ -514,8 +519,34 @@ def test_probe_matches_ridge_and_covariance_from_saved_features():
     for name in ("accuracy", "macro_f1", "kappa"):
         assert metrics[f"val_probe_stage3_{name}"].item() == 1.0
     assert probe.histograms.sum((2, 3)).tolist() == [[4, 4, 3], [4, 4, 3]]
-    image = probe.image(7, metrics)
-    assert image.dtype == np.uint8 and np.ptp(image) > 0
+    _assert_rgb_image(probe.image(7, metrics))
+
+
+@pytest.mark.parametrize("case", ["all_stages", "missing_and_outside", "single_bin"])
+def test_probe_renders_five_stage_planes(case):
+    centers = torch.tensor([[-2, 2], [0, 2], [2, 0], [0, -2], [-2, 0]], dtype=torch.float32)
+    offsets = torch.tensor([[-0.2, 0.1], [0.2, -0.1], [0.1, 0.2], [-0.1, -0.2]])
+    features = centers[:, None] + offsets
+    labels = torch.arange(5)[:, None].expand(5, 4).clone()
+    probe = StageProbe("stage5")
+    probe.reset("cpu", 2)
+    probe.accumulate(features, labels)
+    probe.fit()
+    if case == "missing_and_outside":
+        labels[3] = -1
+        features[4] += 1000
+    elif case == "single_bin":
+        features[2] = centers[2]
+    probe.score(features, labels)
+    if case == "missing_and_outside":
+        assert probe.confusion.sum(dim=1).tolist() == [4, 4, 4, 0, 4]
+        assert probe.histograms.sum(dim=(2, 3)).tolist() == [[4, 4, 4, 0, 0]] * 2
+    elif case == "single_bin":
+        assert probe.histograms[:, 2].sum(dim=(1, 2)).tolist() == [4, 4]
+        assert probe.histograms[:, 2].count_nonzero(dim=(1, 2)).tolist() == [1, 1]
+    else:
+        assert probe.histograms.sum(dim=(2, 3)).tolist() == [[4] * 5] * 2
+    _assert_rgb_image(probe.image(7, probe.metrics()))
 
 
 def test_probe_merged_nights_match_single_accumulator():
@@ -592,10 +623,16 @@ def test_probe_scales_preserve_whitening_metrics_and_plane_coverage(monkeypatch)
         if scale == 1:
             reference_metrics, reference_width = metrics, width
             probe.image(0, metrics)
-            assert annotations == ["LDA 2\n50.0% in range", "PCA 2\n75.0% in range"]
+            assert annotations == [
+                "Stage-separating plane (LDA)\n50.0% of tokens in range",
+                "Largest-variance plane (PCA)\n75.0% of tokens in range",
+            ]
             probe.fit()
             probe.image(0, probe.metrics())
-            assert annotations == ["LDA 2\nN/A in range", "PCA 2\nN/A in range"]
+            assert annotations == [
+                "Stage-separating plane (LDA)\nN/A of tokens in range",
+                "Largest-variance plane (PCA)\nN/A of tokens in range",
+            ]
         else:
             torch.testing.assert_close(metrics, reference_metrics)
             torch.testing.assert_close(width, reference_width)
@@ -638,7 +675,7 @@ def test_probe_scores_collapsed_features(value, jitter):
     assert probe.histograms.sum(dim=(1, 2, 3)).tolist() == [17, 17]
     assert torch.equal(probe.high, torch.ones_like(probe.high))
     assert torch.equal(probe.low, -probe.high)
-    assert np.ptp(probe.image(0, metrics)) > 0
+    _assert_rgb_image(probe.image(0, metrics))
 
 
 def test_probe_preserves_one_varying_direction_with_constant_offset():
@@ -661,7 +698,7 @@ def test_probe_preserves_one_varying_direction_with_constant_offset():
     assert probe.high[:, 1].tolist() == [1.0, 1.0]
     assert probe.low[:, 1].tolist() == [-1.0, -1.0]
     assert probe.confusion.sum().item() == labels.numel()
-    assert np.ptp(probe.image(0, metrics)) > 0
+    _assert_rgb_image(probe.image(0, metrics))
 
 
 def test_probe_effective_rank_of_isotropic_gaussian():

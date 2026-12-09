@@ -6,6 +6,15 @@ from sleep2world.common import get_probe_stage_names
 from sleep2world.distributed import is_torch_distributed_ready
 
 _BINS = 96
+_STAGE_COLORS = {
+    "W": "#f2a600",
+    "N1": "#00b894",
+    "N2": "#257de0",
+    "N3": "#008a17",
+    "REM": "#ec4647",
+    "N1N2": "#257de0",
+    "NREM": "#257de0",
+}
 # Measure variance relative to the mean squared feature coordinate before centering.
 _RELATIVE_VARIANCE_FLOOR = 1e-6
 _RELATIVE_RIDGE = 1e-4
@@ -145,39 +154,86 @@ class StageProbe:
         }
 
     def image(self, epoch, metrics):
+        from matplotlib import patheffects
         from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.colors import LinearSegmentedColormap, to_rgb
         from matplotlib.figure import Figure
+        from scipy.ndimage import gaussian_filter
 
-        fig = Figure(figsize=(2.5 * self.classes, 5.3), layout="constrained")
+        columns = self.classes + 1
+        fig = Figure(figsize=(2.5 * columns + 0.5, 5.6), layout="constrained")
         canvas = FigureCanvasAgg(fig)
-        axes = fig.subplots(2, self.classes, sharex="row", sharey="row")
+        axes = fig.subplots(2, columns, sharex="row", sharey="row")
+        ink = "#191919"
+        halo = [patheffects.withStroke(linewidth=3, foreground="white")]
+        axes[0, 0].set_title("All stages", color=ink)
         scored_tokens = self.confusion.sum().item()
-        for row, name in enumerate(("LDA", "PCA")):
+        for row, name in enumerate(("Stage-separating plane (LDA)", "Largest-variance plane (PCA)")):
             hist = self.histograms[row].cpu().numpy()
             total = hist.sum(axis=0)
-            low, high = self.low[row].tolist(), self.high[row].tolist()
+            low, high = self.low[row].cpu().numpy(), self.high[row].cpu().numpy()
             extent = (low[0], high[0], low[1], high[1])
-            for col, stage in enumerate(self.stage_names):
+            xs, ys = low[:, None] + ((high - low) / _BINS)[:, None] * (np.arange(_BINS) + 0.5)
+            display = dict(origin="lower", extent=extent, aspect="auto", interpolation="nearest", vmin=0)
+            for ax in axes[row]:
+                ax.imshow(total, cmap="Greys", vmax=max(1, total.max() * 2.5), **display)
+                ax.tick_params(color="#bdbdbd", labelcolor="#666666", labelsize=8)
+                for spine in ax.spines.values():
+                    spine.set_color("#cccccc")
+            combined = axes[row, 0]
+            fraction = f"{total.sum() / scored_tokens:.1%}" if scored_tokens else "N/A"
+            combined.set_ylabel(f"{name}\n{fraction} of tokens in range", color=ink)
+            for col, (stage, counts) in enumerate(zip(self.stage_names, hist), start=1):
                 ax = axes[row, col]
-                display = dict(origin="lower", extent=extent, aspect="auto", interpolation="nearest", vmin=0)
-                ax.imshow(total, cmap="Greys", vmax=max(1, total.max()), alpha=0.3, **display)
-                ax.imshow(
-                    np.ma.masked_equal(hist[col], 0),
-                    cmap="Blues",
-                    vmax=max(1, hist[col].max()),
-                    **display,
-                )
+                color = _STAGE_COLORS[stage]
                 if row == 0:
-                    ax.set_title(stage)
-                ax.set_xlabel(f"{name} 1")
-                if col == 0:
-                    fraction = f"{total.sum() / scored_tokens:.1%}" if scored_tokens else "N/A"
-                    ax.set_ylabel(f"{name} 2\n{fraction} in range")
+                    heading = ax.set_title(stage, color=ink)
+                    ax.annotate(
+                        "■",
+                        (0, 0.5),
+                        xycoords=heading,
+                        xytext=(-4, 0),
+                        textcoords="offset points",
+                        ha="right",
+                        va="center",
+                        color=color,
+                        annotation_clip=False,
+                    )
+                mass = counts.sum()
+                if not mass:
+                    continue
+                rgb = np.array(to_rgb(color))
+                ramp = LinearSegmentedColormap.from_list(stage, [0.45 + 0.55 * rgb, rgb, 0.55 * rgb])
+                ax.imshow(np.ma.masked_equal(counts, 0), cmap=ramp, vmax=counts.max(), **display)
+
+                smooth = gaussian_filter(counts.astype(float), sigma=1.2)
+                ordered = np.sort(smooth.ravel())[::-1]
+                level = ordered[np.searchsorted(ordered.cumsum(), ordered.sum() * 0.5)]
+                if smooth.min() < level < smooth.max():
+                    combined.contour(xs, ys, smooth, levels=[level], colors=[color], linewidths=2)
+                cx = counts.sum(axis=0) @ xs / mass
+                cy = counts.sum(axis=1) @ ys / mass
+                combined.text(
+                    cx,
+                    cy,
+                    stage,
+                    ha="center",
+                    va="center",
+                    color=ink,
+                    fontsize=10,
+                    fontweight="bold",
+                    path_effects=halo,
+                )
         prefix = f"val_probe_{self.label_name}"
         title = (
             f"Macro-F1 {metrics[f'{prefix}_macro_f1']:.3f}   "
             f"Kappa {metrics[f'{prefix}_kappa']:.3f}   Accuracy {metrics[f'{prefix}_accuracy']:.3f}"
         )
-        fig.suptitle(f"Epoch {epoch}   {title}")
+        fig.suptitle(
+            f"Epoch {epoch}   {title}\n"
+            "Left: each line encloses half of that stage's validation tokens. Grey: all tokens.",
+            color=ink,
+            fontsize=11,
+        )
         canvas.draw()
         return np.asarray(canvas.buffer_rgba())[:, :, :3].copy()
