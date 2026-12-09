@@ -25,7 +25,16 @@ def render_pair_acc_heatmap(
     annotations = np.empty(mat.shape, dtype=object)
     for i, j in np.ndindex(mat.shape):
         annotations[i, j] = f"{mat[i, j]:.3f}\nn={counts[i, j]}" if counts[i, j] else "—\nn=0"
-    labels = [textwrap.fill(name.replace("+", " + "), width=28, break_long_words=False) for name in modality_names]
+    names = [name.replace("+", " + ") for name in modality_names]
+    # A cell holds three 8 pt lines; a fourth runs into the neighbouring row, so widen the wrap until three suffice.
+    wrap = 28
+    while any(len(textwrap.wrap(name, wrap, break_long_words=False)) > 3 for name in names):
+        wrap += 1
+    labels = [textwrap.fill(name, wrap, break_long_words=False) for name in names]
+    # Both label margins grow with the longest wrapped line: 8 pt Roboto Mono advances 0.067 in per character.
+    label_inches = 0.07 * max(len(line) for label in labels for line in label.split("\n"))
+    left, bottom = label_inches + 0.9, label_inches + 1.0
+    width, height = max(8.2, left + 0.65 * size + 2.1), max(8.0, bottom + 0.65 * size + 1.6)
 
     fig = render_matrix_heatmap(
         mat,
@@ -36,7 +45,7 @@ def render_pair_acc_heatmap(
         ylabel="Anchor view channels",
         cmap=_OPENAI_BLUE_CMAP.with_extremes(bad="#E8EBF2"),
         norm=PowerNorm(gamma=0.5, vmin=0.0, vmax=1.0),
-        figsize=(max(8.2, 5.0 + 0.65 * size), max(8.0, 4.5 + 0.65 * size)),
+        figsize=(width, height),
         annotation_texts=annotations,
         annotation_formatter=lambda value: f"{value:.3f}",
         annotation_fontsize=8,
@@ -44,14 +53,14 @@ def render_pair_acc_heatmap(
         colorbar_title="Accuracy",
         colorbar_fraction=0.045,
         colorbar_pad=0.02,
-        subplots_adjust={"left": 0.18, "right": 0.94, "bottom": 0.24, "top": 0.90},
+        subplots_adjust={"left": left / width, "right": 0.94, "bottom": bottom / height, "top": 0.90},
     )
     ax = fig.axes[0]
     ax.tick_params(axis="x", pad=6, labelsize=8)
     ax.tick_params(axis="y", pad=7, labelsize=8)
     ax.xaxis.labelpad = 34
     for label in ax.get_xticklabels():
-        label.set_rotation(45)
+        label.set_rotation(60)
         label.set_ha("right")
         label.set_rotation_mode("anchor")
     add_axis_title_boxes(

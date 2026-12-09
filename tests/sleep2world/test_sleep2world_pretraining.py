@@ -941,6 +941,47 @@ def test_validation_pair_heatmap_uses_ordered_actual_masks_and_counts_each_night
     assert {"0.500\nn=4", "0.000\nn=1", "—\nn=0"} <= annotations
 
 
+def test_pair_heatmap_separates_long_channel_labels_and_contains_axis_titles():
+    from matplotlib.patches import FancyBboxPatch
+    import matplotlib.pyplot as plt
+
+    full = "heartbeat+breath+eeg_original+ecg_original+eog_original+emg_original+spo2+resp_original+resp_nasal_original"
+    names = [
+        "breath",
+        "ecg_original",
+        "eeg_original",
+        "eeg_original+eog_original+emg_original",
+        "emg_original",
+        "eog_original",
+        "heartbeat",
+        "heartbeat+breath+ecg_original+spo2+resp_original+resp_nasal_original",
+        full,
+        full + "+ppg",
+        "heartbeat+spo2",
+        "heartbeat+spo2+ppg",
+        "ppg",
+        "resp_nasal_original",
+        "resp_original",
+        "spo2",
+    ]
+    counts = np.ones((len(names), len(names)), dtype=int)
+    fig = pair_acc_logger.render_pair_acc_heatmap(np.eye(len(names)), counts, names)
+    try:
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        y_ticks = [label.get_window_extent(renderer) for label in fig.axes[0].get_yticklabels()]
+        assert len(y_ticks) == len(names)
+        for i, (upper, lower) in enumerate(zip(y_ticks, y_ticks[1:])):
+            assert lower.y1 <= upper.y0, f"Overlapping y labels: {names[i]} and {names[i + 1]}"
+        title_boxes = [patch for patch in fig.patches if isinstance(patch, FancyBboxPatch)]
+        assert len(title_boxes) == 2
+        for patch in title_boxes:
+            bounds = patch.get_window_extent(renderer)
+            assert fig.bbox.contains(bounds.x0, bounds.y0) and fig.bbox.contains(bounds.x1, bounds.y1)
+    finally:
+        plt.close(fig)
+
+
 @pytest.fixture
 def pretrain_checkpoint(module):
     checkpoint = {"state_dict": module.state_dict()}
