@@ -549,6 +549,21 @@ def test_probe_renders_five_stage_planes(case):
     _assert_rgb_image(probe.image(7, probe.metrics()))
 
 
+def test_probe_image_preserves_matplotlib_rcparams():
+    import matplotlib as mpl
+
+    x, labels = _probe_training_nights()
+    probe = StageProbe("stage3")
+    probe.reset("cpu", 2)
+    probe.accumulate(x, labels)
+    probe.fit()
+    probe.score(x, labels)
+    with mpl.rc_context({"font.size": 17.5, "axes.linewidth": 2.75, "xtick.direction": "in"}):
+        before = mpl.rcParams.copy()
+        probe.image(7, probe.metrics())
+        assert mpl.rcParams.copy() == before
+
+
 def test_probe_merged_nights_match_single_accumulator():
     x, labels = _probe_training_nights()
     combined, left, right = (StageProbe("stage3") for _ in range(3))
