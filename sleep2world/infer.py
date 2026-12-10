@@ -116,6 +116,15 @@ def run_inference(args):
     if args.avg_ckpts < 1:
         raise ValueError(f"--avg-ckpts must be a positive integer, got {args.avg_ckpts}.")
     config_bundle, _ = apply_finetune_config(args)
+    if args.offline_head:
+        if config_bundle.model.infill is None and config_bundle.model.forecast is None:
+            raise ValueError("--offline-head requires a config with model.infill or model.forecast.")
+        if args.avg_ckpts != 1:
+            raise ValueError("--offline-head requires --avg-ckpts 1.")
+        if args.ckpt_path in {"best", "last"} or not Path(args.ckpt_path).is_file():
+            raise ValueError("--offline-head requires --ckpt-path to be a checkpoint file.")
+        if config_bundle.model.predictor is not None and not args.pretrained_backbone_path:
+            raise ValueError("--offline-head with a predictor requires --pretrained-backbone-path.")
     if args.inference_preset_path is not None:
         args.finetune_preset_path = args.inference_preset_path
         args.finetune_data_index = None
@@ -163,7 +172,10 @@ def run_inference(args):
     model_args = copy.copy(args)
     model_args.ckpt_path = None
     model = Sleep2worldFinetuning(model_args, config_bundle)
-    if selected_ckpt_paths is not None:
+    if args.offline_head:
+        model.load_offline_head_checkpoint(ckpt_path)
+        ckpt_path = None
+    elif selected_ckpt_paths is not None:
         logging.info("Averaging checkpoints: %s", ", ".join(str(p) for p in selected_ckpt_paths))
         avg_state = average_checkpoints(
             selected_ckpt_paths,
@@ -245,6 +257,14 @@ def build_parser():
         type=str,
         required=True,
         help="Checkpoint (.ckpt) path or Lightning alias such as 'best'/'last'.",
+    )
+    parser.add_argument(
+        "--offline-head",
+        action="store_true",
+        help=(
+            "Evaluate one offline head checkpoint with an infill or forecast config. "
+            "A predictor requires --pretrained-backbone-path."
+        ),
     )
     parser.add_argument(
         "--label-name",

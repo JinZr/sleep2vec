@@ -8,7 +8,12 @@ from torch.nn import functional as F
 import yaml
 
 from sleep2world.averagings import build_model_averager
-from sleep2world.checkpoints import checkpoint_model_config, validate_downstream_checkpoint
+from sleep2world.checkpoints import (
+    checkpoint_model_config,
+    get_state_dict_from_checkpoint,
+    load_checkpoint,
+    validate_downstream_checkpoint,
+)
 from sleep2world.data.views import draw_hidden_mask
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
@@ -117,9 +122,37 @@ class Sleep2worldFinetuning(pl.LightningModule):
         super().on_load_checkpoint(checkpoint)
         if self.model_averager is not None:
             self.model_averager.on_load_checkpoint(checkpoint)
+        self._restore_event_threshold(checkpoint)
+
+    def _restore_event_threshold(self, checkpoint):
         if self.is_event_task:
             threshold = checkpoint.get(f"{self.args.label_name}_eval_threshold")
             self._event_eval_threshold = None if threshold is None else float(threshold)
+
+    def load_offline_head_checkpoint(self, path):
+        checkpoint = load_checkpoint(path, "cpu")
+        validate_downstream_checkpoint(checkpoint, self.model_config, offline_head=True)
+        state = get_state_dict_from_checkpoint(checkpoint)
+        initialized = self.state_dict()
+        predictor_prefixes = ("model.predictor.",)
+        if self.model_averager is not None:
+            predictor_prefixes += (f"{self.model_averager.state_prefix}.predictor.",)
+        predictor = {key: value for key, value in initialized.items() if key.startswith(predictor_prefixes)}
+        expected = initialized.keys() - predictor.keys()
+        missing, unexpected = sorted(expected - state.keys()), sorted(state.keys() - expected)
+        if missing or unexpected:
+            raise ValueError(
+                f"Offline checkpoint state_dict has missing keys {missing} and unexpected keys {unexpected}."
+            )
+        if self.model_config.predictor is not None:
+            for key, value in initialized.items():
+                if key.startswith("model.backbone.") and not torch.equal(value.cpu(), state[key]):
+                    raise ValueError(
+                        f"Offline encoder differs at {key}. The offline checkpoint must come from this "
+                        "pretraining checkpoint with only the output head trained."
+                    )
+        self.load_state_dict({**state, **predictor}, strict=True)
+        self._restore_event_threshold(checkpoint)
 
     def on_test_start(self):
         super().on_test_start()

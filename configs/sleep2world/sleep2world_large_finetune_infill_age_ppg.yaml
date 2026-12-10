@@ -4,12 +4,15 @@
 #   To initialize from a pretraining checkpoint, supply this config and the following paths.
 #   python -m sleep2world.finetune --config <this-file> --label-name age --results-csv-path <results.csv> --pretrained-backbone-path <pretrain.ckpt>
 #   Set exactly one of data.finetune_data_index (CSV) and data.finetune_preset_path (preset pickle).
+#   To evaluate an offline head with this config, pass --offline-head to infer with the offline checkpoint
+#   and its original --pretrained-backbone-path.
 # Fixed by contract:
 #   Age uses scalar regression and minimizes val_mae. Infill requires at least two tokens per night.
 #   Pretrained initialization checks the ordered channels and backbone, except for chunk attention settings.
 #   The predicted readout also requires a matching model.predictor. For the visible readout, remove
 #   model.predictor so the head pools the encoded visible tokens.
 # Example starting values:
+#   This example selects readout: predicted. Choose the readout for your experiment.
 #   This example requires ppg and uses head_only to train just the output head. Choose the input channels,
 #   tuning preset, training mask bounds and evaluation block length for your experiment.
 #   Training draws a mask per night. Evaluation uses complementary masks and pools across both passes.

@@ -105,7 +105,7 @@ The example selects the best checkpoint by validation accuracy. The run writes c
 
 `model.infill` gives one prediction per night for `age`, `sex`, or a custom scalar regression or binary classification task with `is_seq: false`. The encoder sees only the visible tokens from the night's available input channels. With `readout: predicted`, the predictor receives those encoder states and a mask token at each hidden position. The head reads the mean of the resulting hidden-position embeddings. With `readout: visible`, omit `model.predictor`: the head reads the mean of the visible encoder states. Both modes use the existing task head, loss and metrics. The [PPG age example](../configs/sleep2world/sleep2world_large_finetune_infill_age_ppg.yaml) uses a frozen encoder and predictor and trains only the regression head.
 
-All four fields in `model.infill` are required. Each training step draws one block mask per night. `train_hidden_ratio` supplies the lower and upper target ratios, both strictly between zero and one. `train_hidden_block_tokens` supplies the inclusive range of positive block lengths. Before drawing blocks, infill clamps the target hidden count to at least one and at most the night length minus one. A night must contain at least two tokens.
+All four fields in `model.infill` are required. Both readouts use the same sampling rule. Each training step draws one block mask per night. `train_hidden_ratio` supplies the lower and upper target ratios, both strictly between zero and one. `train_hidden_block_tokens` supplies the inclusive range of positive block lengths. Before drawing blocks, infill clamps the target hidden count to at least one and at most the night length minus one. A night must contain at least two tokens.
 
 Validation, test and inference use two deterministic passes. Number the blocks from one and use a block length of `min(eval_block_tokens, night_length // 2)`, with a shorter final block when necessary. The first pass hides the even-numbered blocks and the second hides the odd-numbered blocks. The model adds the embedding sums and token counts across both passes before applying the head once. Each token contributes exactly once, including on nights where the two masks have different sizes.
 
@@ -116,6 +116,14 @@ Choose either `model.infill` or `model.forecast` in a config. Initializing the p
 Use `python -m sleep2world.infer` with the finetuning YAML (`--config`), the downstream checkpoint (`--ckpt-path`), and the same `--label-name`. Choose the split with `--eval-split` (default `test`). To evaluate a different whole-night preset, pass `--inference-preset-path`. For checkpoint averaging, `--avg-ckpts` sets the count and `--avg-ckpt-dir` identifies the directory when needed.
 
 Inference writes metrics, predictions, and `run_manifest.json` under `<results-root>/sleep2world/<label>/<run-id>/` and appends metrics to `<results-root>/overview.csv`. The default root is `results/inference`. Each prediction row identifies one night. Stage rows store token-level predictions and per-class scores in arrays. Metadata tasks store scalar predictions. Finetuning can write the same prediction format to `log-finetune/<version>/predictions.csv` during its test step with `--export-predictions`.
+
+### Evaluate an offline head on predicted embeddings
+
+Use `--offline-head` in `sleep2world.infer` to evaluate a head trained on ordinary whole-night encoder states. Supply the infill or forecast YAML with `--config`, the same `--label-name`, and one offline finetuning checkpoint file with `--ckpt-path` (`--avg-ckpts 1`). For example, pair a head trained with the [offline PPG age config](../configs/sleep2world/sleep2world_large_finetune_age_ppg.yaml) with the [infill PPG age config](../configs/sleep2world/sleep2world_large_finetune_infill_age_ppg.yaml) to score the same regression head on predicted embeddings.
+
+For forecast and predicted infill, pass the original pretraining checkpoint with `--pretrained-backbone-path`. Its EMA predictor supplies both predictor copies when downstream EMA is enabled. The offline checkpoint supplies the head and encoder. Every live encoder tensor, including tokenizers and channel fusion, must equal its pretrained initialization. The check uses the live encoder because even frozen tensors can acquire rounding differences in their EMA copy. Infill with `readout: visible` uses the offline encoder and head directly and needs no pretraining checkpoint.
+
+Evaluation follows the selected config's usual readout and averaging settings. Forecast with `readout: all` also writes the per-lead table. Event tasks use the threshold saved with the offline head. The inference manifest records `runtime.offline_head` when the flag is used.
 
 ### Apnea–hypopnea index
 

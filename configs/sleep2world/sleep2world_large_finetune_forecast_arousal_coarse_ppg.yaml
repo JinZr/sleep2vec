@@ -5,6 +5,8 @@
 #   To initialize from pretraining, supply this file and the following paths.
 #   python -m sleep2world.finetune --config <this-file> --label-name arousal_coarse --results-csv-path <results.csv> --pretrained-backbone-path <pretrain.ckpt>
 #   Set exactly one of data.finetune_data_index (CSV) and data.finetune_preset_path (preset pickle).
+#   To evaluate an offline head with this config, pass --offline-head to infer with the offline checkpoint
+#   and its original --pretrained-backbone-path.
 # Fixed by contract:
 #   Pretrained initialization requires matching ordered model.channels and model.backbone, except for chunk
 #   attention settings. Forecasting also requires a matching model.predictor.
@@ -16,6 +18,7 @@
 #   At evaluation, the first eval_context_tokens + lead_tokens - 1 tokens have no predictions or loss. Event
 #   metrics exclude them, but the whole-night reference index includes the prefix.
 # Example starting values:
+#   This example selects readout: last. Choose the readout for your experiment.
 #   These are experiment choices, not recommendations. Every channel in data.input_channels is required. Here,
 #   nights without ppg are excluded.
 #   The head_only preset trains the output head and freezes the tokenizers, fusion, encoder and predictor.

@@ -19,7 +19,8 @@
 #   tokenizers stay frozen.
 #   Set learning rate, epochs and batch size on the command line.
 # Resulting checkpoint:
-#   The saved encoder and fusion weights can change from their pretrained initialization.
+#   If finetuning changes the live encoder or fusion weights, the checkpoint fails the --offline-head
+#   encoder check when paired with the pretrained predictor.
 #   The checkpoint stores both the live model and its exponential moving average (EMA). Validation and test use
 #   the EMA model here.
 #   After validation fits the threshold, the checkpoint stores ahi_eval_threshold. Test and inference require it.

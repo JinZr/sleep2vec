@@ -296,6 +296,10 @@ def save_inference_manifest(
         manifest["paths"]["lead_metrics_csv_path"] = str(lead_metrics_csv_path)
     if getattr(args, "forecast_context_tokens", None) is not None:
         manifest["runtime"]["forecast_context_tokens"] = args.forecast_context_tokens
+    if getattr(args, "offline_head", False):
+        manifest["runtime"]["offline_head"] = True
+        if args.pretrained_backbone_path:
+            manifest["checkpoint"]["pretrained_backbone_path"] = str(args.pretrained_backbone_path)
     _write_json_atomic(_json_safe(manifest), Path(manifest_path))
 
 

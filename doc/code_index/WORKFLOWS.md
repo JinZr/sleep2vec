@@ -176,6 +176,10 @@ Inference reuses finetune config, model, loader, metric, and prediction owners:
 `--results-root` redirects that complete artifact family without changing its
 schema.
 
+For a sleep2world head trained on whole-night encoder states, [the offline-head
+workflow](../../sleep2world/README.md#evaluate-an-offline-head-on-predicted-embeddings)
+describes how inference combines an offline checkpoint with a pretrained predictor.
+
 For `stage5`, each prediction CSV row includes `prediction_full`, the predicted
 stage for every unpadded epoch in the exported windows, including epochs with
 unknown labels. `token_lengths` gives the length of each window in `token_starts`

@@ -1,5 +1,8 @@
 from argparse import Namespace
 from contextlib import nullcontext
+import csv
+from dataclasses import asdict
+import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,9 +15,11 @@ import yaml
 
 from sleep2world.checkpoints import average_checkpoints, validate_downstream_checkpoint
 from sleep2world.common import apply_finetune_config
+from sleep2world.config import ModelConfig, ProjectionConfig
 from sleep2world.data.collate import collate_nights
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.infer import build_parser, run_inference
+from sleep2world.pretrain_model import Sleep2worldPretrainModel
 from sleep2world.results import prepare_inference_result_paths
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
@@ -1022,3 +1027,159 @@ def test_whole_night_infill_steps_train_only_head_and_score_nights(tmp_path, rea
     assert checkpoint["model_config"]["infill"]["readout"] == readout
     assert ("predictor" in checkpoint["model_config"]) == has_predictor
     assert "forecast" not in checkpoint["model_config"]
+
+
+def _offline_head_inputs(tmp_path, label, readout):
+    offline_args, offline_bundle = _module_inputs(tmp_path, label, preset="head_only")
+    forecast = readout in ("last", "all")
+    args, bundle = _module_inputs(
+        tmp_path, label, preset="head_only", forecast=forecast, infill=None if forecast else readout
+    )
+    if forecast:
+        raw = yaml.safe_load(args.config.read_text())
+        raw["model"]["forecast"].update(readout=readout, lead_tokens=2, eval_context_tokens=1)
+        args.config.write_text(yaml.safe_dump(raw))
+
+    teacher = {}
+    flags = []
+    if bundle.model.predictor is not None:
+        config = ModelConfig(
+            bundle.model.channels, bundle.model.backbone, ProjectionConfig("simclr", True, 8, 4), bundle.model.predictor
+        )
+        teacher = Sleep2worldPretrainModel(config).state_dict()
+        teacher_path = tmp_path / "pretraining.ckpt"
+        torch.save(
+            {
+                "model_config": asdict(config),
+                "state_dict": {
+                    **{f"ema_model.{k}": v for k, v in teacher.items()},
+                    **{f"model.{k}": v + 0.1 for k, v in teacher.items()},
+                },
+            },
+            teacher_path,
+        )
+        offline_args.pretrained_backbone_path = str(teacher_path)
+        flags = ["--pretrained-backbone-path", str(teacher_path)]
+    offline = Sleep2worldFinetuning(offline_args, offline_bundle)
+    with torch.no_grad():
+        offline.model.head[-1].bias.add_(0.25)
+        offline.ema_model.head[-1].bias.sub_(0.25)
+        # The EMA may round frozen encoder weights even in a head-only run.
+        offline.ema_model.backbone.fusion.query.add_(0.001)
+    if offline.is_event_task:
+        offline._event_eval_threshold = 0.73
+    checkpoint = {"state_dict": offline.state_dict()}
+    offline.on_save_checkpoint(checkpoint)
+    path = tmp_path / "offline.ckpt"
+    torch.save(checkpoint, path)
+    cli = build_parser().parse_args(
+        ["--offline-head", "--config", str(args.config), "--label-name", label, "--ckpt-path", str(path), *flags]
+    )
+    cli.device = cli.accelerator = "cpu"
+    cli.results_root = tmp_path / "results"
+    return cli, checkpoint, teacher
+
+
+@pytest.mark.parametrize(
+    ("label", "readout"), [("age", "visible"), ("age", "predicted"), ("ahi", "last"), ("arousal_coarse", "all")]
+)
+@torch.no_grad()
+def test_offline_head_scores_with_offline_encoder_and_head_and_pretrained_predictor(tmp_path, label, readout):
+    args, offline, teacher = _offline_head_inputs(tmp_path, label, readout)
+    batch = _batch(
+        [torch.tensor(46.0), torch.tensor(57.0)]
+        if label == "age"
+        else [torch.arange(t * 30).reshape(t, 30) % 2 for t in (3, 2)]
+    )
+    batch.update(tst=[2.5, 3], ahi=[2, 3], stage5=torch.full((2, 3), 2))
+
+    def direct_test(*, model, ckpt_path, dataloaders):
+        assert ckpt_path is None
+        model.eval()
+        model.on_test_start()
+        assert model._get_eval_model() is model.ema_model
+        for key, expected in offline["state_dict"].items():
+            assert torch.equal(model.state_dict()[key], expected), key
+        if readout != "visible":
+            for copy in (model.model, model._get_eval_model()):
+                for key, actual in copy.predictor.state_dict().items():
+                    assert torch.equal(actual, teacher[f"predictor.{key}"]), key
+        metrics = {}
+        with patch.object(model, "log", side_effect=lambda name, value, **kw: metrics.update({name: float(value)})):
+            model.test_step(batch, 0)
+            model.on_test_epoch_end()
+        assert math.isfinite(metrics["test_loss"])
+        if label != "age":
+            assert metrics[f"test_{label}_opt_threshold"] == 0.73
+        return [metrics]
+
+    with patch("sleep2world.infer.pl.Trainer") as trainer, patch("sleep2world.infer._build_inference_loader"):
+        trainer.return_value.test.side_effect = direct_test
+        run_inference(args)
+        trainer.return_value.test.assert_called_once()
+    manifest = json.loads(args.manifest_path.read_text())
+    assert manifest["runtime"]["offline_head"] is True
+    assert manifest["checkpoint"].get("pretrained_backbone_path") == args.pretrained_backbone_path
+    if readout == "all":
+        with Path(manifest["paths"]["lead_metrics_csv_path"]).open() as f:
+            rows = list(csv.DictReader(f))
+        assert [int(row["lead_tokens"]) for row in rows] == [1, 2]
+        assert all(float(row[f"{label}_opt_threshold"]) == 0.73 for row in rows)
+    else:
+        assert "lead_metrics_csv_path" not in manifest["paths"]
+
+
+@pytest.mark.parametrize(
+    "problem,match",
+    [
+        ("encoder", "model.backbone.fusion.query"),
+        ("missing", "model.head.1.weight"),
+        ("missing_ema", "ema_model"),
+        ("extra", "model.unexpected"),
+        ("predictor", "ema_model.predictor.mask_token"),
+        ("forecast", "offline"),
+        ("infill", "offline"),
+        ("backbone", "backbone"),
+        ("channels", "channel"),
+    ],
+)
+def test_offline_head_rejects_incompatible_checkpoint(tmp_path, problem, match):
+    args, checkpoint, _ = _offline_head_inputs(tmp_path, "stage5", "last")
+    state = checkpoint["state_dict"]
+    config = checkpoint["model_config"]
+    if problem == "encoder":
+        state["model.backbone.fusion.query"] += 0.01
+    elif problem == "missing":
+        del state["model.head.1.weight"]
+    elif problem == "missing_ema":
+        checkpoint["state_dict"] = {k: v for k, v in state.items() if not k.startswith("ema_model.")}
+    elif problem == "extra":
+        state["model.unexpected"] = torch.ones(1)
+    elif problem == "predictor":
+        state["ema_model.predictor.mask_token"] = torch.zeros(1, 1, 8)
+    elif problem == "backbone":
+        config["backbone"]["chunk_tokens"] = 1
+    elif problem == "channels":
+        config["channels"].reverse()
+    else:
+        config[problem] = {"readout": "last" if problem == "forecast" else "visible"}
+    torch.save(checkpoint, args.ckpt_path)
+    with patch("sleep2world.infer.pl.Trainer") as trainer, patch("sleep2world.infer._build_inference_loader"):
+        with pytest.raises((RuntimeError, ValueError), match=match):
+            run_inference(args)
+        trainer.return_value.test.assert_not_called()
+
+
+@pytest.mark.parametrize("readout,label", [("last", "stage5"), ("predicted", "age")])
+def test_offline_checkpoint_requires_offline_head_opt_in(tmp_path, readout, label):
+    args, offline, _ = _offline_head_inputs(tmp_path, label, readout)
+    args.offline_head = False
+
+    def restore(*, model, ckpt_path, dataloaders):
+        assert ckpt_path == args.ckpt_path
+        model.on_load_checkpoint(offline)
+
+    with patch("sleep2world.infer.pl.Trainer") as trainer, patch("sleep2world.infer._build_inference_loader"):
+        trainer.return_value.test.side_effect = restore
+        with pytest.raises(ValueError, match="differ in (forecast|infill) mode"):
+            run_inference(args)

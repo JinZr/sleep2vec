@@ -106,11 +106,17 @@ def _checkpoint_backbone(checkpoint):
     return {"chunk_attention": None, "chunk_tokens": None, **checkpoint["model_config"]["backbone"]}
 
 
-def validate_downstream_checkpoint(checkpoint, model_config) -> None:
+def validate_downstream_checkpoint(checkpoint, model_config, *, offline_head=False) -> None:
     validate_checkpoint_channels(checkpoint, model_config)
     if _checkpoint_backbone(checkpoint) != asdict(model_config.backbone):
         raise ValueError("Checkpoint and downstream config differ in model.backbone.")
     stored = checkpoint["model_config"]
+    if offline_head:
+        if "infill" in stored or "forecast" in stored:
+            raise ValueError(
+                "--offline-head requires an offline checkpoint trained without model.infill or model.forecast."
+            )
+        return
     forecast = stored.get("forecast")
     if (forecast is None) != (model_config.forecast is None):
         raise ValueError("Checkpoint and downstream config differ in forecast mode.")
