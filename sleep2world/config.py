@@ -441,12 +441,43 @@ class ForecastConfig:
 
 
 @dataclass
+class InfillConfig:
+    readout: str
+    train_hidden_ratio: list[float]
+    train_hidden_block_tokens: list[int]
+    eval_block_tokens: int
+
+    def __post_init__(self):
+        if self.readout not in ("predicted", "visible"):
+            raise ValueError("model.infill.readout must be predicted or visible.")
+        ratio = self.train_hidden_ratio
+        if (
+            not isinstance(ratio, list)
+            or len(ratio) != 2
+            or any(type(value) not in (int, float) for value in ratio)
+            or not 0 < ratio[0] <= ratio[1] < 1
+        ):
+            raise ValueError(
+                "model.infill.train_hidden_ratio must contain two ordered bounds strictly between 0 and 1."
+            )
+        block = self.train_hidden_block_tokens
+        if not isinstance(block, list) or len(block) != 2:
+            raise ValueError("model.infill.train_hidden_block_tokens must contain two positive integers.")
+        for bound in block:
+            _positive_int(bound, "model.infill.train_hidden_block_tokens[]")
+        if block[0] > block[1]:
+            raise ValueError("model.infill.train_hidden_block_tokens must have min <= max.")
+        _positive_int(self.eval_block_tokens, "model.infill.eval_block_tokens")
+
+
+@dataclass
 class FinetuneModelConfig:
     channels: list[ChannelConfig]
     backbone: BackboneConfig
     head: HeadConfig
     predictor: PredictorConfig | None = None
     forecast: ForecastConfig | None = None
+    infill: InfillConfig | None = None
 
 
 @dataclass
@@ -586,9 +617,13 @@ class FinetuneConfigBundle:
 
 def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
     root = _keys(yaml.safe_load(Path(path).read_text()), "config", ("model", "data", "finetune"), ("model_averaging",))
-    model_block = _keys(root["model"], "model", ("channels", "backbone", "head"), ("predictor", "forecast"))
-    if ("forecast" in model_block) != ("predictor" in model_block):
-        raise ValueError("model.forecast and model.predictor must be specified together.")
+    model_block = _keys(root["model"], "model", ("channels", "backbone", "head"), ("predictor", "forecast", "infill"))
+    if "infill" in model_block and "forecast" in model_block:
+        raise ValueError("model.infill and model.forecast are mutually exclusive.")
+    infill = _construct(InfillConfig, model_block["infill"], "model.infill") if "infill" in model_block else None
+    needs_predictor = "forecast" in model_block or (infill is not None and infill.readout == "predicted")
+    if needs_predictor != ("predictor" in model_block):
+        raise ValueError("model.predictor is required exactly for model.forecast or model.infill.readout=predicted.")
     head = _keys(model_block["head"], "model.head", ("name", "hidden_dim", "dropout", "temporal_agg"))
     model = FinetuneModelConfig(
         channels=_build_channels(model_block["channels"]),
@@ -601,6 +636,7 @@ def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
         forecast=(
             _construct(ForecastConfig, model_block["forecast"], "model.forecast") if "forecast" in model_block else None
         ),
+        infill=infill,
         head=HeadConfig(
             name=head["name"],
             hidden_dim=head["hidden_dim"],
@@ -621,7 +657,7 @@ def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
         data=data,
         finetune=FinetuneConfig(
             tuning=_build_finetune_tuning_config(
-                block["tuning"], FINETUNE_TUNING_GROUPS + (("predictor",) if model.forecast else ())
+                block["tuning"], FINETUNE_TUNING_GROUPS + (("predictor",) if model.predictor is not None else ())
             ),
             loss=_construct(FinetuneLossConfig, block["loss"], "finetune.loss"),
             task=None if task is None else _construct(TaskConfig, task, "finetune.task"),

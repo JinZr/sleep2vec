@@ -19,7 +19,7 @@ from sleep2world.results import prepare_inference_result_paths
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
 
-def _module_inputs(tmp_path, label, preset="full", input_channels=None, forecast=False):
+def _module_inputs(tmp_path, label, preset="full", input_channels=None, forecast=False, infill=None):
     source = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml"
     cfg = yaml.safe_load(source.read_text())
     model = cfg["model"]
@@ -33,9 +33,14 @@ def _module_inputs(tmp_path, label, preset="full", input_channels=None, forecast
         config_overrides={"max_position_embeddings": 8, "intermediate_size": 16},
     )
     model["head"]["name"] = "regression" if label == "age" else "classification"
-    if forecast:
+    if forecast or infill == "predicted":
         model["predictor"] = dict(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16)
+    if forecast:
         model["forecast"] = dict(readout="last", lead_tokens=1, train_context_tokens=[1, 3], eval_context_tokens=2)
+    if infill:
+        model["infill"] = dict(
+            readout=infill, train_hidden_ratio=[0.5, 0.75], train_hidden_block_tokens=[1, 3], eval_block_tokens=2
+        )
     cfg["data"]["input_channels"] = (
         input_channels if input_channels is not None else [ch["name"] for ch in model["channels"]]
     )
@@ -674,6 +679,26 @@ def test_averaged_inference_checks_every_checkpoint_order(tmp_path, reordered_ep
                 assert (loaded._get_eval_model().predictor.mask_token == 6).all()
 
 
+def test_averaged_predicted_infill_requires_complete_predictor(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "age", infill="predicted")
+    module = Sleep2worldFinetuning(args, bundle)
+    checkpoint = {"state_dict": module.state_dict()}
+    module.on_save_checkpoint(checkpoint)
+    del checkpoint["state_dict"]["ema_model.predictor.mask_token"]
+    for epoch in range(2):
+        path = tmp_path / f"epoch={epoch}.ckpt"
+        torch.save(checkpoint, path)
+    args = build_parser().parse_args(
+        ["--config", str(args.config), "--label-name", "age", "--ckpt-path", str(path), "--avg-ckpts", "2"]
+    )
+    args.device = args.accelerator = "cpu"
+    args.results_root = tmp_path
+    with patch("sleep2world.infer.pl.Trainer") as trainer, patch("sleep2world.infer._build_inference_loader"):
+        with pytest.raises(RuntimeError, match="ema_model.predictor.mask_token"):
+            run_inference(args)
+        trainer.return_value.test.assert_not_called()
+
+
 @pytest.mark.parametrize("weighted_resume", [False, True])
 def test_strict_resume_uses_current_yaml_class_weights(tmp_path, weighted_resume):
     args, bundle = _module_inputs(tmp_path, "stage5")
@@ -874,3 +899,126 @@ def test_single_lead_readout_keeps_the_primary_row_with_short_nights(tmp_path):
     assert row["lead_tokens"] == 1
     assert [r["n_predictions"] for r in module.prediction_rows] == [1, 0]
     assert row["loss"] > 0
+
+
+@pytest.mark.parametrize("readout", ["visible", "predicted"])
+def test_infill_complementary_passes_pool_every_token_once(tmp_path, readout):
+    args, bundle = _module_inputs(tmp_path, "age", infill=readout)
+    bundle.model.backbone.chunk_tokens = 2
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    model = module.model
+    lengths = [2, 3, 5, 7]
+    available = torch.tensor([[True, False], [True, True], [False, True], [True, True]])
+    batch = {"length": torch.tensor(lengths), "available_channel_mask": available}
+    seen = []
+
+    def encode(masked_batch):
+        views = masked_batch["views"]
+        assert torch.equal(views["channel_mask"], available)
+        assert views["chunk_tokens"].tolist() == [2] * len(lengths)
+        assert views["night"].tolist() == [0, 1, 2, 3]
+        seen.append([row[:n].tolist() for row, n in zip(views["visible_pos"], views["visible_len"])])
+        return views["visible_pos"].float().square().unsqueeze(-1)
+
+    def predict(hidden, visible_pos, visible_len, target_pos, target_len):
+        for n, vis, row, count in zip(lengths, seen[-1], target_pos, target_len):
+            assert row[:count].tolist() == sorted(set(range(n)) - set(vis))
+        return target_pos.float().square().unsqueeze(-1)
+
+    model.head = torch.nn.Identity()
+    predictor = (
+        patch.object(model.predictor, "forward", side_effect=predict) if readout == "predicted" else nullcontext()
+    )
+    with patch.object(model.backbone, "encode_views", side_effect=encode), predictor:
+        logits = module._infill_logits(batch, "val", model)
+    assert seen == [
+        [[0], [0, 2], [0, 1, 4], [0, 1, 4, 5]],
+        [[1], [1], [2, 3], [2, 3, 6]],
+    ]
+    expected = torch.tensor([sum(i**2 for i in range(n)) / n for n in lengths])
+    torch.testing.assert_close(logits[:, 0], expected)
+
+
+@pytest.mark.parametrize(("length", "ratio"), [(2, 0.1), (3, 0.1), (2, 0.25)])
+def test_infill_training_hides_and_retains_tokens_at_small_ratios(tmp_path, length, ratio):
+    masks = []
+    for readout in ("visible", "predicted"):
+        args, bundle = _module_inputs(tmp_path, "age", infill=readout)
+        bundle.model.infill.train_hidden_ratio = [ratio, ratio]
+        module = Sleep2worldFinetuning(args, bundle)
+        batch = {"length": torch.tensor([length])}
+        with (
+            torch.random.fork_rng(devices=[]),
+            patch.object(module.model, "forward", return_value=(torch.ones(1, 8), torch.ones(1))) as forward,
+        ):
+            torch.manual_seed(70)
+            module._infill_logits(batch, "train", module.model)
+        (mask,) = forward.call_args.kwargs["hidden_masks"]
+        assert 1 <= mask.sum() < length
+        masks.append(mask)
+    assert torch.equal(*masks)
+
+
+@pytest.mark.parametrize("stage", ["train", "val", "test"])
+def test_infill_rejects_single_token_night_with_path(tmp_path, stage):
+    args, bundle = _module_inputs(tmp_path, "age", infill="predicted")
+    module = Sleep2worldFinetuning(args, bundle)
+    with pytest.raises(ValueError, match=r"short-night\.npz"):
+        module._infill_logits(
+            {"length": torch.tensor([3, 1]), "path": ["a.npz", "short-night.npz"]}, stage, module.model
+        )
+
+
+@torch.no_grad()
+def test_infill_predictions_only_depend_on_visible_signals(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "age", infill="predicted")
+    model = Sleep2worldFinetuning(args, bundle).model.eval()
+    batch = _batch([torch.tensor(40), torch.tensor(65)])
+    masks = [torch.tensor([True, False, True]), torch.tensor([False, True])]
+    pooled, count = model(batch, hidden_masks=masks)
+    assert count.tolist() == [2, 1]
+    for signal in batch["tokens"].values():
+        signal[torch.cat(masks)] += 50
+    assert torch.equal(model(batch, hidden_masks=masks)[0], pooled)
+    for signal in batch["tokens"].values():
+        signal[1] += 50
+    changed, _ = model(batch, hidden_masks=masks)
+    assert not torch.equal(changed[0], pooled[0]) and torch.equal(changed[1], pooled[1])
+
+
+@pytest.mark.parametrize("readout", ["visible", "predicted"])
+@pytest.mark.parametrize("label", ["age", "sex"])
+def test_whole_night_infill_steps_train_only_head_and_score_nights(tmp_path, readout, label):
+    args, bundle = _module_inputs(tmp_path, label, preset="head_only", infill=readout)
+    module = Sleep2worldFinetuning(args, bundle)
+    batch = _batch([torch.tensor(40.0), torch.tensor(52.0)] if label == "age" else [torch.tensor(0), torch.tensor(1)])
+    has_predictor = any(name.startswith("predictor.") for name, _ in module.model.named_parameters())
+    assert has_predictor == (readout == "predicted")
+    module.eval()
+    module.train()
+    if has_predictor:
+        assert not module.model.predictor.training
+    metrics = {}
+    with patch.object(module, "log", side_effect=lambda key, val, **kw: metrics.update({key: val})):
+        loss = module.training_step(batch, 0)
+        assert loss.isfinite()
+        loss.backward()
+        assert {name for name, p in module.model.named_parameters() if p.grad is not None} == {
+            name for name, _ in module.model.named_parameters() if name.startswith("head.")
+        }
+        module.on_train_epoch_end()
+        module.eval()
+        with torch.no_grad():
+            module.validation_step(batch, 0)
+            module.on_validation_epoch_end()
+            module.test_step(batch, 0)
+            module.on_test_epoch_end()
+    for stage in ("val", "test"):
+        assert math.isfinite(metrics[f"{stage}_loss"])
+        key = "mae" if label == "age" else "episode_accuracy"
+        assert math.isfinite(metrics[f"{stage}_{key}"])
+    checkpoint = {}
+    module.on_save_checkpoint(checkpoint)
+    assert checkpoint["model_config"]["infill"]["readout"] == readout
+    assert ("predictor" in checkpoint["model_config"]) == has_predictor
+    assert "forecast" not in checkpoint["model_config"]

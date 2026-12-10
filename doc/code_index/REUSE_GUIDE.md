@@ -95,6 +95,7 @@ Change the narrowest owner that already handles the behavior. Reuse public facad
 
 ### Data, presets, or samplers
 
+- In sleep2world, pretraining views and whole-night infill training share the block-mask sampler in [`data/views.py`](../../sleep2world/data/views.py). Each caller sets its minimum hidden-token count.
 - Preserve `SampleIndex` plus the `DefaultDataset` batch contract across NPZ and Kaldi.
 - Preserve `payload["available_channels"]` when missing-channel support is active.
 - Use pair-first, sequential-pair, or available-channel bucket samplers according to their existing contracts.

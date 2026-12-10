@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+from torch.nn.utils.rnn import pad_sequence
 
 from sleep2world.checkpoints import load_pretrained_encoder_state_dict
 from sleep2world.config import FinetuneModelConfig
@@ -21,7 +22,7 @@ class Sleep2worldDownstreamModel(nn.Module):
         self.backbone = Sleep2worldEncoder(model_config.channels, model_config.backbone)
         self.temporal_agg = MeanAggregator()
         width = model_config.backbone.hidden_size
-        if model_config.forecast is not None:
+        if model_config.predictor is not None:
             self.predictor = LatentPredictor(
                 width,
                 model_config.predictor,
@@ -61,7 +62,36 @@ class Sleep2worldDownstreamModel(nn.Module):
         future = self.predictor(hidden, visible_pos, context_tokens, future_pos, target_len)
         return future if all_leads else future[:, -1]
 
-    def forward(self, batch, night=None, target_pos=None, context_tokens=None, *, all_leads=False):
+    def _infill_sum(self, batch, hidden_masks):
+        length = batch["length"]
+        visible = [torch.where(~mask)[0] for mask in hidden_masks]
+        visible_pos = pad_sequence(visible, batch_first=True).to(length.device)
+        count = length.new_tensor([len(row) for row in visible])
+        views = {
+            "night": torch.arange(len(length), device=length.device),
+            "is_crop": torch.zeros_like(length, dtype=torch.bool),
+            "channel_mask": batch["available_channel_mask"],
+            "visible_pos": visible_pos,
+            "visible_len": count,
+        }
+        if self.model_config.backbone.chunk_tokens is not None:
+            views["chunk_tokens"] = torch.full_like(length, self.model_config.backbone.chunk_tokens)
+        embeddings = self.backbone.encode_views({**batch, "views": views})
+        if self.model_config.infill.readout == "predicted":
+            target_pos = pad_sequence([torch.where(mask)[0] for mask in hidden_masks], batch_first=True).to(
+                length.device
+            )
+            target_len = length - count
+            embeddings = self.predictor(embeddings, visible_pos, count, target_pos, target_len)
+            count = target_len
+        valid = torch.arange(embeddings.size(1), device=length.device) < count[:, None]
+        return embeddings.masked_fill(~valid.unsqueeze(-1), 0).sum(dim=1), count
+
+    def forward(self, batch, night=None, target_pos=None, context_tokens=None, *, all_leads=False, hidden_masks=None):
+        if self.model_config.infill is not None:
+            if hidden_masks is None:
+                raise ValueError("Infill requires one hidden mask per night.")
+            return self._infill_sum(batch, hidden_masks)
         if self.model_config.forecast is not None:
             if night is None or target_pos is None or context_tokens is None:
                 raise ValueError("Forecast logits require night, target_pos and context_tokens.")
@@ -73,7 +103,7 @@ class Sleep2worldDownstreamModel(nn.Module):
 
     def load_pretrained_backbone(self, ckpt_path):
         state = load_pretrained_encoder_state_dict(ckpt_path, self.model_config)
-        if self.model_config.forecast is not None:
+        if self.model_config.predictor is not None:
             predictor = {
                 key.removeprefix("predictor."): value for key, value in state.items() if key.startswith("predictor.")
             }

@@ -315,6 +315,8 @@ def apply_finetune_config(args):
     args.test_dataset_names = data.test_dataset_names
     args.finetune_tuning = bundle.finetune.tuning
     apply_task_flags(args, bundle.finetune.task)
+    if bundle.model.infill is not None and args.is_seq:
+        raise ValueError(f"model.infill requires a whole-night label (is_seq=false), got {args.label_name!r}.")
     task_type = "classification" if args.is_classification else "regression"
     if bundle.model.head.name != task_type:
         raise ValueError(f"model.head.name must be {task_type!r} for label {args.label_name!r}.")

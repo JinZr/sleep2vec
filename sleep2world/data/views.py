@@ -8,6 +8,21 @@ def _randint(low, high, generator):
     return torch.randint(low, high + 1, (), generator=generator).item()
 
 
+def draw_hidden_mask(length, ratio_bounds, block_tokens, generator, *, min_hidden):
+    low, high = ratio_bounds
+    ratio = low + (high - low) * torch.rand((), generator=generator).item()
+    target_count = min(max(min_hidden, round(ratio * length)), length - 1)
+    hidden = torch.zeros(length, dtype=torch.bool)
+    count = 0
+    while count < target_count:
+        # Cap the block so that even a disjoint draw leaves one visible token.
+        width = min(_randint(*block_tokens, generator), length - count - 1)
+        start = _randint(0, length - width, generator)
+        hidden[start : start + width] = True
+        count = hidden.sum().item()
+    return hidden
+
+
 class ViewGenerator:
     def __init__(self, views_cfg: ViewsConfig, channel_names, *, new_channels=None):
         self.cfg = views_cfg
@@ -17,20 +32,6 @@ class ViewGenerator:
         self.new_channel_mask = (
             None if new_channels is None else torch.tensor([name in new_channels for name in channel_names])
         )
-
-    def _hidden_mask(self, length, ratio_bounds, generator):
-        low, high = ratio_bounds
-        ratio = low + (high - low) * torch.rand((), generator=generator).item()
-        target_count = min(round(ratio * length), length - 1)
-        hidden = torch.zeros(length, dtype=torch.bool)
-        count = 0
-        while count < target_count:
-            # Cap the block so that even a disjoint draw leaves one visible token.
-            width = min(_randint(*self.cfg.hidden_block_tokens, generator), length - count - 1)
-            start = _randint(0, length - width, generator)
-            hidden[start : start + width] = True
-            count = hidden.sum().item()
-        return hidden
 
     def generate(self, length, available_channel_mask, generators):
         cfg = self.cfg
@@ -64,7 +65,7 @@ class ViewGenerator:
                     channels[present[_randint(0, len(present) - 1, generator)]] = True
                 else:
                     channels = groups[_randint(0, len(groups) - 1, generator)]
-                hidden = self._hidden_mask(end - start, ratio_bounds, generator)
+                hidden = draw_hidden_mask(end - start, ratio_bounds, cfg.hidden_block_tokens, generator, min_hidden=0)
                 hidden_pos = torch.where(hidden)[0] + start
                 future_pos = torch.arange(end, min(end + horizon, n))
                 visible_positions.append(torch.where(~hidden)[0] + start)

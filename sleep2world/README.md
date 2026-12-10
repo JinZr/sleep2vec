@@ -101,6 +101,16 @@ python -m sleep2world.finetune \
 
 The example selects the best checkpoint by validation accuracy. The run writes checkpoints and `run_manifest.json` under `log-finetune/<version>/` and logs to the `sleep2world-finetune` W&B project. By default it evaluates the selected checkpoint on the test split and appends its metrics to `--results-csv-path`. Use `--no-test-after-fit` to keep the test split out of a model-selection run.
 
+### Read masked positions for whole-night labels
+
+`model.infill` gives one prediction per night for `age`, `sex`, or a custom scalar regression or binary classification task with `is_seq: false`. The encoder sees only the visible tokens from the night's available input channels. With `readout: predicted`, the predictor receives those encoder states and a mask token at each hidden position. The head reads the mean of the resulting hidden-position embeddings. With `readout: visible`, omit `model.predictor`: the head reads the mean of the visible encoder states. Both modes use the existing task head, loss and metrics. The [PPG age example](../configs/sleep2world/sleep2world_large_finetune_infill_age_ppg.yaml) uses a frozen encoder and predictor and trains only the regression head.
+
+All four fields in `model.infill` are required. Each training step draws one block mask per night. `train_hidden_ratio` supplies the lower and upper target ratios, both strictly between zero and one. `train_hidden_block_tokens` supplies the inclusive range of positive block lengths. Before drawing blocks, infill clamps the target hidden count to at least one and at most the night length minus one. A night must contain at least two tokens.
+
+Validation, test and inference use two deterministic passes. Number the blocks from one and use a block length of `min(eval_block_tokens, night_length // 2)`, with a shorter final block when necessary. The first pass hides the even-numbered blocks and the second hides the odd-numbered blocks. The model adds the embedding sums and token counts across both passes before applying the head once. Each token contributes exactly once, including on nights where the two masks have different sizes.
+
+Choose either `model.infill` or `model.forecast` in a config. Initializing the predicted readout from pretraining loads the EMA encoder and EMA predictor and requires a matching predictor configuration. Downstream checkpoint loading checks the infill mode and readout, plus the predictor configuration when present. The training mask bounds and evaluation block length may change when loading the checkpoint.
+
 ## Inference and prediction export
 
 Use `python -m sleep2world.infer` with the finetuning YAML (`--config`), the downstream checkpoint (`--ckpt-path`), and the same `--label-name`. Choose the split with `--eval-split` (default `test`). To evaluate a different whole-night preset, pass `--inference-preset-path`. For checkpoint averaging, `--avg-ckpts` sets the count and `--avg-ckpt-dir` identifies the directory when needed.

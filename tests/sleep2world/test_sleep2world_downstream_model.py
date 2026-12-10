@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from sleep2world.checkpoints import load_adapt_init_weights, validate_downstream_checkpoint
-from sleep2world.config import ForecastConfig, TokenizerConfig, load_finetune_config, load_pretrain_config
+from sleep2world.config import ForecastConfig, InfillConfig, TokenizerConfig, load_finetune_config, load_pretrain_config
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
 
@@ -180,8 +180,20 @@ def test_forecast_windows_match_pretraining_views_and_exclude_future(models, for
     assert not torch.equal(model(batch, night[:1], targets[:1], contexts[:1]), original)
 
 
-def test_forecast_loads_ema_encoder_and_predictor_only(tmp_path, checkpoint, forecast_config):
-    model = Sleep2worldDownstreamModel(forecast_config, output_dim=5, is_seq=True)
+@pytest.mark.parametrize("infill_readout", [None, "predicted", "visible"])
+def test_pretrained_init_loads_ema_weights_for_configured_readout(
+    tmp_path, checkpoint, forecast_config, infill_readout
+):
+    config = forecast_config
+    if infill_readout is not None:
+        config = replace(
+            config,
+            forecast=None,
+            infill=InfillConfig(infill_readout, [0.25, 0.75], [1, 4], 2),
+            predictor=config.predictor if infill_readout == "predicted" else None,
+        )
+    model = Sleep2worldDownstreamModel(config, output_dim=5, is_seq=infill_readout is None)
+    assert hasattr(model, "predictor") == (infill_readout != "visible")
     head = {key: value.clone() for key, value in model.head.state_dict().items()}
     path = tmp_path / "teacher.ckpt"
     torch.save(checkpoint, path)
@@ -237,6 +249,28 @@ def test_downstream_checkpoint_matches_forecast_mode_predictor_and_lead(models, 
     with pytest.raises(ValueError, match="lead_tokens"):
         validate_downstream_checkpoint(
             checkpoint, replace(forecast_config, forecast=replace(forecast_config.forecast, lead_tokens=1))
+        )
+
+
+def test_downstream_checkpoint_matches_infill_readout_and_predictor(models):
+    pretrain, plain = models
+    infill = InfillConfig("predicted", [0.5, 0.75], [10, 40], 20)
+    predicted = replace(plain, infill=infill, predictor=pretrain.predictor)
+    visible = replace(plain, infill=replace(infill, readout="visible"))
+    checkpoint = {"model_config": asdict(predicted)}
+    other_policy = replace(infill, train_hidden_ratio=[0.1, 0.5], train_hidden_block_tokens=[1, 2], eval_block_tokens=1)
+    validate_downstream_checkpoint(checkpoint, replace(predicted, infill=other_policy))
+    with pytest.raises(ValueError, match="infill mode"):
+        validate_downstream_checkpoint(checkpoint, plain)
+    plain_checkpoint = {"model_config": asdict(plain)}
+    del plain_checkpoint["model_config"]["infill"]
+    with pytest.raises(ValueError, match="infill mode"):
+        validate_downstream_checkpoint(plain_checkpoint, predicted)
+    with pytest.raises(ValueError, match="infill.readout"):
+        validate_downstream_checkpoint(checkpoint, visible)
+    with pytest.raises(ValueError, match="model.predictor"):
+        validate_downstream_checkpoint(
+            checkpoint, replace(predicted, predictor=replace(pretrain.predictor, num_attention_heads=1))
         )
 
 

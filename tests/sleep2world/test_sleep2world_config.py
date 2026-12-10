@@ -11,6 +11,7 @@ from sleep2world.config import TaskConfig, load_adapt_config, load_finetune_conf
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
 FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
+INFILL_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_infill_age_ppg.yaml")
 
 
 @pytest.mark.parametrize("path", sorted(CONFIG_PATH.parent.glob("*.yaml")), ids=lambda path: path.name)
@@ -370,8 +371,90 @@ def test_forecast_and_predictor_are_required_together(tmp_path, key):
     del raw["model"][key]
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match="model.forecast and model.predictor"):
+    with pytest.raises(ValueError, match="model.predictor is required"):
         load_finetune_config(path)
+
+
+@pytest.mark.parametrize("label", ["age", "custom_scalar"])
+def test_infill_accepts_whole_night_labels_with_pretrained_predictor(label):
+    args = Namespace(config=INFILL_PATH, label_name=label)
+    bundle, model = apply_finetune_config(args)
+    assert args.input_channels == ["ppg"] and not args.is_seq and args.output_dim == 1
+    assert model.infill.readout == "predicted" and model.forecast is None
+    assert model.predictor == load_pretrain_config(CONFIG_PATH).model.predictor
+    assert "predictor" in bundle.finetune.tuning.groups
+    assert {name for name, group in bundle.finetune.tuning.groups.items() if group.train} == {"head"}
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("readout", "last"),
+        ("readout", None),
+        ("train_hidden_ratio", None),
+        ("train_hidden_ratio", [0.5]),
+        ("train_hidden_ratio", [0, 0.75]),
+        ("train_hidden_ratio", [0.5, 1]),
+        ("train_hidden_ratio", [0.5, 0.1]),
+        ("train_hidden_ratio", ["0.5", 0.75]),
+        ("train_hidden_block_tokens", None),
+        ("train_hidden_block_tokens", [2]),
+        ("train_hidden_block_tokens", [0, 2]),
+        ("train_hidden_block_tokens", [2, 1]),
+        ("train_hidden_block_tokens", [1, 2.5]),
+        ("eval_block_tokens", None),
+        ("eval_block_tokens", True),
+        ("eval_block_tokens", 0),
+        ("unknown", 1),
+    ],
+)
+def test_infill_requires_valid_mask_policy(tmp_path, field, invalid):
+    raw = yaml.safe_load(INFILL_PATH.read_text())
+    block = raw["model"]["infill"]
+    if invalid is None:
+        del block[field]
+    else:
+        block[field] = invalid
+    path = tmp_path / "invalid.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"model.infill.{field}"):
+        load_finetune_config(path)
+
+
+def test_infill_modes_require_exact_predictor_and_tuning_groups(tmp_path):
+    raw = yaml.safe_load(INFILL_PATH.read_text())
+    path = tmp_path / "modes.yaml"
+    raw["model"]["forecast"] = yaml.safe_load(FORECAST_PATH.read_text())["model"]["forecast"]
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        load_finetune_config(path)
+    del raw["model"]["forecast"]
+    predictor = raw["model"].pop("predictor")
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="model.predictor is required"):
+        load_finetune_config(path)
+    raw["model"]["infill"]["readout"] = "visible"
+    path.write_text(yaml.safe_dump(raw))
+    cfg = load_finetune_config(path)
+    assert cfg.model.predictor is None and "predictor" not in cfg.finetune.tuning.groups
+    raw["finetune"]["tuning"]["groups"] = {"predictor": {"train": True}}
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="Unknown key finetune.tuning.groups.predictor"):
+        load_finetune_config(path)
+    raw["model"]["predictor"] = predictor
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="model.predictor is required"):
+        load_finetune_config(path)
+
+
+@pytest.mark.parametrize("label", ["stage3", "stage4", "stage5", "ahi", "arousal_coarse"])
+def test_infill_rejects_resolved_sequence_tasks(tmp_path, label):
+    raw = yaml.safe_load(INFILL_PATH.read_text())
+    raw["finetune"].pop("task", None)
+    path = tmp_path / "infill.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="model.infill requires a whole-night label"):
+        apply_finetune_config(Namespace(config=path, label_name=label))
 
 
 @pytest.mark.parametrize(

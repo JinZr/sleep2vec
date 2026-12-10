@@ -13,6 +13,7 @@ from ..models import (
     ChannelSummary,
     FinetuneConfigSummary,
     FinetuneTaskSummary,
+    JsonValue,
     load_yaml,
     repo_relative,
     resolve_repo_path,
@@ -45,6 +46,22 @@ def _channel_summary(item: dict[str, Any]) -> ChannelSummary:
         "out_dim": tokenizer.get("out_dim"),
         "init_from": item.get("init_from"),
     }
+
+
+def _sleep2world_readout_issue(model: dict[str, JsonValue], is_seq: JsonValue) -> str | None:
+    needs_predictor = "forecast" in model
+    if "infill" in model:
+        if needs_predictor:
+            return "model.infill and model.forecast are mutually exclusive."
+        infill = model["infill"]
+        if not isinstance(infill, dict) or infill.get("readout") not in ("predicted", "visible"):
+            return "model.infill.readout must be predicted or visible."
+        if is_seq is True:
+            return "model.infill requires a whole-night task with is_seq=false."
+        needs_predictor = infill["readout"] == "predicted"
+    if needs_predictor != ("predictor" in model):
+        return "model.predictor is required exactly for model.forecast or model.infill.readout=predicted."
+    return None
 
 
 def finetune_summary_body(
@@ -116,8 +133,9 @@ def finetune_summary_body(
     blocking_issues: list[str] = []
 
     if sleep2world_finetune:
-        if ("forecast" in model) != ("predictor" in model):
-            blocking_issues.append("model.forecast and model.predictor must be specified together.")
+        readout_issue = _sleep2world_readout_issue(model, task.get("is_seq"))
+        if readout_issue:
+            blocking_issues.append(readout_issue)
         input_channels = data_block.get("input_channels")
         data_channel_names = []
         if "input_channels" not in data_block:
@@ -258,6 +276,8 @@ def finetune_summary_body(
             summary["model"]["backbone_chunk_tokens"] = backbone["chunk_tokens"]
         if "forecast" in model:
             summary["model"]["forecast"] = model["forecast"]
+        if isinstance(infill := model.get("infill"), dict):
+            summary["model"]["infill"] = infill
         if "predictor" in model:
             summary["model"]["predictor"] = model["predictor"]
     return summary

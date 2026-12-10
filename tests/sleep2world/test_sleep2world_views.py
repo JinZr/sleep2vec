@@ -93,9 +93,9 @@ def test_channel_sampling_modes_and_fixed_seed(views_cfg, single):
 
 def test_pretraining_views_match_original_seeded_draw(views_cfg):
     generator = ViewGenerator(replace(views_cfg, num_crops=1), CHANNELS)
-    views = generator.generate(
-        torch.tensor([7]), torch.ones(1, 3, dtype=torch.bool), [torch.Generator().manual_seed(93)]
-    )
+    rng = torch.Generator().manual_seed(93)
+    views = generator.generate(torch.tensor([7]), torch.ones(1, 3, dtype=torch.bool), [rng])
+    assert torch.randint(2**31, (4,), generator=rng).tolist() == [165451594, 1054437896, 1011886544, 1788211721]
     assert {key: value.tolist() for key, value in views.items()} == {
         "night": [0, 0],
         "is_crop": [False, True],

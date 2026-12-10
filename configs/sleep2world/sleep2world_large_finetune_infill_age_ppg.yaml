@@ -1,0 +1,215 @@
+# Purpose:
+#   Estimate one age per night from PPG. The head reads the mean of embeddings predicted for hidden tokens.
+# Run with:
+#   To initialize from a pretraining checkpoint, supply this config and the following paths.
+#   python -m sleep2world.finetune --config <this-file> --label-name age --results-csv-path <results.csv> --pretrained-backbone-path <pretrain.ckpt>
+#   Set exactly one of data.finetune_data_index (CSV) and data.finetune_preset_path (preset pickle).
+# Fixed by contract:
+#   Age uses scalar regression and minimizes val_mae. Infill requires at least two tokens per night.
+#   Pretrained initialization checks the ordered channels and backbone, except for chunk attention settings.
+#   The predicted readout also requires a matching model.predictor. For the visible readout, remove
+#   model.predictor so the head pools the encoded visible tokens.
+# Example starting values:
+#   This example requires ppg and uses head_only to train just the output head. Choose the input channels,
+#   tuning preset, training mask bounds and evaluation block length for your experiment.
+#   Training draws a mask per night. Evaluation uses complementary masks and pools across both passes.
+#   Set learning rate, epochs and batch size on the command line.
+# Resulting checkpoint:
+#   The checkpoint stores the infill readout and mask settings along with the live and EMA weights. With
+#   predicted readout the weights include the predictor. Validation and test use EMA weights in this example.
+model:
+  backbone:
+    name: roformer
+    hidden_size: 1024
+    num_hidden_layers: 16
+    num_attention_heads: 16
+    vocab_size: 1
+    attention_backend: sdpa
+  predictor:
+    hidden_size: 384
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    intermediate_size: 1536
+  infill:
+    readout: predicted
+    train_hidden_ratio: [0.5, 0.75]
+    train_hidden_block_tokens: [10, 40]
+    eval_block_tokens: 20
+  channels:
+    - name: heartbeat
+      alias: psg_heartbeat
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: breath
+      alias: psg_breath
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: eeg_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: ecg_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: eog_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: emg_original
+      input_dim: 3840
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: spo2
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: resp_original
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: resp_nasal_original
+      input_dim: 120
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: ppg
+      input_dim: 3000
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - name: actigraphy
+      input_dim: 960
+      tokenizer:
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+  head:
+    name: regression
+    hidden_dim: null
+    dropout: 0.1
+    temporal_agg:
+      name: mean
+data:
+  max_tokens: 1535
+  input_channels: [ppg]
+  finetune_data_index: null
+  finetune_preset_path: null
+  train_dataset_names: []
+  test_dataset_names: []
+finetune:
+  tuning:
+    preset: head_only
+  loss:
+    class_weights: null
+    pos_weight: null
+  task:
+    type: regression
+    output_dim: 1
+    is_seq: false
+    monitor: val_mae
+    monitor_mod: min
+model_averaging:
+  name: ema
+  params:
+    enabled: true
+    base_momentum: 0.996
+    final_momentum: 1.0
+    use_for_eval: true

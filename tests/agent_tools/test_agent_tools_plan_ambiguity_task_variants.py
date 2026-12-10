@@ -337,7 +337,45 @@ def test_sleep2world_forecast_consultation_and_runtime_options(tmp_path: Path):
     write_yaml(tmp_path / "config.yaml", config)
     _, summary, report = plans.evaluate_recipe(recipe)
     assert report.blocking_issues()
-    assert "model.forecast and model.predictor must be specified together." in summary["blocking_issues"]
+    assert any("model.predictor is required" in issue for issue in summary["blocking_issues"])
+
+
+@pytest.mark.parametrize("readout", ["predicted", "visible"])
+def test_sleep2world_infill_summary_requires_the_matching_predictor(tmp_path: Path, readout: str):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    payload = yaml.safe_load(recipe.read_text())
+    payload["inputs"]["label_name"] = "age"
+    payload["evaluation_policy"].update(selection_metric="val_mae", selection_mode="min")
+    write_yaml(recipe, payload)
+    example = REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_infill_age_ppg.yaml"
+    config = yaml.safe_load(example.read_text())
+    model = config["model"]
+    predictor = model["predictor"]
+    model["infill"]["readout"] = readout
+    config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
+    if readout == "visible":
+        del model["predictor"]
+    path = tmp_path / "config.yaml"
+    write_yaml(path, config)
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert report.exit_code == 0, report.issues
+    assert summary["model"]["infill"] == model["infill"]
+    assert summary["model"].get("predictor") == model.get("predictor")
+
+    model["forecast"] = {"readout": "last"}
+    write_yaml(path, config)
+    assert any("mutually exclusive" in issue for issue in configs.config_summary(path)["blocking_issues"])
+    del model["forecast"]
+    config["finetune"]["task"]["is_seq"] = True
+    write_yaml(path, config)
+    assert any("whole-night" in issue for issue in configs.config_summary(path)["blocking_issues"])
+    config["finetune"]["task"]["is_seq"] = False
+    if readout == "visible":
+        model["predictor"] = predictor
+    else:
+        del model["predictor"]
+    write_yaml(path, config)
+    assert any("model.predictor is required" in issue for issue in configs.config_summary(path)["blocking_issues"])
 
 
 def test_sleep2world_consults_sensor_subset_and_detects_config_conflict(tmp_path: Path):

@@ -114,9 +114,14 @@ def validate_downstream_checkpoint(checkpoint, model_config) -> None:
     forecast = stored.get("forecast")
     if (forecast is None) != (model_config.forecast is None):
         raise ValueError("Checkpoint and downstream config differ in forecast mode.")
+    infill = stored.get("infill")
+    if (infill is None) != (model_config.infill is None):
+        raise ValueError("Checkpoint and downstream config differ in infill mode.")
+    if infill is not None and infill["readout"] != model_config.infill.readout:
+        raise ValueError("Checkpoint and downstream config differ in model.infill.readout.")
+    if model_config.predictor is not None and stored.get("predictor") != asdict(model_config.predictor):
+        raise ValueError("Checkpoint and downstream config differ in model.predictor.")
     if forecast is not None:
-        if stored.get("predictor") != asdict(model_config.predictor):
-            raise ValueError("Checkpoint and downstream config differ in model.predictor.")
         if forecast["lead_tokens"] != model_config.forecast.lead_tokens:
             raise ValueError("Checkpoint and downstream config differ in model.forecast.lead_tokens.")
         if forecast.get("readout") != model_config.forecast.readout:
@@ -132,7 +137,7 @@ def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> d
     training_attention = stored["backbone"]["chunk_attention"]
     for config in (stored, expected):
         del config["backbone"]["chunk_attention"], config["backbone"]["chunk_tokens"]
-    fields = ("channels", "backbone") if model_config.forecast is None else ("channels", "backbone", "predictor")
+    fields = ("channels", "backbone") if model_config.predictor is None else ("channels", "backbone", "predictor")
     differing = [field for field in fields if stored.get(field) != expected[field]]
     if differing:
         raise ValueError(f"Pretraining checkpoint model_config differs in: {', '.join(differing)}.")
@@ -145,7 +150,7 @@ def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> d
                 chunk_tokens,
                 bounds,
             )
-    excluded = ("proj_head.", "predictor.") if model_config.forecast is None else ("proj_head.",)
+    excluded = ("proj_head.", "predictor.") if model_config.predictor is None else ("proj_head.",)
     return {name: value for name, value in state.items() if not name.startswith(excluded)}
 
 

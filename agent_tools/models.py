@@ -161,6 +161,7 @@ class NamedComponentSummary(TypedDict):
 class FinetuneModelSummary(TypedDict):
     predictor: NotRequired[dict[str, JsonValue]]
     forecast: NotRequired[dict[str, JsonValue]]
+    infill: NotRequired[dict[str, JsonValue]]
     backbone: JsonValue
     hidden_size: JsonValue
     backbone_depth: JsonValue

@@ -9,6 +9,7 @@ import yaml
 
 from sleep2world.averagings import build_model_averager
 from sleep2world.checkpoints import checkpoint_model_config, validate_downstream_checkpoint
+from sleep2world.data.views import draw_hidden_mask
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.metrics.ahi import AHI_FINE_THRESHOLD_GRID, compute_ahi_event_metrics
@@ -97,8 +98,9 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def on_save_checkpoint(self, checkpoint):
         super().on_save_checkpoint(checkpoint)
         checkpoint["model_config"] = checkpoint_model_config(self.model_config)
-        if self.model_config.forecast is None:
-            del checkpoint["model_config"]["forecast"], checkpoint["model_config"]["predictor"]
+        for key in ("forecast", "infill", "predictor"):
+            if checkpoint["model_config"][key] is None:
+                del checkpoint["model_config"][key]
         checkpoint["model_config_yaml"] = yaml.safe_dump(checkpoint["model_config"], sort_keys=True)
         checkpoint["finetune_config"] = asdict(self.finetune_config)
         checkpoint["finetune_config_yaml"] = yaml.safe_dump(checkpoint["finetune_config"], sort_keys=True)
@@ -262,7 +264,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
             for module in self.model.backbone.children():
                 if not any(p.requires_grad for p in module.parameters()):
                     module.eval()
-            if self.model_config.forecast is not None and not self.tuning_config.trains("predictor"):
+            if self.model_config.predictor is not None and not self.tuning_config.trains("predictor"):
                 self.model.predictor.eval()
         return self
 
@@ -308,13 +310,34 @@ class Sleep2worldFinetuning(pl.LightningModule):
         logits[night, target] = scores
         return logits, selected
 
+    def _infill_logits(self, batch, stage, model):
+        cfg = self.model_config.infill
+        lengths = batch["length"].tolist()
+        for i, length in enumerate(lengths):
+            if length == 1:
+                raise ValueError(f"Infill requires at least two tokens for {batch['path'][i]}.")
+        if stage == "train":
+            masks = [
+                draw_hidden_mask(n, cfg.train_hidden_ratio, cfg.train_hidden_block_tokens, None, min_hidden=1)
+                for n in lengths
+            ]
+            total, count = model(batch, hidden_masks=masks)
+        else:
+            masks = [(torch.arange(n) // min(cfg.eval_block_tokens, n // 2) % 2).bool() for n in lengths]
+            total, count = model(batch, hidden_masks=masks)
+            other_total, other_count = model(batch, hidden_masks=[~mask for mask in masks])
+            total, count = total + other_total, count + other_count
+        return model.head(total / count[:, None])
+
     def _shared_step(self, batch, stage: str, model=None):
         model = self.model if model is None else model
         labels = batch["labels"]
         outputs = self._stage_outputs[stage]
         predicted_mask = None
         cfg = self.model_config.forecast
-        if cfg is None:
+        if self.model_config.infill is not None:
+            logits = self._infill_logits(batch, stage, model)
+        elif cfg is None:
             logits = model(batch)
         elif cfg.readout == "all" and stage != "val":
             scores, night, target, predicted_mask = self._forecast_windows(batch, stage, model, all_leads=True)
