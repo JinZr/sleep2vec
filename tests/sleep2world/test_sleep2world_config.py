@@ -336,6 +336,19 @@ def test_forecast_example_uses_pretrain_predictor_and_eeg():
     assert {name for name, group in bundle.finetune.tuning.groups.items() if group.train} == {"head"}
 
 
+def test_ahi_forecast_example_uses_pretrain_predictor_and_ppg():
+    args = Namespace(
+        config=FORECAST_PATH.with_name("sleep2world_large_finetune_forecast_ahi_ppg.yaml"), label_name="ahi"
+    )
+    bundle, model = apply_finetune_config(args)
+    assert model.predictor == load_pretrain_config(CONFIG_PATH).model.predictor
+    assert args.input_channels == ["ppg"] and args.output_dim == 30
+    assert model.forecast.train_context_tokens == [60, 240]
+    assert args.forecast_context_tokens == 60 and model.forecast.lead_tokens == 4
+    assert args.monitor == "val_ahi_event_f1" and args.monitor_mod == "max"
+    assert {name for name, group in bundle.finetune.tuning.groups.items() if group.train} == {"head"}
+
+
 @pytest.mark.parametrize("key", ["forecast", "predictor"])
 def test_forecast_and_predictor_are_required_together(tmp_path, key):
     raw = yaml.safe_load(FORECAST_PATH.read_text())
@@ -368,9 +381,9 @@ def test_forecast_bounds_and_required_keys(tmp_path, key, value):
         load_finetune_config(path)
 
 
-@pytest.mark.parametrize("label", ["ahi", "age", "sex"])
-def test_forecast_requires_a_staging_label(label):
-    with pytest.raises(ValueError, match="only supports stage3, stage4 and stage5"):
+@pytest.mark.parametrize("label", ["age", "sex", "custom"])
+def test_forecast_rejects_unsupported_labels(label):
+    with pytest.raises(ValueError, match="only supports stage3, stage4, stage5 and ahi"):
         apply_finetune_config(Namespace(config=FORECAST_PATH, label_name=label))
 
 
@@ -448,4 +461,17 @@ def test_ahi_config_binds_built_in_event_task(tmp_path):
     raw["finetune"]["task"]["monitor"] = "val_accuracy"
     args.config.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="val_ahi_pearson"):
+        apply_finetune_config(args)
+
+
+def test_ahi_event_f1_monitor_requires_max(tmp_path):
+    raw = yaml.safe_load(FINETUNE_PATH.with_name("sleep2world_large_finetune_ahi_ppg.yaml").read_text())
+    raw["finetune"]["task"]["monitor"] = "val_ahi_event_f1"
+    args = Namespace(config=tmp_path / "ahi.yaml", label_name="ahi")
+    args.config.write_text(yaml.safe_dump(raw))
+    apply_finetune_config(args)
+    assert args.monitor == "val_ahi_event_f1" and args.monitor_mod == "max"
+    raw["finetune"]["task"]["monitor_mod"] = "min"
+    args.config.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="monitor_mod must be 'max'"):
         apply_finetune_config(args)

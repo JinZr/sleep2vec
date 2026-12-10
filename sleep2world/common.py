@@ -201,7 +201,10 @@ def _validate_builtin_task_cfg(label_name: str, task_cfg: TaskConfig, spec: dict
                 f"finetune.task.monitor is '{task_cfg.monitor}' and --label-name is '{label_name}'."
             )
         return
-    if task_cfg.monitor != spec["monitor"]:
+    if label_name == "ahi":
+        if task_cfg.monitor not in (spec["monitor"], "val_ahi_event_f1"):
+            raise ValueError("finetune.task.monitor must be 'val_ahi_pearson' or 'val_ahi_event_f1' for 'ahi'.")
+    elif task_cfg.monitor != spec["monitor"]:
         raise ValueError(f"finetune.task.monitor must be '{spec['monitor']}' when --label-name is '{label_name}'.")
     if task_cfg.monitor_mod != spec["monitor_mod"]:
         raise ValueError(
@@ -279,8 +282,8 @@ def apply_finetune_config(args):
     context = getattr(args, "forecast_context_tokens", None)
     forecast_fields = ("forecast_context_tokens", "forecast_train_targets", "forecast_window_batch_size")
     if bundle.model.forecast is not None:
-        if get_task_stage_names(args.label_name) is None:
-            raise ValueError(f"model.forecast only supports stage3, stage4 and stage5, got {args.label_name!r}.")
+        if args.label_name not in ("stage3", "stage4", "stage5", "ahi"):
+            raise ValueError(f"model.forecast only supports stage3, stage4, stage5 and ahi, got {args.label_name!r}.")
         args.forecast_context_tokens = bundle.model.forecast.eval_context_tokens if context is None else context
         for field in forecast_fields:
             if hasattr(args, field) and getattr(args, field) < 1:

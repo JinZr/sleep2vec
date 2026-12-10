@@ -113,8 +113,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def _get_eval_model(self):
         return self.model_averager.eval_model() if self.model_averager is not None else self.model
 
-    def _ahi_step(self, batch, logits, stage):
-        labels = batch["labels"]
+    def _ahi_step(self, batch, logits, labels, stage):
         valid = labels != -1
         count = int(valid.sum())
         if count == 0:
@@ -234,7 +233,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
         min_context = cfg.train_context_tokens[0] if stage == "train" else self.args.forecast_context_tokens
         selected = (positions >= min_context + cfg.lead_tokens - 1) & (positions < batch["length"][:, None])
         if stage == "train":
-            selected &= labels != -1
+            scored = labels != -1
+            selected &= scored.any(dim=-1) if self.args.label_name == "ahi" else scored
             for row in selected:
                 candidates = torch.where(row)[0]
                 if len(candidates) > self.args.forecast_train_targets:
@@ -253,7 +253,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
             window = slice(start, start + window_batch_size)
             chunks.append(model(batch, night[window], target[window], contexts[window]))
         scores = torch.cat(chunks) if chunks else labels.new_empty((0, self.args.output_dim), dtype=torch.float32)
-        logits = scores.new_zeros((*labels.shape, self.args.output_dim))
+        logits = scores.new_zeros((*selected.shape, self.args.output_dim))
         logits[night, target] = scores
         return logits, selected
 
@@ -265,9 +265,10 @@ class Sleep2worldFinetuning(pl.LightningModule):
             logits = model(batch)
         else:
             logits, predicted_mask = self._forecast_logits(batch, stage, model)
-            labels = labels.masked_fill(~predicted_mask, -1)
+            mask = predicted_mask.unsqueeze(-1) if self.args.label_name == "ahi" else predicted_mask
+            labels = labels.masked_fill(~mask, -1)
         if self.args.label_name == "ahi":
-            return self._ahi_step(batch, logits, stage)
+            return self._ahi_step(batch, logits, labels, stage)
         if stage == "test" and prediction_export_enabled(self.args):
             self._prediction_records.extend(
                 extract_prediction_records(self.args, batch, logits, labels, predicted_mask)

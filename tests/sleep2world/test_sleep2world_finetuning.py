@@ -131,8 +131,9 @@ def test_stage_loss_ignores_missing_and_padded_labels(tmp_path):
 
 
 @pytest.mark.parametrize("preset", ["head_only", "full"])
-def test_forecast_predictor_tuning(tmp_path, preset):
-    args, bundle = _module_inputs(tmp_path, "stage5", preset, forecast=True)
+@pytest.mark.parametrize("label", ["stage5", "ahi"])
+def test_forecast_predictor_tuning(tmp_path, preset, label):
+    args, bundle = _module_inputs(tmp_path, label, preset, forecast=True)
     module = Sleep2worldFinetuning(args, bundle)
     module.trainer = SimpleNamespace(estimated_stepping_batches=10)
     optimizer = module.configure_optimizers()[0][0]
@@ -140,10 +141,16 @@ def test_forecast_predictor_tuning(tmp_path, preset):
     before = predictor.out_proj.weight.detach().clone()
     assert predictor.training == (preset == "full")
     assert all(p.requires_grad == (preset == "full") for p in predictor.parameters())
+    labels = [torch.tensor([0, 2, 4]), torch.tensor([0, 3])]
+    if label == "ahi":
+        labels = [torch.arange(length * 30).reshape(length, 30) % 2 for length in (3, 2)]
     with patch.object(module, "log"):
-        module.training_step(_batch([torch.tensor([0, 2, 4]), torch.tensor([0, 3])]), 0).backward()
+        module.training_step(_batch(labels), 0).backward()
     if preset == "full":
         assert predictor.out_proj.weight.grad.abs().sum() > 0
+    else:
+        assert module.model.head[-1].weight.grad.abs().sum() > 0
+        assert all(p.grad is None for name, p in module.model.named_parameters() if not name.startswith("head."))
     optimizer.step()
     assert torch.equal(before, predictor.out_proj.weight) == (preset == "head_only")
 
@@ -237,6 +244,110 @@ def test_empty_forecast_batch_skips_evaluation_and_rejects_training(tmp_path):
         forward.assert_not_called()
     with pytest.raises(ValueError, match="No valid labels"):
         module.training_step(batch, 0)
+
+
+def test_ahi_forecast_train_loss_and_counts_use_only_sampled_scored_seconds(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "ahi", forecast=True)
+    args.pos_weight = [2.0] * 30
+    module = Sleep2worldFinetuning(args, bundle)
+    labels = torch.arange(2 * 6 * 30).reshape(2, 6, 30) % 2
+    labels[0, 2] = -1
+    labels[1, 1:, :] = -1
+    labels[1, 3, 9] = 1
+    batch = {"labels": labels, "length": torch.tensor([6, 4])}
+    scores = torch.linspace(-2, 2, labels.numel()).reshape_as(labels)
+    with (
+        patch.object(module.model, "forward", side_effect=lambda batch, night, pos, ctx: scores[night, pos]) as forward,
+        patch.object(module, "log"),
+    ):
+        loss = module.training_step(batch, 0)
+    night, pos = (torch.cat([call.args[i] for call in forward.call_args_list]) for i in (1, 2))
+    assert night.tolist() == [0, 0, 1] and pos[-1] == 3
+    assert len(set(pos[:2].tolist())) == 2 and set(pos[:2].tolist()) <= {1, 3, 4, 5}
+    valid = labels[night, pos] != -1
+    truth = labels[night, pos][valid].bool()
+    logits = scores[night, pos][valid]
+    expected = torch.where(truth, 2 * F.softplus(-logits), F.softplus(logits)).mean()
+    torch.testing.assert_close(loss, expected)
+    predicted = logits >= 0
+    counts = [predicted & truth, predicted & ~truth, ~predicted & ~truth, ~predicted & truth]
+    assert module._ahi_train_counts == [int(mask.sum()) for mask in counts]
+
+
+def test_ahi_forecast_validation_mask_threshold_and_test_export(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "ahi", forecast=True)
+    args.ahi_val_search_thresholds = (0.5, 0.9)
+    args.inference_prediction_csv_path = "predictions.csv"
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    labels = torch.zeros(2, 5, 30)
+    labels[:, 0] = 1
+    labels[:, 2, :12] = 1
+    labels[:, 3] = -1
+    labels[0, 4, 5:17] = 1
+    labels[1, 2, -3:] = labels[1, 4] = -1
+    batch = {
+        "labels": labels,
+        "length": torch.tensor([5, 4]),
+        "path": ["one", "two"],
+        "stage5": torch.full((2, 5), 2),
+        "tst": torch.tensor([2.0, 2.0]),
+        "ahi": torch.tensor([1.5, 1.0]),
+    }
+
+    def score(batch, night, pos, context):
+        return torch.where(labels[night, pos] == 1, 0.8, 0.2).logit()
+
+    metrics = {}
+    with (
+        patch.object(module._get_eval_model(), "forward", side_effect=score) as forward,
+        patch.object(module, "log", side_effect=lambda k, v, **kw: metrics.update({k: v})),
+    ):
+        module.validation_step(batch, 0)
+        windows = torch.cat([torch.stack(call.args[1:3], dim=1) for call in forward.call_args_list])
+        assert windows.tolist() == [[0, 2], [0, 3], [0, 4], [1, 2], [1, 3]]
+        records, _, count = module._stage_outputs["val"][0]
+        for i, record in enumerate(records):
+            truth = labels[i, : batch["length"][i]]
+            valid = truth != -1
+            valid[:2] = False
+            assert record["second_valid_mask"].tolist() == valid.flatten().tolist()
+            assert record["truth"].tolist() == truth[valid].tolist()
+        assert count == 87
+        module.on_validation_epoch_end()
+    assert metrics["val_ahi_event_f1"] == 1 and metrics["val_ahi_opt_threshold"] == 0.5
+    checkpoint = {"state_dict": module.state_dict()}
+    module.on_save_checkpoint(checkpoint)
+    restored = Sleep2worldFinetuning(args, bundle).eval()
+    restored.on_load_checkpoint(checkpoint)
+    restored.load_state_dict(checkpoint["state_dict"])
+    restored.on_test_start()
+    with patch.object(restored._get_eval_model(), "forward", side_effect=score), patch.object(restored, "log"):
+        restored.test_step(batch, 0)
+        restored.on_test_epoch_end()
+    assert [row["n_predictions"] for row in restored.prediction_rows] == [60, 27]
+    assert [row["pred_ahi"] for row in restored.prediction_rows] == [1.0, 0.5]
+    assert all(
+        row["ahi_threshold"] == 0.5 and row["groundtruth"] == row["prediction"] for row in restored.prediction_rows
+    )
+
+
+def test_ahi_forecast_logits_ignore_signal_after_context(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "ahi", forecast=True)
+    bundle.model.forecast.lead_tokens = 2
+    args.forecast_context_tokens = 1
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    batch = _batch([torch.zeros(3, 30), torch.zeros(2, 30)])
+    with torch.no_grad():
+        before, mask = module._forecast_logits(batch, "val", module.model)
+        assert before.shape == (2, 3, 30) and mask.nonzero().tolist() == [[0, 2]]
+        for tokens in batch["tokens"].values():
+            tokens[1:3] = torch.randn_like(tokens[1:3])
+        after, _ = module._forecast_logits(batch, "val", module.model)
+        assert torch.equal(before[0, 2], after[0, 2])
+        for tokens in batch["tokens"].values():
+            tokens[0].neg_()
+        changed, _ = module._forecast_logits(batch, "val", module.model)
+        assert not torch.equal(before[0, 2], changed[0, 2])
 
 
 def test_weighted_validation_loss_uses_target_weights_across_batches(tmp_path):
