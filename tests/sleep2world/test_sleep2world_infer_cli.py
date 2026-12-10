@@ -65,20 +65,21 @@ def test_inference_context_override_requires_forecast_config():
         run_inference(args)
 
 
-def test_ahi_inference_rejects_checkpoint_averaging_before_trainer_setup():
+@pytest.mark.parametrize("label", ["ahi", "arousal_coarse"])
+def test_event_inference_rejects_checkpoint_averaging_before_trainer_setup(label):
     args = build_parser().parse_args(
         [
             "--config",
-            "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml",
+            f"configs/sleep2world/sleep2world_large_finetune_{label}_ppg.yaml",
             "--ckpt-path",
             "last",
             "--label-name",
-            "ahi",
+            label,
             "--avg-ckpts",
             "2",
         ]
     )
-    with pytest.raises(ValueError, match="ahi_eval_threshold.*checkpoint-specific"):
+    with pytest.raises(ValueError, match=f"{label}_eval_threshold.*checkpoint-specific"):
         run_inference(args)
 
 

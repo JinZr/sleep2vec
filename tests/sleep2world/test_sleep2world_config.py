@@ -383,7 +383,7 @@ def test_forecast_bounds_and_required_keys(tmp_path, key, value):
 
 @pytest.mark.parametrize("label", ["age", "sex", "custom"])
 def test_forecast_rejects_unsupported_labels(label):
-    with pytest.raises(ValueError, match="only supports stage3, stage4, stage5 and ahi"):
+    with pytest.raises(ValueError, match="only supports stage3, stage4, stage5, ahi and arousal_coarse"):
         apply_finetune_config(Namespace(config=FORECAST_PATH, label_name=label))
 
 
@@ -475,3 +475,29 @@ def test_ahi_event_f1_monitor_requires_max(tmp_path):
     args.config.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="monitor_mod must be 'max'"):
         apply_finetune_config(args)
+
+
+@pytest.mark.parametrize("forecast", [False, True])
+def test_coarse_arousal_examples_and_monitor(tmp_path, forecast):
+    stem = "forecast_" if forecast else ""
+    path = FINETUNE_PATH.with_name(f"sleep2world_large_finetune_{stem}arousal_coarse_ppg.yaml")
+    args = Namespace(config=path, label_name="arousal_coarse")
+    bundle, model = apply_finetune_config(args)
+    assert args.label_source_name == "arousal_coarse" and args.auxiliary_label_source_names == []
+    assert args.is_seq and args.is_classification and args.is_multilabel and args.output_dim == 30
+    assert (args.monitor, args.monitor_mod) == ("val_arousal_coarse_event_f1", "max")
+    assert args.input_channels == ["ppg"]
+    if forecast:
+        assert model.predictor == load_pretrain_config(CONFIG_PATH).model.predictor
+        assert model.forecast.train_context_tokens == [60, 240]
+        assert args.forecast_context_tokens == 60 and model.forecast.lead_tokens == 4
+        assert {key for key, group in bundle.finetune.tuning.groups.items() if group.train} == {"head"}
+    else:
+        assert model.forecast is None
+    raw = yaml.safe_load(path.read_text())
+    args.config = tmp_path / "invalid.yaml"
+    for monitor, mode in [("val_accuracy", "max"), ("val_arousal_coarse_event_f1", "min")]:
+        raw["finetune"]["task"].update(monitor=monitor, monitor_mod=mode)
+        args.config.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValueError, match="monitor"):
+            apply_finetune_config(args)

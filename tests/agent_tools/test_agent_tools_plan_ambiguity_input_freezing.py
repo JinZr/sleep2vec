@@ -258,6 +258,24 @@ def test_hparam_final_inference_rejects_ahi_checkpoint_averaging(tmp_path: Path)
     assert not (output_dir / "final_external_test.sh").exists()
 
 
+@pytest.mark.parametrize("avg_ckpts", [1, 2])
+def test_sleep2world_arousal_coarse_requires_single_checkpoint(tmp_path: Path, avg_ckpts: int):
+    checkpoint = tmp_path / "val.ckpt"
+    checkpoint.touch()
+    recipe = {
+        "variant": "sleep2world",
+        "inputs": {"label_name": "arousal_coarse", "ckpt_path": str(checkpoint)},
+        "runtime": {"avg_ckpts": avg_ckpts},
+    }
+    issues = final_test_checkpoint_issues(recipe, None, unlock_final_test=True)
+    if avg_ckpts == 1:
+        assert issues == []
+    else:
+        assert [(issue.field, issue.message) for issue in issues] == [
+            ("runtime.avg_ckpts", "arousal_coarse inference does not support checkpoint averaging.")
+        ]
+
+
 def test_hparam_final_checkpoint_must_be_a_file(tmp_path: Path):
     checkpoint_dir = tmp_path / "checkpoint-directory"
     checkpoint_dir.mkdir()

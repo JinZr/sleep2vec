@@ -10,6 +10,7 @@ import yaml
 
 from sleep2world.common import apply_finetune_config
 from sleep2world.metrics import ahi as ahi_module
+from sleep2world.metrics.arousal_coarse import build_arousal_coarse_prediction_rows, compute_arousal_coarse_metrics
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
 
@@ -193,3 +194,65 @@ def test_ahi_short_unscored_gap_does_not_create_qualifying_event():
     assert prepared.gt_segments == []
     (tp, fp, fn), _, _ = ahi_module._evaluate_prepared_ahi_record(prepared, threshold=0.5)
     assert (tp, fp, fn) == (0, 0, 0)
+
+
+def test_arousal_coarse_pools_events_and_seconds_and_uses_full_night_indices():
+    truth = np.zeros((3, 30), dtype=np.uint8)
+    truth[0, 4] = truth[0, 6:9] = truth[0, 18:21] = truth[1, :3] = 1
+    score = np.full((3, 30), 0.1, dtype=np.float32)
+    # One prediction covers two GT events (one match); the 1 s gap before the next prediction stays open.
+    score[0, 3:9] = score[0, 10:13] = score[0, 18:20] = score[1, :3] = score[2, 20:23] = 0.8
+    nights = [
+        dict(path=str(i), token_start=4, truth=truth[i], score=score[i], tst_hours=hours, true_event_count_full_night=n)
+        for i, (hours, n) in enumerate([(2, 5), (4, 4), (1.5, 100)])
+    ]
+    records = [*nights, nights[0]]  # DistributedSampler padding must not change any pooled result.
+    metrics, threshold = compute_arousal_coarse_metrics(records, threshold=0.5)
+    assert threshold == 0.5
+    assert metrics == pytest.approx(
+        {
+            "arousal_coarse_event_precision": 2 / 4,
+            "arousal_coarse_event_recall": 2 / 4,
+            "arousal_coarse_event_f1": 0.5,
+            "arousal_coarse_event_support": 4,
+            "arousal_coarse_pointwise_precision": 7 / 15,
+            "arousal_coarse_pointwise_recall": 7 / 10,
+            "arousal_coarse_pointwise_f1": 14 / 25,
+            "arousal_coarse_pointwise_auprc": 0.9 * 9 / 17 + 0.1 * 10 / 90,
+            "arousal_coarse_index_per_hour_pearson": 1,
+            "arousal_coarse_index_per_hour_mae": 1.125,
+            "arousal_coarse_index_per_hour_bias": -1.125,
+            "arousal_coarse_opt_threshold": 0.5,
+        }
+    )
+    rows = build_arousal_coarse_prediction_rows(records, threshold)
+    assert [row["path"] for row in rows] == ["0", "1", "2"]
+    row = rows[0]
+    assert row["token_start"] == 4 and row["n_predicted_seconds"] == 30
+    assert row["pred_event_count"] == 2 and row["true_event_count_full_night"] == 5
+    assert row["pred_arousal_coarse_index_per_hour"] == 1 and row["true_arousal_coarse_index_per_hour"] == 2.5
+    assert np.flatnonzero(row["prediction"]).tolist() == [3, 4, 5, 6, 7, 8, 10, 11, 12]
+
+
+def test_arousal_coarse_fits_largest_tied_threshold_and_requires_validation_events():
+    truth = np.zeros(30, dtype=np.uint8)
+    truth[5:8] = 1
+    record = dict(
+        path="night",
+        token_start=0,
+        truth=truth,
+        score=np.where(truth, 0.75, 0.5),
+        tst_hours=1.5,
+        true_event_count_full_night=1,
+    )
+    metrics, threshold = compute_arousal_coarse_metrics([record])
+    assert threshold == 0.74 and metrics["arousal_coarse_event_f1"] == 1
+    assert np.isnan(metrics["arousal_coarse_index_per_hour_mae"])
+    record["truth"] = np.zeros_like(truth)
+    with pytest.raises(ValueError, match="No ground-truth"):
+        compute_arousal_coarse_metrics([record])
+    with pytest.raises(ValueError, match="No ground-truth"):
+        compute_arousal_coarse_metrics([])
+    metrics, _ = compute_arousal_coarse_metrics([record], threshold=threshold)
+    assert all(metrics[f"arousal_coarse_event_{key}"] == 0 for key in ("precision", "recall", "f1", "support"))
+    assert np.isnan(metrics["arousal_coarse_pointwise_auprc"])

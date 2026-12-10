@@ -51,6 +51,14 @@ _BUILTIN_TASK_SPECS = {
         "label_source_name": "ahi",
         "auxiliary_label_source_names": ["stage5"],
     },
+    "arousal_coarse": {
+        "type": "classification",
+        "output_dim": 30,
+        "is_seq": True,
+        "is_multilabel": True,
+        "monitor": "val_arousal_coarse_event_f1",
+        "monitor_mod": "max",
+    },
     "sex": {
         "type": "classification",
         "output_dim": 2,
@@ -180,7 +188,7 @@ def _validate_builtin_task_cfg(label_name: str, task_cfg: TaskConfig, spec: dict
         raise ValueError(f"finetune.task.type must be '{spec['type']}' when --label-name is '{label_name}'.")
     if task_cfg.is_seq != spec["is_seq"]:
         raise ValueError(f"finetune.task.is_seq must be {spec['is_seq']} when --label-name is '{label_name}'.")
-    if task_cfg.type == "classification" and label_name != "ahi":
+    if task_cfg.type == "classification" and not spec.get("is_multilabel"):
         allowed_classification_monitors = {
             "val_accuracy": "max",
             "val_f1_macro": "max",
@@ -232,7 +240,8 @@ def apply_task_flags(args, task_cfg: TaskConfig | None = None) -> None:
         _validate_builtin_task_cfg(label, task_cfg, spec)
     elif task_cfg.is_seq:
         raise ValueError(
-            "finetune.task.is_seq is only supported for built-in sequence labels (stage3, stage4, stage5, ahi)."
+            "finetune.task.is_seq is only supported for built-in sequence labels "
+            "(stage3, stage4, stage5, ahi, arousal_coarse)."
         )
     elif task_cfg.type == "classification" and task_cfg.output_dim != 2:
         raise ValueError(
@@ -282,8 +291,10 @@ def apply_finetune_config(args):
     context = getattr(args, "forecast_context_tokens", None)
     forecast_fields = ("forecast_context_tokens", "forecast_train_targets", "forecast_window_batch_size")
     if bundle.model.forecast is not None:
-        if args.label_name not in ("stage3", "stage4", "stage5", "ahi"):
-            raise ValueError(f"model.forecast only supports stage3, stage4, stage5 and ahi, got {args.label_name!r}.")
+        if args.label_name not in ("stage3", "stage4", "stage5", "ahi", "arousal_coarse"):
+            raise ValueError(
+                f"model.forecast only supports stage3, stage4, stage5, ahi and arousal_coarse, got {args.label_name!r}."
+            )
         args.forecast_context_tokens = bundle.model.forecast.eval_context_tokens if context is None else context
         for field in forecast_fields:
             if hasattr(args, field) and getattr(args, field) < 1:

@@ -53,9 +53,9 @@ class GradScaleLoggerCallback(pl.Callback):
         )
 
 
-class _DistributedAHIProgressBar(RichProgressBar if _RICH_AVAILABLE else TQDMProgressBar):
+class _DistributedEventProgressBar(RichProgressBar if _RICH_AVAILABLE else TQDMProgressBar):
     def on_train_epoch_end(self, trainer, pl_module) -> None:
-        # AHI metrics synchronize across ranks here. Skip rank-zero-only epoch-end UI work.
+        # Event metrics synchronize across ranks here. Skip rank-zero-only epoch-end UI work.
         return None
 
 
@@ -263,8 +263,8 @@ def supervised(args, config_bundle):
             LearningRateMonitor(logging_interval="step"),
             GradScaleLoggerCallback(),
         ]
-        if args.label_name == "ahi" and _requested_world_size(args) > 1:
-            callbacks.append(_DistributedAHIProgressBar())
+        if args.is_multilabel and _requested_world_size(args) > 1:
+            callbacks.append(_DistributedEventProgressBar())
         trainer = pl.Trainer(
             devices=args.devices,
             accelerator="gpu",
@@ -475,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         required=True,
         help=(
-            "downstream label to predict (built-ins: age, sex, stage3, stage4, stage5, ahi; "
+            "downstream label to predict (built-ins: age, sex, stage3, stage4, stage5, ahi, arousal_coarse; "
             "custom labels require finetune.task in the YAML config)"
         ),
     )

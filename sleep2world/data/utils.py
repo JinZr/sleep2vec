@@ -40,3 +40,19 @@ def load_builtin_ahi_metadata(npz) -> tuple[float, float]:
     if tst_value <= 0:
         raise ValueError(f"Built-in AHI contract requires scalar 'tst' > 0, got {tst_value}.")
     return ahi_value, tst_value
+
+
+def load_arousal_coarse_targets(npz, end):
+    events = npz["arousal_coarse"]
+    if events.ndim == 2 and events.shape[1] == 1:
+        events = events[:, 0]
+    if events.ndim != 1:
+        raise ValueError(f"Expected arousal_coarse with shape [S] or [S, 1], got {events.shape}.")
+    if len(events) // 30 > end:
+        raise ValueError(f"arousal_coarse has {len(events) // 30} complete tokens but its window ends at {end}.")
+    if events.dtype.kind not in "buifc" or not ((events == 0) | (events == 1)).all():
+        raise ValueError("arousal_coarse must contain only numeric 0 and 1.")
+    tst = npz["tst"]
+    if tst.ndim != 0 or not np.isfinite(tst) or tst <= 0:
+        raise ValueError("arousal_coarse requires scalar 'tst' to be finite and > 0 hours.")
+    return default_tokenizer(torch.from_numpy(events.real.astype(np.float32, copy=False)), 30), float(tst)

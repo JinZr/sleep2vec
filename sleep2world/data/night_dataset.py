@@ -11,7 +11,7 @@ from torch.utils.data import Dataset
 
 from sleep2world.common import get_probe_stage_names, get_task_label_source_name, remap_stage_labels
 
-from .utils import default_extractor, default_tokenizer, load_builtin_ahi_metadata
+from .utils import default_extractor, default_tokenizer, load_arousal_coarse_targets, load_builtin_ahi_metadata
 
 
 @dataclass
@@ -139,6 +139,10 @@ class NightDataset(Dataset):
                 "No valid samples remain for the Built-in AHI contract. "
                 "Expected NPZ keys 'ah_event', scalar 'ahi', and scalar 'tst' for every retained sample."
             )
+        if self.label_channel == "arousal_coarse" and not records:
+            raise ValueError(
+                "No valid samples remain for arousal_coarse. Expected NPZ keys 'arousal_coarse' and scalar 'tst'."
+            )
         self.data = records
         if label_name is not None and not is_seq:
             targets = [
@@ -169,6 +173,9 @@ class NightDataset(Dataset):
             events = default_extractor(npz, "ah_event", 30, 0, record.end)
             stage5 = default_extractor(npz, "stage5", 1, 0, record.end)
             return {"labels": default_tokenizer(events, 30), "stage5": stage5.long()}
+        if self.label_channel == "arousal_coarse":
+            labels, record.metadata["tst"] = load_arousal_coarse_targets(npz, record.end)
+            return {"labels": labels}
         stages = default_extractor(npz, self.label_channel, 1, 0, record.end)
         return {"labels": remap_stage_labels(stages.long(), self.label_name)}
 
@@ -245,5 +252,7 @@ class NightDataset(Dataset):
                 sample["labels"] = self.metadata_labels[i]
             else:
                 sample.update({key: value[:length] for key, value in targets.items()})
+                if self.label_channel == "arousal_coarse":
+                    sample["tst"] = record.metadata["tst"]
             sample["metadata"] = {**record.metadata, "path": record.path}
         return sample

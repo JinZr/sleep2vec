@@ -12,7 +12,8 @@ from sleep2world.checkpoints import checkpoint_model_config, validate_downstream
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.metrics.ahi import AHI_FINE_THRESHOLD_GRID, compute_ahi_event_metrics
-from sleep2world.metrics.core import compute_downstream_metrics
+from sleep2world.metrics.arousal_coarse import build_arousal_coarse_prediction_rows, compute_arousal_coarse_metrics
+from sleep2world.metrics.core import binary_sequence_to_segments, compute_downstream_metrics
 from sleep2world.schedulers import build_warmup_cosine_scheduler, validate_finetune_scheduler_args
 from sleep2world.sleep2world_inference import (
     build_ahi_prediction_rows,
@@ -28,6 +29,23 @@ def _gather_eval_records(records):
     gathered = [None] * dist.get_world_size()
     dist.all_gather_object(gathered, records)
     return [record for rank in gathered for record in rank]
+
+
+def _arousal_coarse_record(batch, i, length, valid_seconds, probs):
+    # The scored forecast interval is a suffix of whole tokens. Keep the full raster for the index.
+    token_start = length - int(valid_seconds.sum()) // 30
+    start = token_start * 30
+    if valid_seconds[:start].any() or not valid_seconds[start:].all():
+        raise ValueError("arousal_coarse evaluation requires a contiguous suffix of complete tokens.")
+    full_truth = batch["labels"][i, :length].reshape(-1).long().cpu().numpy()
+    return {
+        "path": str(batch["path"][i]),
+        "token_start": token_start,
+        "truth": full_truth[start:],
+        "score": probs[i, token_start:length].reshape(-1).cpu().numpy(),
+        "tst_hours": float(batch["tst"][i]),
+        "true_event_count_full_night": len(binary_sequence_to_segments(full_truth)),
+    }
 
 
 class Sleep2worldFinetuning(pl.LightningModule):
@@ -53,11 +71,12 @@ class Sleep2worldFinetuning(pl.LightningModule):
         self._stage_outputs = {"train": [], "val": [], "test": []}
         self._prediction_records = []
         self.prediction_rows = []
-        if args.label_name == "ahi":
-            self._ahi_eval_threshold = None
-            self._ahi_train_counts = [0, 0, 0, 0]
+        self.is_event_task = args.label_name in ("ahi", "arousal_coarse")
+        if self.is_event_task:
+            self._event_eval_threshold = None
+            self._event_train_counts = [0, 0, 0, 0]
             self.register_buffer(
-                "_ahi_pos_weight",
+                "_event_pos_weight",
                 (
                     None
                     if args.pos_weight is None
@@ -78,8 +97,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
         checkpoint["model_config_yaml"] = yaml.safe_dump(checkpoint["model_config"], sort_keys=True)
         checkpoint["finetune_config"] = asdict(self.finetune_config)
         checkpoint["finetune_config_yaml"] = yaml.safe_dump(checkpoint["finetune_config"], sort_keys=True)
-        if self.args.label_name == "ahi" and self._ahi_eval_threshold is not None:
-            checkpoint["ahi_eval_threshold"] = self._ahi_eval_threshold
+        if self.is_event_task and self._event_eval_threshold is not None:
+            checkpoint[f"{self.args.label_name}_eval_threshold"] = self._event_eval_threshold
 
     def on_fit_start(self):
         super().on_fit_start()
@@ -91,14 +110,16 @@ class Sleep2worldFinetuning(pl.LightningModule):
         super().on_load_checkpoint(checkpoint)
         if self.model_averager is not None:
             self.model_averager.on_load_checkpoint(checkpoint)
-        if self.args.label_name == "ahi":
-            threshold = checkpoint.get("ahi_eval_threshold")
-            self._ahi_eval_threshold = None if threshold is None else float(threshold)
+        if self.is_event_task:
+            threshold = checkpoint.get(f"{self.args.label_name}_eval_threshold")
+            self._event_eval_threshold = None if threshold is None else float(threshold)
 
     def on_test_start(self):
         super().on_test_start()
-        if self.args.label_name == "ahi" and self._ahi_eval_threshold is None:
-            raise ValueError("AHI test/inference requires a validation-fitted ahi_eval_threshold in the checkpoint.")
+        if self.is_event_task and self._event_eval_threshold is None:
+            raise ValueError(
+                f"Test/inference requires a validation-fitted {self.args.label_name}_eval_threshold in the checkpoint."
+            )
 
     def on_train_start(self):
         super().on_train_start()
@@ -113,7 +134,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def _get_eval_model(self):
         return self.model_averager.eval_model() if self.model_averager is not None else self.model
 
-    def _ahi_step(self, batch, logits, labels, stage):
+    def _event_step(self, batch, logits, labels, stage):
         valid = labels != -1
         count = int(valid.sum())
         if count == 0:
@@ -121,15 +142,15 @@ class Sleep2worldFinetuning(pl.LightningModule):
                 raise ValueError("No valid labels found in the current training batch.")
             return None
         losses = F.binary_cross_entropy_with_logits(
-            logits, labels.float(), pos_weight=self._ahi_pos_weight, reduction="none"
+            logits, labels.float(), pos_weight=self._event_pos_weight, reduction="none"
         )
         loss = losses[valid].mean()
         probs = logits.detach().sigmoid().float()
         if stage == "train":
             positive = labels[valid] == 1
             predicted = probs[valid] >= 0.5
-            tp, fp, tn, fn = self._ahi_train_counts
-            self._ahi_train_counts = [
+            tp, fp, tn, fn = self._event_train_counts
+            self._event_train_counts = [
                 tp + int((predicted & positive).sum()),
                 fp + int((predicted & ~positive).sum()),
                 tn + int((~predicted & ~positive).sum()),
@@ -141,7 +162,11 @@ class Sleep2worldFinetuning(pl.LightningModule):
         records = []
         for i, length in enumerate(batch["length"].tolist()):
             valid_seconds = valid[i, :length].reshape(-1)
-            if valid_seconds.any():
+            if not valid_seconds.any():
+                continue
+            if self.args.label_name == "arousal_coarse":
+                records.append(_arousal_coarse_record(batch, i, length, valid_seconds, probs))
+            else:
                 records.append(
                     {
                         "path": str(batch["path"][i]),
@@ -156,9 +181,9 @@ class Sleep2worldFinetuning(pl.LightningModule):
                 )
         self._stage_outputs[stage].append((records, loss.detach().item() * count, count))
 
-    def _ahi_train_metrics(self):
-        counts = torch.tensor(self._ahi_train_counts, dtype=torch.long, device=self.device)
-        self._ahi_train_counts = [0, 0, 0, 0]
+    def _event_train_metrics(self):
+        counts = torch.tensor(self._event_train_counts, dtype=torch.long, device=self.device)
+        self._event_train_counts = [0, 0, 0, 0]
         if is_torch_distributed_ready():
             dist.all_reduce(counts)
         tp, fp, tn, fn = counts.tolist()
@@ -166,35 +191,44 @@ class Sleep2worldFinetuning(pl.LightningModule):
         precision = tp / (tp + fp) if tp + fp else 0.0
         recall = tp / (tp + fn) if tp + fn else 0.0
         return {
-            "ahi_pointwise_accuracy": (tp + tn) / total if total else 0.0,
-            "ahi_pointwise_precision": precision,
-            "ahi_pointwise_recall": recall,
-            "ahi_pointwise_f1": 2 * precision * recall / (precision + recall) if precision + recall else 0.0,
+            f"{self.args.label_name}_pointwise_accuracy": (tp + tn) / total if total else 0.0,
+            f"{self.args.label_name}_pointwise_precision": precision,
+            f"{self.args.label_name}_pointwise_recall": recall,
+            f"{self.args.label_name}_pointwise_f1": (
+                2 * precision * recall / (precision + recall) if precision + recall else 0.0
+            ),
         }
 
-    def _ahi_eval_metrics(self, stage, outputs):
+    def _event_eval_metrics(self, stage, outputs):
         if not outputs:
+            if self.args.label_name == "arousal_coarse" and stage == "val":
+                raise ValueError("Cannot fit arousal_coarse threshold without scored validation events.")
             return {}
         records_by_batch, loss_sums, counts = zip(*outputs)
         records = [record for batch in records_by_batch for record in batch]
-        if stage == "val":
+        threshold = None if stage == "val" else self._event_eval_threshold
+        if stage == "test" and threshold is None:
+            raise ValueError(f"Test/inference requires a validation-fitted {self.args.label_name}_eval_threshold.")
+        if self.args.label_name == "arousal_coarse":
+            metrics, _ = compute_arousal_coarse_metrics(records, threshold=threshold)
+            if stage == "test" and prediction_export_enabled(self.args):
+                self.prediction_rows = build_arousal_coarse_prediction_rows(records, threshold)
+        elif stage == "val":
             thresholds = getattr(self.args, "ahi_val_search_thresholds", AHI_FINE_THRESHOLD_GRID)
             metrics, _ = compute_ahi_event_metrics(records, search_thresholds=thresholds)
         else:
-            if self._ahi_eval_threshold is None:
-                raise ValueError("AHI evaluation requires a validation-fitted ahi_eval_threshold for test/inference.")
-            metrics, _ = compute_ahi_event_metrics(records, threshold=self._ahi_eval_threshold)
+            metrics, _ = compute_ahi_event_metrics(records, threshold=threshold)
             if prediction_export_enabled(self.args):
-                self.prediction_rows = build_ahi_prediction_rows(records, self._ahi_eval_threshold)
+                self.prediction_rows = build_ahi_prediction_rows(records, threshold)
         metrics["loss"] = sum(loss_sums) / sum(counts)
         return metrics
 
-    def _finalize_ahi_epoch(self, stage, outputs):
+    def _finalize_event_epoch(self, stage, outputs):
         rank, world_size = get_rank_world_size()
         if stage == "train":
-            metrics = self._ahi_train_metrics()
+            metrics = self._event_train_metrics()
         elif world_size == 1:
-            metrics = self._ahi_eval_metrics(stage, outputs)
+            metrics = self._event_eval_metrics(stage, outputs)
         else:
             gathered = [None] * world_size if rank == 0 else None
             dist.gather_object(outputs, gathered, dst=0)
@@ -202,7 +236,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
             payload = [None, None, None]
             if rank == 0:
                 try:
-                    payload[0] = self._ahi_eval_metrics(stage, [batch for part in gathered for batch in part])
+                    payload[0] = self._event_eval_metrics(stage, [batch for part in gathered for batch in part])
                 except Exception as exc:
                     payload[1:] = [type(exc).__name__, str(exc)]
             dist.broadcast_object_list(payload, src=0)
@@ -212,7 +246,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
                     raise ValueError(error_message)
                 raise RuntimeError(error_message)
         if metrics and stage == "val":
-            self._ahi_eval_threshold = metrics["ahi_opt_threshold"]
+            self._event_eval_threshold = metrics[f"{self.args.label_name}_opt_threshold"]
         for name, value in metrics.items():
             self.log(f"{stage}_{name}", float(value), prog_bar=stage != "train", sync_dist=False, on_epoch=True)
 
@@ -234,7 +268,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
         selected = (positions >= min_context + cfg.lead_tokens - 1) & (positions < batch["length"][:, None])
         if stage == "train":
             scored = labels != -1
-            selected &= scored.any(dim=-1) if self.args.label_name == "ahi" else scored
+            selected &= scored.any(dim=-1) if self.is_event_task else scored
             for row in selected:
                 candidates = torch.where(row)[0]
                 if len(candidates) > self.args.forecast_train_targets:
@@ -265,10 +299,10 @@ class Sleep2worldFinetuning(pl.LightningModule):
             logits = model(batch)
         else:
             logits, predicted_mask = self._forecast_logits(batch, stage, model)
-            mask = predicted_mask.unsqueeze(-1) if self.args.label_name == "ahi" else predicted_mask
+            mask = predicted_mask.unsqueeze(-1) if self.is_event_task else predicted_mask
             labels = labels.masked_fill(~mask, -1)
-        if self.args.label_name == "ahi":
-            return self._ahi_step(batch, logits, labels, stage)
+        if self.is_event_task:
+            return self._event_step(batch, logits, labels, stage)
         if stage == "test" and prediction_export_enabled(self.args):
             self._prediction_records.extend(
                 extract_prediction_records(self.args, batch, logits, labels, predicted_mask)
@@ -317,8 +351,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def _finalize_epoch(self, stage):
         outputs = self._stage_outputs[stage]
         self._stage_outputs[stage] = []
-        if self.args.label_name == "ahi":
-            self._finalize_ahi_epoch(stage, outputs)
+        if self.is_event_task:
+            self._finalize_event_epoch(stage, outputs)
             return
         if stage != "train":
             outputs = _gather_eval_records(outputs)
@@ -351,6 +385,9 @@ class Sleep2worldFinetuning(pl.LightningModule):
         self._finalize_epoch("train")
 
     def on_validation_epoch_end(self):
+        if self.args.label_name == "arousal_coarse" and getattr(self._trainer, "sanity_checking", False):
+            self._stage_outputs["val"].clear()
+            return
         self._finalize_epoch("val")
         if (
             getattr(self.args, "lr_scheduler", "decay") == "plateau"
@@ -367,7 +404,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def on_test_epoch_end(self):
         self.prediction_rows = []
         self._finalize_epoch("test")
-        if self.args.label_name != "ahi" and prediction_export_enabled(self.args):
+        if not self.is_event_task and prediction_export_enabled(self.args):
             self.prediction_rows = build_prediction_rows(_gather_eval_records(self._prediction_records))
         self._prediction_records.clear()
 

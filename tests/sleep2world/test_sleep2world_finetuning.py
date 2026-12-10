@@ -15,6 +15,7 @@ from sleep2world.common import apply_finetune_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.infer import build_parser, run_inference
+from sleep2world.results import prepare_inference_result_paths
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
 
@@ -131,7 +132,7 @@ def test_stage_loss_ignores_missing_and_padded_labels(tmp_path):
 
 
 @pytest.mark.parametrize("preset", ["head_only", "full"])
-@pytest.mark.parametrize("label", ["stage5", "ahi"])
+@pytest.mark.parametrize("label", ["stage5", "ahi", "arousal_coarse"])
 def test_forecast_predictor_tuning(tmp_path, preset, label):
     args, bundle = _module_inputs(tmp_path, label, preset, forecast=True)
     module = Sleep2worldFinetuning(args, bundle)
@@ -142,7 +143,7 @@ def test_forecast_predictor_tuning(tmp_path, preset, label):
     assert predictor.training == (preset == "full")
     assert all(p.requires_grad == (preset == "full") for p in predictor.parameters())
     labels = [torch.tensor([0, 2, 4]), torch.tensor([0, 3])]
-    if label == "ahi":
+    if label in ("ahi", "arousal_coarse"):
         labels = [torch.arange(length * 30).reshape(length, 30) % 2 for length in (3, 2)]
     with patch.object(module, "log"):
         module.training_step(_batch(labels), 0).backward()
@@ -246,8 +247,9 @@ def test_empty_forecast_batch_skips_evaluation_and_rejects_training(tmp_path):
         module.training_step(batch, 0)
 
 
-def test_ahi_forecast_train_loss_and_counts_use_only_sampled_scored_seconds(tmp_path):
-    args, bundle = _module_inputs(tmp_path, "ahi", forecast=True)
+@pytest.mark.parametrize("label", ["ahi", "arousal_coarse"])
+def test_event_forecast_train_loss_and_counts_use_only_sampled_scored_seconds(tmp_path, label):
+    args, bundle = _module_inputs(tmp_path, label, forecast=True)
     args.pos_weight = [2.0] * 30
     module = Sleep2worldFinetuning(args, bundle)
     labels = torch.arange(2 * 6 * 30).reshape(2, 6, 30) % 2
@@ -271,7 +273,7 @@ def test_ahi_forecast_train_loss_and_counts_use_only_sampled_scored_seconds(tmp_
     torch.testing.assert_close(loss, expected)
     predicted = logits >= 0
     counts = [predicted & truth, predicted & ~truth, ~predicted & ~truth, ~predicted & truth]
-    assert module._ahi_train_counts == [int(mask.sum()) for mask in counts]
+    assert module._event_train_counts == [int(mask.sum()) for mask in counts]
 
 
 def test_ahi_forecast_validation_mask_threshold_and_test_export(tmp_path):
@@ -331,8 +333,9 @@ def test_ahi_forecast_validation_mask_threshold_and_test_export(tmp_path):
     )
 
 
-def test_ahi_forecast_logits_ignore_signal_after_context(tmp_path):
-    args, bundle = _module_inputs(tmp_path, "ahi", forecast=True)
+@pytest.mark.parametrize("label", ["ahi", "arousal_coarse"])
+def test_event_forecast_logits_ignore_signal_after_context(tmp_path, label):
+    args, bundle = _module_inputs(tmp_path, label, forecast=True)
     bundle.model.forecast.lead_tokens = 2
     args.forecast_context_tokens = 1
     module = Sleep2worldFinetuning(args, bundle).eval()
@@ -348,6 +351,98 @@ def test_ahi_forecast_logits_ignore_signal_after_context(tmp_path):
             tokens[0].neg_()
         changed, _ = module._forecast_logits(batch, "val", module.model)
         assert not torch.equal(before[0, 2], changed[0, 2])
+
+
+@pytest.mark.parametrize("forecast", [False, True])
+def test_arousal_coarse_record_threshold_restore_and_export(tmp_path, forecast):
+    args, bundle = _module_inputs(tmp_path, "arousal_coarse", forecast=forecast)
+    prepare_inference_result_paths(args, root=tmp_path)
+    assert args.task_family == "arousal_coarse_sequence"
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    labels = torch.zeros(1, 5, 30)
+    labels[0, 0, 4:6] = 1
+    labels[0, 1, -2:] = labels[0, 2, :4] = 1
+    labels[0, 4, 1:5] = 1
+    batch = {"length": torch.tensor([5]), "path": ["night"], "labels": labels, "tst": torch.tensor([2.0])}
+    start = 2 if forecast else 0
+
+    def scores(batch, night=None, pos=None, context=None):
+        truth = batch["labels"] if night is None else batch["labels"][night, pos]
+        return torch.where(truth == 1, 0.755, 0.255).logit()
+
+    metrics = {}
+    with (
+        patch.object(module._get_eval_model(), "forward", side_effect=scores),
+        patch.object(module, "log", side_effect=lambda k, v, **kw: metrics.update({k: v})),
+    ):
+        module.validation_step(batch, 0)
+        (([record], loss_sum, count),) = module._stage_outputs["val"]
+        truth = labels[0, start:]
+        assert record["token_start"] == start and count == truth.numel()
+        assert record["truth"].tolist() == truth.flatten().tolist()
+        assert record["true_event_count_full_night"] == 3
+        if not forecast:
+            runs = record["truth"][1:] > record["truth"][:-1]
+            assert int(record["truth"][0]) + runs.sum() == record["true_event_count_full_night"]
+        expected = F.binary_cross_entropy_with_logits(scores(batch)[0, start:], truth)
+        assert loss_sum / count == pytest.approx(expected.item())
+        module.on_validation_epoch_end()
+    assert metrics["val_arousal_coarse_event_support"] == (2 if forecast else 3)
+    assert metrics["val_arousal_coarse_opt_threshold"] == 0.75
+    checkpoint = {"state_dict": module.state_dict()}
+    module.on_save_checkpoint(checkpoint)
+    assert checkpoint["arousal_coarse_eval_threshold"] == 0.75 and "ahi_eval_threshold" not in checkpoint
+    restored = Sleep2worldFinetuning(args, bundle).eval()
+    with pytest.raises(ValueError, match="arousal_coarse_eval_threshold"):
+        restored.on_test_start()
+    restored.on_load_checkpoint(checkpoint)
+    restored.load_state_dict(checkpoint["state_dict"])
+    restored.on_test_start()
+    batch["labels"].zero_()
+    with (
+        patch.object(restored._get_eval_model(), "forward", side_effect=scores),
+        patch.object(restored, "log", side_effect=lambda k, v, **kw: metrics.update({k: v})),
+    ):
+        restored.test_step(batch, 0)
+        restored.on_test_epoch_end()
+    assert metrics["test_arousal_coarse_opt_threshold"] == 0.75
+    for statistic in ("precision", "recall", "f1", "support"):
+        assert metrics[f"test_arousal_coarse_event_{statistic}"] == 0
+    (row,) = restored.prediction_rows
+    assert row["token_start"] == start and row["n_predicted_seconds"] == count
+    assert row["true_event_count_full_night"] == row["pred_event_count"] == 0
+
+
+def test_arousal_coarse_sanity_batches_do_not_fit_or_leak(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "arousal_coarse")
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    module.trainer = SimpleNamespace(sanity_checking=True)
+    batch = {"labels": torch.zeros(1, 2, 30), "length": torch.tensor([2]), "path": ["empty"], "tst": [2.5]}
+    with (
+        patch.object(module._get_eval_model(), "forward", return_value=torch.zeros_like(batch["labels"])) as forward,
+        patch.object(module, "log") as log,
+    ):
+        module.validation_step(batch, 0)
+        assert module._stage_outputs["val"][0][1] > 0
+        module.on_validation_epoch_end()
+        assert not module._stage_outputs["val"] and module._event_eval_threshold is None
+        forward.assert_called_once()
+        log.assert_not_called()
+        module.trainer.sanity_checking = False
+        module.validation_step(batch, 0)
+        with pytest.raises(ValueError, match="No ground-truth arousal_coarse events"):
+            module.on_validation_epoch_end()
+
+
+def test_arousal_coarse_rejects_noncontiguous_record(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "arousal_coarse", forecast=True)
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    labels = torch.zeros(1, 6, 30)
+    labels[0, 4] = -1
+    batch = {"labels": labels, "length": torch.tensor([6]), "path": ["gap"], "tst": [2.5]}
+    with patch.object(module._get_eval_model(), "forward", side_effect=lambda b, n, p, ctx: torch.zeros(len(n), 30)):
+        with pytest.raises(ValueError, match="contiguous suffix"):
+            module.validation_step(batch, 0)
 
 
 def test_weighted_validation_loss_uses_target_weights_across_batches(tmp_path):

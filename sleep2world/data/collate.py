@@ -34,6 +34,8 @@ def collate_nights(samples, channel_names, view_generator=None, *, deterministic
             batch["stage5"] = pad_sequence([s["stage5"] for s in samples], batch_first=True, padding_value=-1)
             for name in ("ahi", "tst"):
                 batch[name] = torch.tensor([s["metadata"][name] for s in samples], dtype=torch.float32)
+        elif "tst" in samples[0]:
+            batch["tst"] = torch.tensor([s["tst"] for s in samples], dtype=torch.float64)
     else:
         if "probe_labels" in samples[0]:
             batch["probe_labels"] = pad_sequence(

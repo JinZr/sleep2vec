@@ -118,9 +118,9 @@ def run_inference(args):
     if args.inference_preset_path is not None:
         args.finetune_preset_path = args.inference_preset_path
         args.finetune_data_index = None
-    if args.label_name == "ahi" and args.avg_ckpts > 1:
+    if args.is_multilabel and args.avg_ckpts > 1:
         raise ValueError(
-            "AHI inference does not support average checkpoints because `ahi_eval_threshold` is checkpoint-specific."
+            f"Checkpoint averaging is unavailable because `{args.label_name}_eval_threshold` is checkpoint-specific."
         )
 
     trainer_precision = args.precision
@@ -243,7 +243,7 @@ def build_parser():
         type=str,
         required=True,
         help=(
-            "downstream label to predict (built-ins: age, sex, stage3, stage4, stage5, ahi; "
+            "downstream label to predict (built-ins: age, sex, stage3, stage4, stage5, ahi, arousal_coarse; "
             "custom labels require finetune.task in the YAML config)"
         ),
     )
