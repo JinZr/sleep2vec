@@ -1,4 +1,4 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -20,6 +20,9 @@ from sleep2world.averagings.ema import EmaModelAverager
 from sleep2world.callbacks import pair_acc_logger
 from sleep2world.checkpoints import load_adapt_init_weights, load_pretrain_init_weights
 from sleep2world.config import (
+    AdaptConfig,
+    AdaptConfigBundle,
+    ChunkAttentionConfig,
     EvalVisualizationPlotConfig,
     EvalVisualizationsConfig,
     FinetuneModelConfig,
@@ -159,6 +162,79 @@ def test_encoder_and_predictor_ignore_hidden_times_channels_and_padding(bundle):
     h[row, n:] += 400 * torch.arange(h.shape[-1])
     pred = model.predictor(h, views["visible_pos"], views["visible_len"], views["target_pos"], views["target_len"])
     torch.testing.assert_close(pred[row, : views["target_len"][row]], before[1], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["eager", "sdpa"])
+@torch.no_grad()
+def test_chunked_nights_attend_within_blocks_and_exclude_later_blocks(bundle, backend):
+    model = Sleep2worldPretrainModel(
+        replace(bundle.model, backbone=replace(bundle.model.backbone, attention_backend=backend))
+    ).eval()
+    samples = _samples(bundle, available=[["heartbeat", "breath"], ["breath"]])
+    batch = _batch(bundle, samples)
+    for signal in samples[0]["tokens"].values():
+        signal[2].neg_()
+    changed = _batch(bundle, samples)
+    for chunk in (1, 2, 3):
+        original = model.encode_night(batch, chunk_tokens=chunk)
+        perturbed = model.encode_night(changed, chunk_tokens=chunk)
+        # Position 2 first becomes visible to positions 0 and 1 with a three-token block.
+        assert torch.equal(perturbed[0, :2], original[0, :2]) == (chunk < 3)
+        assert not torch.equal(perturbed[0, 2], original[0, 2])
+        assert torch.equal(perturbed[1], original[1])
+    full = model.encode_night(batch)
+    assert torch.equal(model.encode_night(batch, chunk_tokens=int(batch["length"].max())), full)
+    assert not torch.equal(full[0, :2], model.encode_night(changed)[0, :2])
+
+
+@pytest.mark.parametrize("backend", ["eager", "sdpa"])
+@torch.no_grad()
+def test_mixed_chunk_views_follow_absolute_positions_and_ignore_padding(bundle, backend):
+    model = Sleep2worldPretrainModel(
+        replace(bundle.model, backbone=replace(bundle.model.backbone, attention_backend=backend))
+    ).eval()
+    bundle.data.views = replace(bundle.data.views, crop_start_at_zero_ratio=0, crop_tokens=[3, 6])
+    samples = _samples(bundle)
+    batch = _batch(bundle, samples)
+    views = batch["views"]
+    full = model.encode_views(batch)
+    width = int(batch["length"].max())
+    chunks = views["chunk_tokens"] = torch.tensor([width, 1, 3, 1, 1, width])
+    encoded = model.encode_views(batch)
+    positions, lengths = views["visible_pos"], views["visible_len"]
+    valid = torch.arange(positions.size(1)) < lengths[:, None]
+    assert torch.equal(encoded[chunks == width], full[chunks == width])
+
+    # A zero-padded query before a crop's first absolute block has no legal key.
+    shorter_crop = views["is_crop"] & (lengths < lengths[views["is_crop"]].max())
+    assert (shorter_crop & (positions[:, 0] // chunks > 0)).any()
+    assert torch.isfinite(encoded).all()
+    for signal in samples[0]["tokens"].values():
+        signal[6:].neg_()
+    perturbed = model.encode_views({**_batch(bundle, samples), "views": views})
+    first_night = views["night"][:, None] == 0
+    past_blocks = positions // chunks[:, None] < 6 // chunks[:, None]
+    assert (valid & first_night & past_blocks & (chunks[:, None] == 3)).any()
+    assert torch.equal(perturbed[valid & (past_blocks | ~first_night)], encoded[valid & (past_blocks | ~first_night)])
+    assert not torch.equal(perturbed[valid & first_night], encoded[valid & first_night])
+
+    # Reordering the real slots and changing the padded keys preserves the same physical-time outputs.
+    for pos, hidden, length in zip(positions, encoded, lengths.tolist()):
+        pos[:length] = pos[:length].flip(0)
+        hidden[:length] = hidden[:length].flip(0)
+    positions[~valid] = 6
+    torch.testing.assert_close(model.encode_views(batch)[valid], encoded[valid], rtol=1e-5, atol=1e-6)
+
+
+@torch.no_grad()
+def test_predictor_keeps_bidirectional_attention(bundle):
+    model = Sleep2worldPretrainModel(bundle.model).eval()
+    # A hidden target between two visible positions can use the later visible state.
+    visible = torch.randn(1, 2, bundle.model.backbone.hidden_size)
+    args = (torch.tensor([[0, 3]]), torch.tensor([2]), torch.tensor([[1]]), torch.tensor([1]))
+    original = model.predictor(visible, *args)
+    visible[:, 1].neg_()
+    assert not torch.equal(model.predictor(visible, *args), original)
 
 
 def _dense_tokens(samples, channels):
@@ -365,6 +441,58 @@ def test_encode_night_and_views_under_cpu_autocast(module, bundle):
         actual = encode_and_predict()
     for value, reference in zip(actual, expected, strict=True):
         torch.testing.assert_close(value.float(), reference, atol=0.03, rtol=0.03)
+
+
+@torch.no_grad()
+def test_student_chunk_sampling_preserves_teacher_and_validation_pairs(module, bundle, monkeypatch):
+    module.eval()
+    module.val_seed = 0
+    batch = _batch(bundle)
+    chunks, teacher_states, pairs = [], [], []
+    encode_views = module.model.encode_views
+    encode_night = module.ema_model.encode_night
+
+    def student(inputs):
+        chunks.append(inputs["views"].get("chunk_tokens"))
+        return encode_views(inputs)
+
+    def teacher(inputs):
+        encoded = encode_night(inputs)
+        teacher_states.append(encoded)
+        return encoded
+
+    def sample(*args, **kwargs):
+        result = sample_contrastive_pairs(*args, **kwargs)
+        pairs.append(vars(result))
+        return result
+
+    monkeypatch.setattr(module.model, "encode_views", student)
+    monkeypatch.setattr(module.ema_model, "encode_night", teacher)
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.sample_contrastive_pairs", sample)
+    _, baseline = module.shared_step(batch, 0, "val")
+    assert chunks == [None]
+    module.model_config.backbone.chunk_attention = ChunkAttentionConfig(full_attention_ratio=0.5, chunk_tokens=[1, 3])
+    rng = torch.get_rng_state()
+    _, first = module.shared_step(batch, 0, "val")
+    _, second = module.shared_step(batch, 0, "val")
+    assert torch.equal(torch.get_rng_state(), rng)
+    assert torch.equal(chunks[1], chunks[2])
+    full = chunks[1] >= batch["length"].max()
+    assert full.any() and (~full).any()
+    assert ((chunks[1][~full] >= 1) & (chunks[1][~full] <= 3)).all()
+    for name in baseline:
+        torch.testing.assert_close(first[name], second[name], rtol=0, atol=0, equal_nan=True)
+        if any(key in name for key in ("teacher_sigma", "persist_loss", "night_mean_loss")):
+            torch.testing.assert_close(first[name], baseline[name], rtol=0, atol=0, equal_nan=True)
+    assert all(torch.equal(state, teacher_states[0]) for state in teacher_states[1:])
+    assert all(torch.equal(row[key], value) for key, value in pairs[0].items() for row in pairs[1:])
+
+    with torch.random.fork_rng(devices=[]):
+        for seed in (0, 1):
+            torch.manual_seed(seed)
+            module.shared_step(batch, 0, "train")
+        assert not torch.equal(chunks[-2], chunks[-1])
+    assert "chunk_tokens" not in batch["views"]
 
 
 def test_optimizer_step_updates_student_and_ema(module, bundle):
@@ -1095,6 +1223,7 @@ def test_resume_with_matching_channels_preserves_ema_restore(module, pretrain_ch
 def test_sleep2vec2_checkpoint_initializes_shared_components(bundle, tmp_path):
     old_config = asdict(bundle.model)
     del old_config["predictor"]
+    del old_config["backbone"]["chunk_attention"], old_config["backbone"]["chunk_tokens"]
     old_config["cls"] = {"embedding_type": None, "downstream": "tokens"}
     path = tmp_path / "sleep2vec2.yaml"
     path.write_text(yaml.safe_dump({"model": old_config}))
@@ -1113,6 +1242,41 @@ def test_sleep2vec2_checkpoint_initializes_shared_components(bundle, tmp_path):
         torch.testing.assert_close(getattr(dest, name).state_dict(), getattr(source, name).state_dict(), rtol=0, atol=0)
     for key, value in local.items():
         torch.testing.assert_close(dest.state_dict()[key], value, rtol=0, atol=0)
+
+    chunked = replace(
+        bundle.model, backbone=replace(bundle.model.backbone, chunk_attention=ChunkAttentionConfig(0.5, [1, 4]))
+    )
+    result = load_pretrain_init_weights(Sleep2worldPretrainModel(chunked), checkpoint)
+    assert set(result.missing_keys) == local.keys()
+
+
+@pytest.mark.parametrize("stored,current", [(None, None), (None, 4), (4, None), (4, 4), (4, 8)])
+def test_chunk_pretraining_checkpoint_init_and_resume(bundle, module, pretrain_checkpoint, tmp_path, stored, current):
+    saved = pretrain_checkpoint["model_config"]["backbone"]
+    saved.pop("chunk_tokens", None)
+    if stored is None:
+        saved.pop("chunk_attention", None)
+    else:
+        saved["chunk_attention"] = {"full_attention_ratio": 0.5, "chunk_tokens": [1, stored]}
+    channels = [bundle.model.channels[0].name]
+    pretrain_checkpoint["adapt"] = {"new_channels": channels}
+    path = tmp_path / "source.ckpt"
+    torch.save(pretrain_checkpoint, path)
+    attention = ChunkAttentionConfig(0.5, [1, current]) if current is not None else None
+    cfg = replace(
+        bundle, model=replace(bundle.model, backbone=replace(bundle.model.backbone, chunk_attention=attention))
+    )
+    pretrain = Sleep2worldPretraining(module.args, cfg)
+    result = load_pretrain_init_weights(pretrain.model, path)
+    assert result.missing_keys == result.unexpected_keys == []
+    adapt = Sleep2worldAdaptation(module.args, AdaptConfigBundle(**vars(cfg), adapt=AdaptConfig(channels)))
+    for load in (
+        lambda: load_adapt_init_weights(adapt.model, path, cfg.model, channels),
+        lambda: pretrain.on_load_checkpoint(pretrain_checkpoint),
+        lambda: adapt.on_load_checkpoint(pretrain_checkpoint),
+    ):
+        with nullcontext() if stored == current else pytest.raises(ValueError, match="backbone"):
+            load()
 
 
 @torch.no_grad()
@@ -1396,7 +1560,9 @@ def test_adaptation_updates_only_listed_tokenizers_and_id_rows(module, tmp_path,
             Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml"
         ).read_text()
     )
-    finetune["model"].update(channels=checkpoint["model_config"]["channels"], backbone=asdict(cfg.model.backbone))
+    finetune["model"].update(
+        channels=checkpoint["model_config"]["channels"], backbone=checkpoint["model_config"]["backbone"]
+    )
     finetune["data"]["input_channels"] = listed
     config_path = tmp_path / "finetune.yaml"
     config_path.write_text(yaml.safe_dump(finetune))

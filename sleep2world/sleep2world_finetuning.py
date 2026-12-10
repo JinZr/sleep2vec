@@ -8,7 +8,7 @@ from torch.nn import functional as F
 import yaml
 
 from sleep2world.averagings import build_model_averager
-from sleep2world.checkpoints import validate_downstream_checkpoint
+from sleep2world.checkpoints import checkpoint_model_config, validate_downstream_checkpoint
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.metrics.ahi import AHI_FINE_THRESHOLD_GRID, compute_ahi_event_metrics
@@ -72,7 +72,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
 
     def on_save_checkpoint(self, checkpoint):
         super().on_save_checkpoint(checkpoint)
-        checkpoint["model_config"] = asdict(self.model_config)
+        checkpoint["model_config"] = checkpoint_model_config(self.model_config)
         if self.model_config.forecast is None:
             del checkpoint["model_config"]["forecast"], checkpoint["model_config"]["predictor"]
         checkpoint["model_config_yaml"] = yaml.safe_dump(checkpoint["model_config"], sort_keys=True)

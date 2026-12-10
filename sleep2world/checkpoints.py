@@ -93,8 +93,23 @@ def validate_checkpoint_channels(checkpoint, model_config) -> None:
         raise ValueError(f"Checkpoint channels differ in name or order: checkpoint={stored}, current={current}.")
 
 
+def checkpoint_model_config(model_config):
+    stored = asdict(model_config)
+    for key in ("chunk_attention", "chunk_tokens"):
+        if stored["backbone"][key] is None:
+            del stored["backbone"][key]
+    return stored
+
+
+def _checkpoint_backbone(checkpoint):
+    # Checkpoints saved before chunk attention used full attention.
+    return {"chunk_attention": None, "chunk_tokens": None, **checkpoint["model_config"]["backbone"]}
+
+
 def validate_downstream_checkpoint(checkpoint, model_config) -> None:
     validate_checkpoint_channels(checkpoint, model_config)
+    if _checkpoint_backbone(checkpoint) != asdict(model_config.backbone):
+        raise ValueError("Checkpoint and downstream config differ in model.backbone.")
     stored = checkpoint["model_config"]
     forecast = stored.get("forecast")
     if (forecast is None) != (model_config.forecast is None):
@@ -110,12 +125,24 @@ def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> d
     ckpt = load_checkpoint(ckpt_path, "cpu")
     state, _ = extract_pretrain_init_state_dict(ckpt, prefixes=("ema_model.",))
     validate_checkpoint_channels(ckpt, model_config)
-    stored = ckpt["model_config"]
+    stored = {**ckpt["model_config"], "backbone": _checkpoint_backbone(ckpt)}
     expected = asdict(model_config)
+    training_attention = stored["backbone"]["chunk_attention"]
+    for config in (stored, expected):
+        del config["backbone"]["chunk_attention"], config["backbone"]["chunk_tokens"]
     fields = ("channels", "backbone") if model_config.forecast is None else ("channels", "backbone", "predictor")
     differing = [field for field in fields if stored.get(field) != expected[field]]
     if differing:
         raise ValueError(f"Pretraining checkpoint model_config differs in: {', '.join(differing)}.")
+    chunk_tokens = model_config.backbone.chunk_tokens
+    if chunk_tokens is not None:
+        bounds = training_attention["chunk_tokens"] if training_attention is not None else None
+        if bounds is None or not bounds[0] <= chunk_tokens <= bounds[1]:
+            logging.warning(
+                "Finetuning chunk_tokens=%d falls outside the configured pretraining chunk range %s.",
+                chunk_tokens,
+                bounds,
+            )
     excluded = ("proj_head.", "predictor.") if model_config.forecast is None else ("proj_head.",)
     return {name: value for name, value in state.items() if not name.startswith(excluded)}
 
@@ -147,7 +174,7 @@ def load_adapt_init_weights(module, ckpt_path, model_config, new_channels) -> Pr
     state, prefix = extract_pretrain_init_state_dict(ckpt, prefixes=("ema_model.",))
     current = {channel.name: asdict(channel) for channel in model_config.channels}
     stored_names = _checkpoint_channel_names(ckpt, list(current))
-    stored = ckpt["model_config"]
+    stored = {**ckpt["model_config"], "backbone": _checkpoint_backbone(ckpt)}
     for field in ("backbone", "projection", "predictor"):
         if stored.get(field) != asdict(getattr(model_config, field)):
             raise ValueError(f"Adaptation checkpoint model_config differs in {field}.")

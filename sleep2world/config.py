@@ -57,6 +57,23 @@ class ChannelConfig:
 
 
 @dataclass
+class ChunkAttentionConfig:
+    full_attention_ratio: float
+    chunk_tokens: list[int]
+
+    def __post_init__(self):
+        if type(self.full_attention_ratio) not in (int, float) or not 0 <= self.full_attention_ratio < 1:
+            raise ValueError("model.backbone.chunk_attention.full_attention_ratio must be in [0, 1).")
+        path = "model.backbone.chunk_attention.chunk_tokens"
+        if not isinstance(self.chunk_tokens, list) or len(self.chunk_tokens) != 2:
+            raise ValueError(f"{path} must contain two positive integers.")
+        for bound in self.chunk_tokens:
+            _positive_int(bound, path)
+        if self.chunk_tokens[0] > self.chunk_tokens[1]:
+            raise ValueError(f"{path} must have min <= max.")
+
+
+@dataclass
 class BackboneConfig:
     name: str
     hidden_size: int
@@ -65,12 +82,26 @@ class BackboneConfig:
     vocab_size: int
     attention_backend: str
     config_overrides: dict[str, Any] = field(default_factory=dict)
+    chunk_attention: ChunkAttentionConfig | None = None
+    chunk_tokens: int | None = None
 
     def __post_init__(self):
         if self.name != "roformer":
             raise ValueError("model.backbone.name must be roformer.")
         if self.attention_backend not in ("eager", "sdpa"):
             raise ValueError("model.backbone.attention_backend must be eager or sdpa.")
+
+
+def _build_backbone_config(raw, *, pretrain):
+    cfg = _construct(BackboneConfig, raw, "model.backbone")
+    forbidden = "chunk_tokens" if pretrain else "chunk_attention"
+    if forbidden in raw:
+        raise ValueError(f"Unknown key model.backbone.{forbidden}.")
+    if "chunk_attention" in raw:
+        cfg.chunk_attention = _construct(ChunkAttentionConfig, raw["chunk_attention"], "model.backbone.chunk_attention")
+    if "chunk_tokens" in raw:
+        _positive_int(cfg.chunk_tokens, "model.backbone.chunk_tokens")
+    return cfg
 
 
 @dataclass
@@ -143,7 +174,7 @@ def _build_model_config(raw) -> ModelConfig:
     model = _keys(raw, "model", ("channels", "backbone", "projection", "predictor"))
     config = ModelConfig(
         channels=_build_channels(model["channels"]),
-        backbone=_construct(BackboneConfig, model["backbone"], "model.backbone"),
+        backbone=_build_backbone_config(model["backbone"], pretrain=True),
         projection=_construct(ProjectionConfig, model["projection"], "model.projection"),
         predictor=_construct(PredictorConfig, model["predictor"], "model.predictor"),
     )
@@ -554,7 +585,7 @@ def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
     head = _keys(model_block["head"], "model.head", ("name", "hidden_dim", "dropout", "temporal_agg"))
     model = FinetuneModelConfig(
         channels=_build_channels(model_block["channels"]),
-        backbone=_construct(BackboneConfig, model_block["backbone"], "model.backbone"),
+        backbone=_build_backbone_config(model_block["backbone"], pretrain=False),
         predictor=(
             _construct(PredictorConfig, model_block["predictor"], "model.predictor")
             if "predictor" in model_block

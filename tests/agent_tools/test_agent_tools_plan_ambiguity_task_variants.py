@@ -306,6 +306,7 @@ def test_sleep2world_forecast_consultation_and_runtime_options(tmp_path: Path):
     config = yaml.safe_load(
         (REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_forecast_stage5_eeg.yaml").read_text()
     )
+    config["model"]["backbone"]["chunk_tokens"] = 5
     config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
     write_yaml(tmp_path / "config.yaml", config)
     payload = yaml.safe_load(recipe.read_text())
@@ -315,6 +316,7 @@ def test_sleep2world_forecast_consultation_and_runtime_options(tmp_path: Path):
     write_yaml(recipe, payload)
     resolved, summary, report = plans.evaluate_recipe(recipe)
     assert report.exit_code == 0, report.issues
+    assert summary["model"]["backbone_chunk_tokens"] == 5
     assert summary["model"]["forecast"] == config["model"]["forecast"]
     assert summary["model"]["predictor"] == config["model"]["predictor"]
     assert yaml.safe_load(summary["_source_config_bytes"]) == config

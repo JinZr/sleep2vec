@@ -45,20 +45,25 @@ class Sleep2worldEncoder(nn.Module):
         missing = present.new_zeros(()).expand_as(present)
         return torch.stack([by_channel.get(name, missing) for name in self.tokenizer_mapping], dim=2)
 
-    def _fuse_and_encode(self, channel_tokens, channel_mask, position_ids, attention_mask):
+    def _fuse_and_encode(self, channel_tokens, channel_mask, position_ids, attention_mask, chunk_tokens=None):
         fused = self.fusion(channel_tokens, channel_mask)
+        if chunk_tokens is not None:
+            block = position_ids // torch.as_tensor(chunk_tokens, device=position_ids.device).reshape(-1, 1)
+            attention_mask = attention_mask[:, None, :] & (block[:, None, :] <= block[:, :, None])
         return self.encoder(
             inputs_embeds=self.embedding_projection(fused),
             position_ids=position_ids,
             attention_mask=attention_mask,
         ).last_hidden_state
 
-    def encode_night(self, batch):
+    def encode_night(self, batch, chunk_tokens=None):
         length = batch["length"]
         positions = torch.arange(int(length.max()), device=length.device).expand(len(length), -1)
         attention_mask = positions < length[:, None]
         channel_tokens = self._tokenize(batch, attention_mask)
-        return self._fuse_and_encode(channel_tokens, batch["available_channel_mask"], positions, attention_mask)
+        return self._fuse_and_encode(
+            channel_tokens, batch["available_channel_mask"], positions, attention_mask, chunk_tokens
+        )
 
     def encode_views(self, batch):
         views = batch["views"]
@@ -71,10 +76,15 @@ class Sleep2worldEncoder(nn.Module):
         time_mask[night[rows], positions[rows, slots]] = True
         channel_tokens = self._tokenize(batch, time_mask)
         hidden = None
+        chunk_tokens = views.get("chunk_tokens")
         for rows, pos, _ in _view_groups(views):
             width = pos.size(1)
             encoded = self._fuse_and_encode(
-                channel_tokens[night[rows, None], pos], views["channel_mask"][rows], pos, attention_mask[rows, :width]
+                channel_tokens[night[rows, None], pos],
+                views["channel_mask"][rows],
+                pos,
+                attention_mask[rows, :width],
+                None if chunk_tokens is None else chunk_tokens[rows],
             )
             if hidden is None:
                 hidden = encoded.new_zeros((*positions.shape, encoded.size(-1)))

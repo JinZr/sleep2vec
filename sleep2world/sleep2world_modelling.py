@@ -7,7 +7,7 @@ from torch.utils.data import DistributedSampler
 import yaml
 
 from sleep2world.averagings import build_model_averager
-from sleep2world.checkpoints import validate_checkpoint_channels
+from sleep2world.checkpoints import checkpoint_model_config, validate_checkpoint_channels
 from sleep2world.distributed import is_torch_distributed_ready
 from sleep2world.losses import latent_prediction_loss, sample_contrastive_pairs, teacher_sigma, token_info_nce
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
@@ -50,7 +50,7 @@ class Sleep2worldPretraining(pl.LightningModule):
 
     def on_save_checkpoint(self, checkpoint):
         super().on_save_checkpoint(checkpoint)
-        checkpoint["model_config"] = asdict(self.model_config)
+        checkpoint["model_config"] = checkpoint_model_config(self.model_config)
         checkpoint["model_config_yaml"] = yaml.safe_dump(checkpoint["model_config"], sort_keys=True)
 
     def on_fit_start(self):
@@ -59,6 +59,10 @@ class Sleep2worldPretraining(pl.LightningModule):
 
     def on_load_checkpoint(self, checkpoint):
         validate_checkpoint_channels(checkpoint, self.model_config)
+        stored = checkpoint["model_config"]["backbone"].get("chunk_attention")
+        current = asdict(self.model_config.backbone)["chunk_attention"]
+        if stored != current:
+            raise ValueError(f"Checkpoint backbone.chunk_attention differs: checkpoint={stored}, current={current}.")
         super().on_load_checkpoint(checkpoint)
         self.model_averager.on_load_checkpoint(checkpoint)
 
@@ -107,6 +111,18 @@ class Sleep2worldPretraining(pl.LightningModule):
             mean_prediction = night_mean[night, None].expand_as(target)
             night_mean_loss = latent_prediction_loss(mean_prediction, target, sigma, target_mask, beta)
 
+        chunk_attention = self.model_config.backbone.chunk_attention
+        if chunk_attention is not None:
+            generator = None
+            if prefix == "val":
+                generator = torch.Generator(device=night.device).manual_seed((self.val_seed + batch_idx) % (2**64))
+            full = (
+                torch.rand(night.shape, device=night.device, generator=generator) < chunk_attention.full_attention_ratio
+            )
+            low, high = chunk_attention.chunk_tokens
+            sizes = torch.randint(low, high + 1, night.shape, device=night.device, generator=generator)
+            views = {**views, "chunk_tokens": torch.where(full, batch["length"].max(), sizes)}
+            batch = {**batch, "views": views}
         hidden = self.model.encode_views(batch)
         prediction = self.model.predict_views(hidden, views)
         pred_loss = latent_prediction_loss(prediction, target, sigma, target_mask, beta)

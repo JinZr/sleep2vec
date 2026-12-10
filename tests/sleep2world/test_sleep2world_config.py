@@ -127,6 +127,70 @@ def test_adaptation_requires_a_legacy_channel(tmp_path):
         load_adapt_config(path)
 
 
+def test_optional_backbone_chunk_policies(tmp_path):
+    assert load_pretrain_config(CONFIG_PATH).model.backbone.chunk_attention is None
+    assert load_finetune_config(FINETUNE_PATH).model.backbone.chunk_tokens is None
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["model"]["backbone"]["chunk_attention"] = {"full_attention_ratio": 0.5, "chunk_tokens": [1, 8]}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    policy = load_pretrain_config(path).model.backbone.chunk_attention
+    assert policy.full_attention_ratio == 0.5 and policy.chunk_tokens == [1, 8]
+    raw["adapt"] = {"new_channels": ["ppg"]}
+    path.write_text(yaml.safe_dump(raw))
+    assert load_adapt_config(path).model.backbone.chunk_attention == policy
+    raw = yaml.safe_load(FINETUNE_PATH.read_text())
+    raw["model"]["backbone"]["chunk_tokens"] = 3
+    path.write_text(yaml.safe_dump(raw))
+    assert load_finetune_config(path).model.backbone.chunk_tokens == 3
+
+
+@pytest.mark.parametrize(
+    ("source", "loader", "key", "value"),
+    [
+        (CONFIG_PATH, load_pretrain_config, "causal", False),
+        (FINETUNE_PATH, load_finetune_config, "causal", True),
+        (CONFIG_PATH, load_pretrain_config, "chunk_tokens", 2),
+        (FINETUNE_PATH, load_finetune_config, "chunk_attention", None),
+        (FINETUNE_PATH, load_finetune_config, "chunk_tokens", None),
+        (FINETUNE_PATH, load_finetune_config, "chunk_tokens", 0),
+        (FINETUNE_PATH, load_finetune_config, "chunk_tokens", True),
+    ],
+)
+def test_backbone_rejects_invalid_mode_or_chunk_size(tmp_path, source, loader, key, value):
+    raw = yaml.safe_load(source.read_text())
+    raw["model"]["backbone"][key] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"model.backbone.{key}"):
+        loader(path)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        None,
+        {"chunk_tokens": [2, 4]},
+        {"full_attention_ratio": 0},
+        {"full_attention_ratio": 0, "chunk_tokens": [2, 4], "causal": True},
+        {"full_attention_ratio": 1, "chunk_tokens": [2, 4]},
+        {"full_attention_ratio": -0.1, "chunk_tokens": [2, 4]},
+        {"full_attention_ratio": False, "chunk_tokens": [2, 4]},
+        {"full_attention_ratio": 0, "chunk_tokens": [2, 1]},
+        {"full_attention_ratio": 0, "chunk_tokens": [1]},
+        {"full_attention_ratio": 0, "chunk_tokens": [0, 2]},
+        {"full_attention_ratio": 0, "chunk_tokens": [1, 2.5]},
+    ],
+)
+def test_pretrain_rejects_invalid_chunk_attention(tmp_path, policy):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["model"]["backbone"]["chunk_attention"] = policy
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="model.backbone.chunk_attention"):
+        load_pretrain_config(path)
+
+
 @pytest.mark.parametrize(
     ("source", "loader"), [(CONFIG_PATH, load_pretrain_config), (FINETUNE_PATH, load_finetune_config)]
 )

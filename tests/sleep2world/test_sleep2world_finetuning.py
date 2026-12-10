@@ -1,4 +1,5 @@
 from argparse import Namespace
+from contextlib import nullcontext
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import torch
 from torch.nn import functional as F
 import yaml
 
+from sleep2world.checkpoints import average_checkpoints, validate_downstream_checkpoint
 from sleep2world.common import apply_finetune_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
@@ -343,6 +345,33 @@ def test_finetune_checkpoint_requires_matching_channel_order(tmp_path):
     del checkpoint["model_config"]
     with pytest.raises(ValueError, match="model_config"):
         module.on_load_checkpoint(checkpoint)
+
+
+@pytest.mark.parametrize("forecast", [False, True])
+@pytest.mark.parametrize("stored,current", [(None, None), (None, 2), (2, None), (2, 2), (2, 4)])
+def test_downstream_restore_and_averaging_require_matching_chunks(tmp_path, forecast, stored, current):
+    args, bundle = _module_inputs(tmp_path, "stage5", forecast=forecast)
+    bundle.model.backbone.chunk_tokens = current
+    module = Sleep2worldFinetuning(args, bundle)
+    checkpoint = {"state_dict": module.state_dict()}
+    module.on_save_checkpoint(checkpoint)
+    first, second = (tmp_path / name for name in ("first.ckpt", "second.ckpt"))
+    torch.save(checkpoint, first)
+    saved = checkpoint["model_config"]["backbone"]
+    saved.pop("chunk_attention", None)
+    if stored is None:
+        saved.pop("chunk_tokens", None)
+    else:
+        saved["chunk_tokens"] = stored
+    torch.save(checkpoint, second)
+    for load in (
+        lambda: module.on_load_checkpoint(checkpoint),
+        lambda: average_checkpoints(
+            [first, second], validate_checkpoint=lambda ckpt: validate_downstream_checkpoint(ckpt, bundle.model)
+        ),
+    ):
+        with nullcontext() if stored == current else pytest.raises(ValueError, match="backbone"):
+            load()
 
 
 @pytest.mark.parametrize("reordered_epoch, forecast", [(None, False), (0, False), (1, False), (None, True)])

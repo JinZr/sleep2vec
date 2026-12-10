@@ -254,6 +254,8 @@ def finetune_summary_body(
         "blocking_issues": blocking_issues,
     }
     if sleep2world_finetune:
+        if "chunk_tokens" in backbone:
+            summary["model"]["backbone_chunk_tokens"] = backbone["chunk_tokens"]
         if "forecast" in model:
             summary["model"]["forecast"] = model["forecast"]
         if "predictor" in model:

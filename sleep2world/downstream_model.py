@@ -50,6 +50,8 @@ class Sleep2worldDownstreamModel(nn.Module):
             "is_crop": torch.ones_like(night, dtype=torch.bool),
             "channel_mask": batch["available_channel_mask"][night],
         }
+        if self.model_config.backbone.chunk_tokens is not None:
+            views["chunk_tokens"] = torch.full_like(night, self.model_config.backbone.chunk_tokens)
         hidden = self.backbone.encode_views({**batch, "views": views})
         future_pos = end[:, None] + torch.arange(1, lead + 1, device=night.device)
         return self.predictor(hidden, visible_pos, context_tokens, future_pos, torch.full_like(night, lead))[:, -1]
@@ -59,7 +61,7 @@ class Sleep2worldDownstreamModel(nn.Module):
             if night is None or target_pos is None or context_tokens is None:
                 raise ValueError("Forecast logits require night, target_pos and context_tokens.")
             return self.head(self.predict_future(batch, night, target_pos, context_tokens))
-        hidden = self.backbone.encode_night(batch)
+        hidden = self.backbone.encode_night(batch, chunk_tokens=self.model_config.backbone.chunk_tokens)
         if not self.is_seq:
             hidden = self.temporal_agg(hidden, batch["length"])
         return self.head(hidden)

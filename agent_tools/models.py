@@ -164,6 +164,7 @@ class FinetuneModelSummary(TypedDict):
     backbone: JsonValue
     hidden_size: JsonValue
     backbone_depth: JsonValue
+    backbone_chunk_tokens: NotRequired[JsonValue]
     channels: list[ChannelSummary]
     cls: ClsSummary
     head: NamedComponentSummary

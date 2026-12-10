@@ -25,6 +25,10 @@ The [large pretraining config](../configs/sleep2world/sleep2world_large_pretrain
 - `loss` defines the prediction and contrastive terms, their weights, and the contrastive sampling budget.
 - `model_averaging` enables the EMA teacher and sets its momentum schedule. The large config evaluates the live student against the teacher.
 
+For dynamic chunk attention in pretraining or adaptation, set `model.backbone.chunk_attention` with `full_attention_ratio` and `chunk_tokens: [min, max]`. Each student view uses full attention with the specified probability (from 0 up to, but excluding, 1). Other views draw a chunk size uniformly from the inclusive range. Chunks start at multiples of that size on the night's timeline. A token sees valid tokens in its own chunk and all earlier chunks. A size of 1 allows no lookahead. The EMA teacher always uses full attention for training targets, and the predictor keeps its bidirectional attention. Omitting the block gives full attention to every view. Validation samples the same mixture deterministically, so its loss is not directly comparable to a full-attention run's loss.
+
+For downstream use, set the optional positive integer `model.backbone.chunk_tokens` in the finetuning YAML. It applies in training, validation and inference, including inside forecast windows. Omit it for offline full attention. Pretraining warm starts can change the attention policy; pretraining and adaptation resumes require the saved training policy, as does initialization for adaptation. Finetuning from pretrained weights can select any chunk size or full attention. A size outside the pretrained range, or a chunk size applied to a full-attention checkpoint, produces a warning. Resuming finetuning, testing and averaging downstream checkpoints require the saved downstream backbone, including its chunk size. Older checkpoints have no chunk setting.
+
 ## Run pretraining
 
 From the repository root, supply an index with train and val splits and choose a batch size that fits the whole nights and their student views on each device.

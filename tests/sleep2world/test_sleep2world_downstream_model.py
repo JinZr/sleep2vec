@@ -70,6 +70,26 @@ def test_downstream_predictions_use_only_input_channels_and_valid_tokens(models,
         torch.testing.assert_close(result, model.head(means))
 
 
+@pytest.mark.parametrize("chunk", [None, 1, 3])
+@torch.no_grad()
+def test_downstream_sequence_logits_follow_chunk_boundaries(models, chunk):
+    _, config = models
+    config.backbone = replace(config.backbone, chunk_tokens=chunk)
+    model = Sleep2worldDownstreamModel(config, output_dim=5, is_seq=True).eval()
+    signal = torch.randn(6, 4)
+    batch = {
+        "tokens": {config.channels[0].name: signal},
+        "available_channel_mask": torch.tensor([[True, False]]),
+        "length": torch.tensor([6]),
+    }
+    original = model(batch)
+    signal[4:].neg_()
+    changed = model(batch)
+    assert torch.equal(changed[:, :3], original[:, :3]) == (chunk is not None)
+    assert torch.equal(changed[:, 3], original[:, 3]) == (chunk == 1)
+    assert not torch.equal(changed[:, 4:], original[:, 4:])
+
+
 def test_pretraining_state_names_survive_encoder_split(models):
     pretrain, _ = models
     keys = Sleep2worldPretrainModel(pretrain).state_dict().keys()
@@ -101,8 +121,9 @@ def forecast_config(models):
     )
 
 
+@pytest.mark.parametrize("chunk", [None, 2])
 @torch.no_grad()
-def test_forecast_windows_match_pretraining_views_and_exclude_future(models, forecast_config, tmp_path):
+def test_forecast_windows_match_pretraining_views_and_exclude_future(models, forecast_config, tmp_path, chunk):
     pretrain, _ = models
     teacher = Sleep2worldPretrainModel(pretrain).eval()
     path = tmp_path / "teacher.ckpt"
@@ -113,6 +134,7 @@ def test_forecast_windows_match_pretraining_views_and_exclude_future(models, for
         },
         path,
     )
+    forecast_config.backbone = replace(forecast_config.backbone, chunk_tokens=chunk)
     model = Sleep2worldDownstreamModel(forecast_config, output_dim=5, is_seq=True).eval()
     model.load_pretrained_backbone(path)
     first, second = (ch.name for ch in pretrain.channels)
@@ -136,18 +158,26 @@ def test_forecast_windows_match_pretraining_views_and_exclude_future(models, for
             "target_pos": torch.tensor([[visible[-1] + 1, visible[-1] + 2]]),
             "target_len": torch.tensor([2]),
         }
+        full_hidden = teacher.encode_views({**batch, "views": views})
+        if chunk is not None:
+            views["chunk_tokens"] = torch.tensor([chunk])
         hidden = teacher.encode_views({**batch, "views": views})
         expected = teacher.predict_views(hidden, views)[:, -1]
         single = model.predict_future(batch, n, targets[i : i + 1], contexts[i : i + 1])
         torch.testing.assert_close(single, expected, rtol=0, atol=0)
+        actual_logits = model(batch, n, targets[i : i + 1], contexts[i : i + 1])
+        torch.testing.assert_close(actual_logits, model.head(expected), rtol=0, atol=0)
         torch.testing.assert_close(together[i : i + 1], single, rtol=1e-5, atol=1e-5)
+        if chunk is not None and i == 0:
+            # Absolute window [1, 2, 3] crosses the block boundary at position 2.
+            assert not torch.equal(actual_logits, model.head(teacher.predict_views(full_hidden, views)[:, -1]))
 
-    original = model.predict_future(batch, night[:1], targets[:1], contexts[:1])
+    original = model(batch, night[:1], targets[:1], contexts[:1])
     for tokens in batch["tokens"].values():
         tokens[4:8] = torch.randn_like(tokens[4:8])
-    assert torch.equal(model.predict_future(batch, night[:1], targets[:1], contexts[:1]), original)
+    assert torch.equal(model(batch, night[:1], targets[:1], contexts[:1]), original)
     batch["tokens"][first][2] = torch.randn(4)
-    assert not torch.equal(model.predict_future(batch, night[:1], targets[:1], contexts[:1]), original)
+    assert not torch.equal(model(batch, night[:1], targets[:1], contexts[:1]), original)
 
 
 def test_forecast_loads_ema_encoder_and_predictor_only(tmp_path, checkpoint, forecast_config):
@@ -227,6 +257,41 @@ def test_backbone_loads_all_and_only_ema_encoder_weights(tmp_path, models, check
     model.load_pretrained_backbone(path)
     for key, value in model.backbone.state_dict().items():
         torch.testing.assert_close(value, checkpoint["state_dict"][f"ema_model.{key}"], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("forecast", [False, True])
+@pytest.mark.parametrize(
+    "bounds,chunk,warn",
+    [
+        (None, None, False),
+        (None, 2, True),
+        ([2, 4], None, False),
+        ([2, 4], 1, True),
+        ([2, 4], 2, False),
+        ([2, 4], 4, False),
+        ([2, 4], 5, True),
+    ],
+)
+def test_downstream_ema_init_allows_chunk_changes(
+    tmp_path, models, checkpoint, forecast_config, forecast, bounds, chunk, warn, caplog
+):
+    config = forecast_config if forecast else models[1]
+    config = replace(config, backbone=replace(config.backbone, chunk_tokens=chunk))
+    saved = checkpoint["model_config"]["backbone"]
+    saved.pop("chunk_tokens", None)
+    if bounds is None:
+        saved.pop("chunk_attention", None)
+    else:
+        saved["chunk_attention"] = {"full_attention_ratio": 0.5, "chunk_tokens": bounds}
+    path = tmp_path / "teacher.ckpt"
+    torch.save(checkpoint, path)
+    model = Sleep2worldDownstreamModel(config, output_dim=5, is_seq=True)
+    model.load_pretrained_backbone(path)
+    assert torch.equal(model.backbone.fusion.query, checkpoint["state_dict"]["ema_model.fusion.query"])
+    assert len(caplog.records) == int(warn)
+    if warn:
+        assert caplog.records[0].levelname == "WARNING"
+        assert f"chunk_tokens={chunk}" in caplog.records[0].message
 
 
 @pytest.mark.parametrize("mismatch", ["missing_ema", "channels", "backbone", "missing_weight"])
