@@ -119,6 +119,8 @@ def validate_downstream_checkpoint(checkpoint, model_config) -> None:
             raise ValueError("Checkpoint and downstream config differ in model.predictor.")
         if forecast["lead_tokens"] != model_config.forecast.lead_tokens:
             raise ValueError("Checkpoint and downstream config differ in model.forecast.lead_tokens.")
+        if forecast.get("readout") != model_config.forecast.readout:
+            raise ValueError("Checkpoint and downstream config differ in model.forecast.readout.")
 
 
 def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> dict[str, torch.Tensor]:

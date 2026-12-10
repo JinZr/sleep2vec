@@ -26,7 +26,7 @@ if str(REPO_ROOT) not in sys.path:
 from sleep2world.common import apply_finetune_config, persist_run_config_and_args
 from sleep2world.data.loaders import build_finetune_dataloaders
 from sleep2world.distributed import has_rank_environment, is_rank_zero_process
-from sleep2world.results import save_prediction_csv, save_result_csv, save_training_run_manifest
+from sleep2world.results import save_lead_metrics_csv, save_prediction_csv, save_result_csv, save_training_run_manifest
 from sleep2world.schedulers import validate_finetune_scheduler_args
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
@@ -291,6 +291,7 @@ def supervised(args, config_bundle):
 
         result = {}
         prediction_csv_path = None
+        lead_metrics_csv_path = None
         if args.test_after_fit:
             if getattr(args, "export_predictions", False):
                 args.inference_prediction_csv_path = exp_root / "predictions.csv"
@@ -300,6 +301,9 @@ def supervised(args, config_bundle):
             result_args.ckpt_path = trainer.ckpt_path if ckpt_path in {"last", "best"} else ckpt_path
             if prediction_csv_path is not None:
                 save_prediction_csv(model.prediction_rows, str(prediction_csv_path), result_args)
+            if config_bundle.model.forecast is not None and config_bundle.model.forecast.readout == "all":
+                lead_metrics_csv_path = exp_root / "lead_metrics.csv"
+                save_lead_metrics_csv(model.lead_metric_rows, lead_metrics_csv_path)
             save_result_csv(result, args.results_csv_path, result_args)
         wandb_finish_attempted = True
         _finish_wandb_run(preexisting_wandb_run)
@@ -314,6 +318,7 @@ def supervised(args, config_bundle):
             last_checkpoint_path=periodic_checkpoint.last_model_path,
             results_csv_path=args.results_csv_path if args.test_after_fit else None,
             prediction_csv_path=prediction_csv_path,
+            lead_metrics_csv_path=lead_metrics_csv_path,
             metrics=result,
         )
     except BaseException:
@@ -415,7 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--forecast-train-targets",
         type=int,
         default=16,
-        help="Maximum scored forecast targets sampled per training night.",
+        help="Maximum number of forecast windows sampled per training night.",
     )
     parser.add_argument(
         "--forecast-window-batch-size", type=int, default=256, help="Maximum forecast windows per model forward pass."

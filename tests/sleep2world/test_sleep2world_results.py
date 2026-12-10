@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 
 from sleep2world.checkpoints import average_checkpoints, select_checkpoints
 from sleep2world.results import (
@@ -92,6 +93,55 @@ def test_checkpoint_info_reads_evaluated_weights_and_filename_fallback(tmp_path)
     torch.save({"epoch": 3, "global_step": 100}, best)
     info = _resolve_checkpoint_info(args)
     assert (info["ckpt_epoch"], info["ckpt_step"], info["ckpt_tag"]) == (3, 100, "epoch03_step100")
+
+
+@pytest.mark.parametrize("entrypoint", ["infer", "finetune"])
+@pytest.mark.parametrize("readout", ["all", "last"])
+def test_lead_metrics_csv_and_manifest(tmp_path, monkeypatch, entrypoint, readout):
+    from sleep2world import finetune, infer
+    from sleep2world.common import apply_finetune_config
+
+    config = yaml.safe_load(Path("configs/sleep2world/sleep2world_large_finetune_forecast_stage5_eeg.yaml").read_text())
+    config["model"]["forecast"].update(lead_tokens=2, readout=readout)
+    config["data"]["finetune_data_index"] = "synthetic.csv"
+    config_path = tmp_path / "forecast.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RANK", "0")
+    cli = ["--config", str(config_path), "--label-name", "stage5", "--ckpt-path", "best"]
+    rows = [{"lead_tokens": 1, "accuracy": 0.75}, {"lead_tokens": 2, "accuracy": 0.5}]
+    model = SimpleNamespace(lead_metric_rows=rows, prediction_rows=[])
+    trainer = SimpleNamespace(ckpt_path="epoch=2-step=30.ckpt", test=lambda **kwargs: [{"test_accuracy": 0.5}])
+    module = infer if entrypoint == "infer" else finetune
+    monkeypatch.setattr(module.pl, "Trainer", lambda **kwargs: trainer)
+    monkeypatch.setattr(module, "Sleep2worldFinetuning", lambda *args: model)
+    if entrypoint == "infer":
+        monkeypatch.setattr(module, "_build_inference_loader", lambda args: [])
+        args = infer.build_parser().parse_args([*cli, "--accelerator", "cpu", "--results-root", str(tmp_path)])
+        infer.run_inference(args)
+        paths = json.loads(args.manifest_path.read_text())["paths"]
+        expected = args.run_dir / "lead_metrics__stage5__test__epoch02_step30.csv"
+    else:
+        monkeypatch.setattr(module, "build_finetune_dataloaders", lambda **kwargs: ([], [], []))
+        monkeypatch.setattr(module, "WandbLogger", lambda **kwargs: None)
+        monkeypatch.setattr(module.pl, "seed_everything", lambda *args: None)
+        monkeypatch.setattr(module.torch, "set_float32_matmul_precision", lambda *args: None)
+        args = finetune.build_parser().parse_args(
+            [*cli, "--devices", "0", "--epochs", "0", "--results-csv-path", "r.csv"]
+        )
+        args.version = "test"
+        bundle, _ = apply_finetune_config(args)
+        finetune.supervised(args, bundle)
+        run_dir = Path("log-finetune/test")
+        paths = json.loads((run_dir / "run_manifest.json").read_text())
+        expected = run_dir / "lead_metrics.csv"
+    if readout == "all":
+        assert Path(paths["lead_metrics_csv_path"]) == expected
+        with expected.open(newline="") as stream:
+            assert list(csv.DictReader(stream)) == [{k: str(v) for k, v in row.items()} for row in rows]
+    else:
+        assert "lead_metrics_csv_path" not in paths
+        assert not expected.exists()
 
 
 def test_periodic_selection_and_checkpoint_average(tmp_path):

@@ -24,6 +24,7 @@ from sleep2world.results import (
     DEFAULT_INFERENCE_RESULTS_ROOT,
     prepare_inference_result_paths,
     save_inference_manifest,
+    save_lead_metrics_csv,
     save_prediction_csv,
     save_result_csv,
 )
@@ -200,7 +201,14 @@ def run_inference(args):
         save_result_csv(metrics, str(args.inference_metrics_csv_path), args)
         save_result_csv(metrics, str(args.inference_overview_csv_path), args)
         save_prediction_csv(prediction_rows, str(args.inference_prediction_csv_path), args)
-        save_inference_manifest(args, metrics, prediction_row_count=prediction_row_count)
+        lead_metrics_csv_path = None
+        if config_bundle.model.forecast is not None and config_bundle.model.forecast.readout == "all":
+            metrics_path = args.inference_metrics_csv_path
+            lead_metrics_csv_path = metrics_path.with_name(f"lead_{metrics_path.name}")
+            save_lead_metrics_csv(model.lead_metric_rows, lead_metrics_csv_path)
+        save_inference_manifest(
+            args, metrics, prediction_row_count=prediction_row_count, lead_metrics_csv_path=lead_metrics_csv_path
+        )
         if wandb_run is not None:
             try:
                 _log_inference_outputs_to_wandb(args, metrics, prediction_row_count)

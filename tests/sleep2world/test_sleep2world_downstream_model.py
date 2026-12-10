@@ -117,7 +117,7 @@ def forecast_config(models):
     return replace(
         finetune,
         predictor=pretrain.predictor,
-        forecast=ForecastConfig(train_context_tokens=[2, 4], eval_context_tokens=3, lead_tokens=2),
+        forecast=ForecastConfig(readout="last", train_context_tokens=[2, 4], eval_context_tokens=3, lead_tokens=2),
     )
 
 
@@ -229,6 +229,10 @@ def test_downstream_checkpoint_matches_forecast_mode_predictor_and_lead(models, 
     with pytest.raises(ValueError, match="predictor"):
         validate_downstream_checkpoint(
             checkpoint, replace(forecast_config, predictor=replace(forecast_config.predictor, num_attention_heads=1))
+        )
+    with pytest.raises(ValueError, match="readout"):
+        validate_downstream_checkpoint(
+            checkpoint, replace(forecast_config, forecast=replace(forecast_config.forecast, readout="all"))
         )
     with pytest.raises(ValueError, match="lead_tokens"):
         validate_downstream_checkpoint(

@@ -236,11 +236,17 @@ def save_prediction_csv(rows: Sequence[Mapping[str, Any]], csv_path: str, args: 
     print(f"Predictions written to {csv_path} [rows={len(df_new)}]")
 
 
+def save_lead_metrics_csv(rows: Sequence[Mapping[str, float]], csv_path: Path) -> None:
+    if is_rank_zero_process():
+        _write_result_csv(pd.DataFrame(rows), csv_path)
+
+
 def save_inference_manifest(
     args: Any,
     metrics: Mapping[str, Any] | None = None,
     *,
     prediction_row_count: int = 0,
+    lead_metrics_csv_path: Path | None = None,
 ) -> None:
     if not is_rank_zero_process():
         return
@@ -286,6 +292,8 @@ def save_inference_manifest(
         "metrics": dict(metrics or {}),
         "prediction_row_count": prediction_row_count,
     }
+    if lead_metrics_csv_path is not None:
+        manifest["paths"]["lead_metrics_csv_path"] = str(lead_metrics_csv_path)
     if getattr(args, "forecast_context_tokens", None) is not None:
         manifest["runtime"]["forecast_context_tokens"] = args.forecast_context_tokens
     _write_json_atomic(_json_safe(manifest), Path(manifest_path))
@@ -303,6 +311,7 @@ def save_training_run_manifest(
     last_checkpoint_path: str | Path | None = None,
     results_csv_path: str | Path | None = None,
     prediction_csv_path: str | Path | None = None,
+    lead_metrics_csv_path: Path | None = None,
     metrics: Mapping[str, Any] | None = None,
 ) -> None:
     if not is_rank_zero_process():
@@ -330,6 +339,8 @@ def save_training_run_manifest(
         "metrics": dict(metrics or {}),
         "git": _git_manifest(),
     }
+    if lead_metrics_csv_path is not None:
+        manifest["lead_metrics_csv_path"] = str(lead_metrics_csv_path)
     _write_json_atomic(_json_safe(manifest), path)
 
 

@@ -11,6 +11,8 @@
 #   The task requires sequence classification with 30 outputs and maximizes val_ahi_pearson or val_ahi_event_f1.
 #   The loader skips a night if ah_event has more complete tokens than its window, capped by data.max_tokens.
 # Example starting values:
+#   This example selects checkpoints by val_ahi_pearson. Choose finetune.task.monitor from the allowed metrics
+#   for your experiment.
 #   These are experiment choices, not recommendations. Every channel in data.input_channels is required. Here,
 #   nights without ppg are excluded.
 #   The full preset with this tokenizer override trains channel fusion, the encoder and the output head. The

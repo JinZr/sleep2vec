@@ -37,7 +37,7 @@ class Sleep2worldDownstreamModel(nn.Module):
             nn.Linear(hidden_dim, output_dim),
         )
 
-    def predict_future(self, batch, night, target_pos, context_tokens):
+    def predict_future(self, batch, night, target_pos, context_tokens, *, all_leads=False):
         lead = self.model_config.forecast.lead_tokens
         end = target_pos - lead
         slots = torch.arange(int(context_tokens.max()), device=night.device)
@@ -54,13 +54,18 @@ class Sleep2worldDownstreamModel(nn.Module):
             views["chunk_tokens"] = torch.full_like(night, self.model_config.backbone.chunk_tokens)
         hidden = self.backbone.encode_views({**batch, "views": views})
         future_pos = end[:, None] + torch.arange(1, lead + 1, device=night.device)
-        return self.predictor(hidden, visible_pos, context_tokens, future_pos, torch.full_like(night, lead))[:, -1]
+        target_len = torch.full_like(night, lead)
+        if all_leads:
+            target_len = target_len.minimum(batch["length"][night] - end - 1)
+            future_pos = future_pos.masked_fill(future_pos >= batch["length"][night, None], 0)
+        future = self.predictor(hidden, visible_pos, context_tokens, future_pos, target_len)
+        return future if all_leads else future[:, -1]
 
-    def forward(self, batch, night=None, target_pos=None, context_tokens=None):
+    def forward(self, batch, night=None, target_pos=None, context_tokens=None, *, all_leads=False):
         if self.model_config.forecast is not None:
             if night is None or target_pos is None or context_tokens is None:
                 raise ValueError("Forecast logits require night, target_pos and context_tokens.")
-            return self.head(self.predict_future(batch, night, target_pos, context_tokens))
+            return self.head(self.predict_future(batch, night, target_pos, context_tokens, all_leads=all_leads))
         hidden = self.backbone.encode_night(batch, chunk_tokens=self.model_config.backbone.chunk_tokens)
         if not self.is_seq:
             hidden = self.temporal_agg(hidden, batch["length"])

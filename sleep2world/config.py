@@ -424,6 +424,7 @@ class ForecastConfig:
     train_context_tokens: list[int]
     eval_context_tokens: int
     lead_tokens: int
+    readout: str
 
     def __post_init__(self):
         bounds = self.train_context_tokens
@@ -435,6 +436,8 @@ class ForecastConfig:
             raise ValueError("model.forecast.train_context_tokens must have min <= max.")
         _positive_int(self.eval_context_tokens, "model.forecast.eval_context_tokens")
         _positive_int(self.lead_tokens, "model.forecast.lead_tokens")
+        if self.readout not in ("last", "all"):
+            raise ValueError("model.forecast.readout must be last or all.")
 
 
 @dataclass

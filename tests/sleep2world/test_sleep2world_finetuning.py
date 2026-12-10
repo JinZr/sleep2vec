@@ -35,7 +35,7 @@ def _module_inputs(tmp_path, label, preset="full", input_channels=None, forecast
     model["head"]["name"] = "regression" if label == "age" else "classification"
     if forecast:
         model["predictor"] = dict(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16)
-        model["forecast"] = dict(lead_tokens=1, train_context_tokens=[1, 3], eval_context_tokens=2)
+        model["forecast"] = dict(readout="last", lead_tokens=1, train_context_tokens=[1, 3], eval_context_tokens=2)
     cfg["data"]["input_channels"] = (
         input_channels if input_channels is not None else [ch["name"] for ch in model["channels"]]
     )
@@ -445,6 +445,60 @@ def test_arousal_coarse_rejects_noncontiguous_record(tmp_path):
             module.validation_step(batch, 0)
 
 
+@pytest.mark.parametrize("label", ["stage5", "arousal_coarse"])
+def test_all_lead_metrics_include_scored_nights_from_other_ranks(tmp_path, monkeypatch, label):
+    from sleep2world import sleep2world_finetuning as ft
+
+    args, bundle = _module_inputs(tmp_path, label, forecast=True)
+    bundle.model.forecast.readout = "all"
+    bundle.model.forecast.lead_tokens = 2
+    args.forecast_context_tokens = 1
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    labels = [torch.tensor([0, 1, 2]), torch.tensor([1, 0])]
+    if label == "arousal_coarse":
+        labels = [(night > 0).long()[:, None].expand(-1, 30) for night in labels]
+        module._event_eval_threshold = 0.5
+    batch = _batch(labels)
+    batch["tst"] = torch.tensor([2.0, 3.0])
+    monkeypatch.setattr(module, "log", lambda *args, **kwargs: None)
+    with torch.no_grad():
+        module.test_step(batch, 0)
+        module.on_test_epoch_end()
+        expected = module.lead_metric_rows
+        module.test_step(batch, 0)
+
+    # Only rank one has scored nights. Replay its collective submissions at rank zero.
+    rank = 1
+    pending = []
+
+    def gather(outputs, gathered, dst=0):
+        if rank == 1:
+            pending.append(list(outputs))
+            if gathered is not None:
+                gathered[:] = [[], outputs]
+        else:
+            gathered[:] = [outputs, pending.pop(0)]
+
+    def broadcast(payload, src):
+        if rank == 1:
+            payload[0] = {}
+
+    monkeypatch.setattr(ft, "is_torch_distributed_ready", lambda: True)
+    monkeypatch.setattr(ft, "get_rank_world_size", lambda: (rank, 2))
+    monkeypatch.setattr(ft.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(ft.dist, "all_gather_object", lambda gathered, outputs: gather(outputs, gathered))
+    monkeypatch.setattr(ft.dist, "gather_object", gather)
+    monkeypatch.setattr(ft.dist, "broadcast_object_list", broadcast)
+    module.on_test_epoch_end()
+    assert module.lead_metric_rows == []
+    rank = 0
+    module.on_test_epoch_end()
+    assert not pending
+    assert [row["lead_tokens"] for row in module.lead_metric_rows] == [1, 2]
+    for result, reference in zip(module.lead_metric_rows, expected, strict=True):
+        assert result == pytest.approx(reference, rel=0, abs=0, nan_ok=True)
+
+
 def test_weighted_validation_loss_uses_target_weights_across_batches(tmp_path):
     args, bundle = _module_inputs(tmp_path, "stage5")
     module = Sleep2worldFinetuning(args, bundle).eval()
@@ -653,3 +707,170 @@ def test_absent_trainable_tokenizer_is_skipped_and_gets_no_gradient(tmp_path):
         absent.assert_not_called()
     assert all(p.requires_grad and p.grad is None for p in tokenizers["breath"].parameters())
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in tokenizers["heartbeat"].parameters())
+
+
+@pytest.mark.parametrize("label", ["stage5", "ahi", "arousal_coarse"])
+def test_all_forecast_train_uses_same_windows_and_scores_each_valid_lead(tmp_path, label):
+    args, bundle = _module_inputs(tmp_path, label, forecast=True)
+    cfg = bundle.model.forecast
+    cfg.lead_tokens = 3
+    args.pos_weight = [2.0] * 30 if label != "stage5" else None
+    module = Sleep2worldFinetuning(args, bundle)
+    labels = torch.tensor([[0, 1, 2, 3, -1, 4, 0], [1, 0, -1, 3, 4, 1, -1]])
+    if module.is_event_task:
+        valid = labels != -1
+        labels = (labels.unsqueeze(-1) + torch.arange(30)) % 2
+        labels[~valid] = -1
+        labels[:, :, 10] = -1
+    batch = {"length": torch.tensor([7, 6]), "labels": labels}
+    generator = torch.Generator().manual_seed(49)
+    scores = torch.randn(2, 7, 3, args.output_dim, generator=generator)
+
+    def forward(batch, night, pos, ctx, *, all_leads=False):
+        return scores[night, pos] if all_leads else scores[night, pos, -1]
+
+    windows = []
+    for cfg.readout in ("last", "all"):
+        module._event_train_counts = [0] * 4
+        with torch.random.fork_rng(devices=[]), patch.object(module.model, "forward", side_effect=forward) as calls:
+            torch.manual_seed(34)
+            with patch.object(module, "log"):
+                loss = module.training_step(batch, 0)
+        windows.append(torch.cat([torch.stack(call.args[1:], dim=1) for call in calls.call_args_list]))
+    assert torch.equal(*windows)
+    night, pos, _ = windows[-1].T
+    truth = labels[night[:, None], pos[:, None] + torch.arange(-2, 1)]
+    valid = truth != -1
+    if module.is_event_task:
+        logits = scores[night, pos][valid]
+        positive = truth[valid].bool()
+        expected = torch.where(positive, 2 * F.softplus(-logits), F.softplus(logits)).mean()
+        predicted = logits >= 0
+        assert module._event_train_counts == [
+            int(x.sum())
+            for x in (predicted & positive, predicted & ~positive, ~predicted & ~positive, ~predicted & positive)
+        ]
+    else:
+        expected = F.cross_entropy(scores[night, pos][valid], truth[valid], weight=module._class_weights)
+    torch.testing.assert_close(loss, expected)
+
+
+@torch.no_grad()
+def test_all_forecast_test_uses_matching_absolute_windows_and_masks_tail_positions(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "stage5", forecast=True)
+    cfg = bundle.model.forecast
+    cfg.lead_tokens = 3
+    cfg.readout = "all"
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    model = module._get_eval_model()
+    batch = {
+        "length": torch.tensor([7]),
+        "labels": torch.tensor([[3, 2, 4, 2, 0, 3, 4]]),
+        "tokens": {"breath": torch.randn(7, 4)},
+        "available_channel_mask": torch.tensor([[False, True]]),
+        "path": ["night"],
+    }
+
+    def capture(stage):
+        with patch.object(module, "_score_logits", wraps=module._score_logits) as score_logits:
+            module._shared_step(batch, stage, model)
+        return [(call.args[2], call.args[5]) for call in score_logits.call_args_list]
+
+    with patch.object(model.predictor, "forward", wraps=model.predictor.forward) as predictor:
+        per_lead = capture("test")
+    target_positions = torch.cat([call.args[3] for call in predictor.call_args_list])
+    target_lengths = torch.cat([call.args[4] for call in predictor.call_args_list])
+    assert target_positions.tolist() == [[2, 3, 4], [3, 4, 5], [4, 5, 6], [5, 6, 0], [6, 0, 0]]
+    assert target_lengths.tolist() == [3, 3, 3, 2, 1]
+    assert len(per_lead) == 3
+    for logits, mask in per_lead:
+        assert mask.tolist() == [[False] * 4 + [True] * 3]
+        assert logits[mask].isfinite().all()
+    (val_all,) = capture("val")
+    cfg.readout = "last"
+    (val_last,) = capture("val")
+    assert all(torch.equal(x, y) for x, y in zip(val_all, val_last))
+    torch.testing.assert_close(per_lead[-1][0], val_last[0], rtol=1e-5, atol=1e-6)
+    cfg.readout = "all"
+    for lead, (logits, _) in enumerate(per_lead, start=1):
+        end = 6 - lead
+        signal = batch["tokens"]["breath"]
+        original = signal.clone()
+        signal[end + 1 :] += 10
+        changed = capture("test")[lead - 1][0]
+        assert torch.equal(logits[0, 6], changed[0, 6])
+        signal[end] += 10
+        assert not torch.equal(logits[0, 6], capture("test")[lead - 1][0][0, 6])
+        signal.copy_(original)
+
+
+@pytest.mark.parametrize("label", ["stage5", "ahi", "arousal_coarse"])
+def test_forecast_lead_table_reuses_primary_metrics_export_and_event_threshold(tmp_path, label):
+    args, bundle = _module_inputs(tmp_path, label, forecast=True)
+    cfg = bundle.model.forecast
+    cfg.lead_tokens, cfg.readout = 2, "all"
+    args.inference_prediction_csv_path = "predictions.csv"
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    if module.is_event_task:
+        module._event_eval_threshold = 0.7
+    truth = torch.tensor([[0, 0, 0, 1, 2, 3], [4, 4, 4, 4, 3, 2]])
+    if module.is_event_task:
+        truth = ((truth[:, :, None] + torch.arange(30) // 15) % 2).float()
+    batch = {
+        "length": torch.tensor([6, 5]),
+        "labels": truth,
+        "path": ["one", "two"],
+        "ahi": [1.5, 1.0],
+        "stage5": torch.full((2, 6), 2),
+        "tst": [2.0, 2.5],
+    }
+
+    def parallel_scores(batch, night, target, ctx, *, all_leads):
+        assert all_leads
+        pos = target[:, None] + torch.arange(-1, 1)
+        labels = truth[night[:, None], pos.clamp_max(5)]
+        if module.is_event_task:
+            scores = torch.where(labels == 1, 0.9, 0.6)
+            scores[:, 0] = 0.6
+            return scores.logit()
+        labels[:, 0] = (labels[:, 0] + 1) % 5
+        return F.one_hot(labels, num_classes=5).float()
+
+    metrics = {}
+    with (
+        patch.object(module._get_eval_model(), "forward", side_effect=parallel_scores),
+        patch.object(module, "log", side_effect=lambda k, v, **kw: metrics.update({k.removeprefix("test_"): v.item()})),
+    ):
+        module.test_step(batch, 0)
+        module.on_test_epoch_end()
+    checkpoint = {}
+    module.on_save_checkpoint(checkpoint)
+    assert checkpoint["model_config"]["forecast"]["readout"] == "all"
+    first, last = module.lead_metric_rows
+    assert first.keys() == last.keys() == {"lead_tokens", *metrics}
+    assert first["lead_tokens"] == 1 and last["lead_tokens"] == 2
+    for key, value in metrics.items():
+        assert value == last[key] or (math.isnan(value) and math.isnan(last[key]))
+    assert first["loss"] > last["loss"]
+    assert len(module.prediction_rows) == 2
+    if module.is_event_task:
+        assert first[f"{label}_opt_threshold"] == last[f"{label}_opt_threshold"] == 0.7
+        assert first[f"{label}_event_f1"] == 0 < last[f"{label}_event_f1"]
+    else:
+        assert first["accuracy"] == 0 and last["accuracy"] == 1
+        assert module.prediction_rows[0]["prediction_full"] == [-1, -1, -1, 1, 2, 3]
+
+
+def test_single_lead_readout_keeps_the_primary_row_with_short_nights(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "stage5", forecast=True)
+    bundle.model.forecast.readout = "all"
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    batch = _batch([torch.tensor([0, 1, 4]), torch.tensor([0, 1])])
+    args.inference_prediction_csv_path = "predictions.csv"
+    with patch.object(module, "log"), torch.no_grad():
+        module.test_step(batch, 0)
+        module.on_test_epoch_end()
+    (row,) = module.lead_metric_rows
+    assert row["lead_tokens"] == 1
+    assert [r["n_predictions"] for r in module.prediction_rows] == [1, 0]
+    assert row["loss"] > 0

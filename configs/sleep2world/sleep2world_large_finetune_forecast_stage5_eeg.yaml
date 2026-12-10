@@ -9,10 +9,13 @@
 #   attention settings. Forecasting also requires a matching model.predictor.
 #   The task requires sequence classification with five outputs. Allowed monitors are val_accuracy, val_f1_macro,
 #   val_f1_weighted and val_cohen_kappa, all maximized.
-#   One run uses one lead. The head reads only the last predictor embedding, lead_tokens after the context ends.
+#   With readout: last, the head reads the final lead. With readout: all, it trains on every lead and reports
+#   each lead at test time. Validation and the main test metrics use the final lead in both modes.
 #   At evaluation, the first eval_context_tokens + lead_tokens - 1 tokens have no predictions or loss. Stage
 #   metrics exclude them.
 # Example starting values:
+#   This example selects checkpoints by val_accuracy. Choose finetune.task.monitor from the allowed metrics
+#   for your experiment.
 #   These are experiment choices, not recommendations. Every channel in data.input_channels is required. Here,
 #   nights without eeg_original are excluded.
 #   The head_only preset trains the output head and freezes the tokenizers, fusion, encoder and predictor.
@@ -38,6 +41,7 @@ model:
     num_attention_heads: 6
     intermediate_size: 1536
   forecast:
+    readout: last
     train_context_tokens: [60, 240]
     eval_context_tokens: 60
     lead_tokens: 20

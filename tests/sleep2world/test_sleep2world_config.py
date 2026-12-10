@@ -346,6 +346,7 @@ def test_forecast_example_uses_pretrain_predictor_and_eeg():
     assert args.input_channels == ["eeg_original"]
     assert model.forecast.train_context_tokens == [60, 240]
     assert model.forecast.lead_tokens == 20
+    assert model.forecast.readout == "last"
     assert args.forecast_context_tokens == model.forecast.eval_context_tokens == 60
     assert {name for name, group in bundle.finetune.tuning.groups.items() if group.train} == {"head"}
 
@@ -381,6 +382,8 @@ def test_forecast_and_predictor_are_required_together(tmp_path, key):
         ("train_context_tokens", [True, 3]),
         ("eval_context_tokens", 0),
         ("lead_tokens", None),
+        ("readout", None),
+        ("readout", "first"),
     ],
 )
 def test_forecast_bounds_and_required_keys(tmp_path, key, value):

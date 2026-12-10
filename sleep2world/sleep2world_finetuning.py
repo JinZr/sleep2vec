@@ -69,6 +69,11 @@ class Sleep2worldFinetuning(pl.LightningModule):
             persistent=False,
         )
         self._stage_outputs = {"train": [], "val": [], "test": []}
+        forecast = self.model_config.forecast
+        self._lead_test_outputs = (
+            [[] for _ in range(forecast.lead_tokens - 1)] if forecast and forecast.readout == "all" else []
+        )
+        self.lead_metric_rows = []
         self._prediction_records = []
         self.prediction_rows = []
         self.is_event_task = args.label_name in ("ahi", "arousal_coarse")
@@ -134,7 +139,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def _get_eval_model(self):
         return self.model_averager.eval_model() if self.model_averager is not None else self.model
 
-    def _event_step(self, batch, logits, labels, stage):
+    def _event_step(self, batch, logits, labels, stage, outputs):
         valid = labels != -1
         count = int(valid.sum())
         if count == 0:
@@ -179,7 +184,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
                         "second_valid_mask": valid_seconds.cpu().numpy(),
                     }
                 )
-        self._stage_outputs[stage].append((records, loss.detach().item() * count, count))
+        outputs.append((records, loss.detach().item() * count, count))
 
     def _event_train_metrics(self):
         counts = torch.tensor(self._event_train_counts, dtype=torch.long, device=self.device)
@@ -199,7 +204,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
             ),
         }
 
-    def _event_eval_metrics(self, stage, outputs):
+    def _event_eval_metrics(self, stage, outputs, export_predictions):
         if not outputs:
             if self.args.label_name == "arousal_coarse" and stage == "val":
                 raise ValueError("Cannot fit arousal_coarse threshold without scored validation events.")
@@ -211,24 +216,24 @@ class Sleep2worldFinetuning(pl.LightningModule):
             raise ValueError(f"Test/inference requires a validation-fitted {self.args.label_name}_eval_threshold.")
         if self.args.label_name == "arousal_coarse":
             metrics, _ = compute_arousal_coarse_metrics(records, threshold=threshold)
-            if stage == "test" and prediction_export_enabled(self.args):
+            if export_predictions:
                 self.prediction_rows = build_arousal_coarse_prediction_rows(records, threshold)
         elif stage == "val":
             thresholds = getattr(self.args, "ahi_val_search_thresholds", AHI_FINE_THRESHOLD_GRID)
             metrics, _ = compute_ahi_event_metrics(records, search_thresholds=thresholds)
         else:
             metrics, _ = compute_ahi_event_metrics(records, threshold=threshold)
-            if prediction_export_enabled(self.args):
+            if export_predictions:
                 self.prediction_rows = build_ahi_prediction_rows(records, threshold)
         metrics["loss"] = sum(loss_sums) / sum(counts)
         return metrics
 
-    def _finalize_event_epoch(self, stage, outputs):
+    def _event_epoch_metrics(self, stage, outputs, export_predictions):
         rank, world_size = get_rank_world_size()
         if stage == "train":
             metrics = self._event_train_metrics()
         elif world_size == 1:
-            metrics = self._event_eval_metrics(stage, outputs)
+            metrics = self._event_eval_metrics(stage, outputs, export_predictions)
         else:
             gathered = [None] * world_size if rank == 0 else None
             dist.gather_object(outputs, gathered, dst=0)
@@ -236,7 +241,9 @@ class Sleep2worldFinetuning(pl.LightningModule):
             payload = [None, None, None]
             if rank == 0:
                 try:
-                    payload[0] = self._event_eval_metrics(stage, [batch for part in gathered for batch in part])
+                    payload[0] = self._event_eval_metrics(
+                        stage, [batch for part in gathered for batch in part], export_predictions
+                    )
                 except Exception as exc:
                     payload[1:] = [type(exc).__name__, str(exc)]
             dist.broadcast_object_list(payload, src=0)
@@ -247,8 +254,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
                 raise RuntimeError(error_message)
         if metrics and stage == "val":
             self._event_eval_threshold = metrics[f"{self.args.label_name}_opt_threshold"]
-        for name, value in metrics.items():
-            self.log(f"{stage}_{name}", float(value), prog_bar=stage != "train", sync_dist=False, on_epoch=True)
+        return metrics
 
     def train(self, mode=True):
         super().train(mode)
@@ -260,7 +266,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
                 self.model.predictor.eval()
         return self
 
-    def _forecast_logits(self, batch, stage, model):
+    def _forecast_windows(self, batch, stage, model, *, all_leads):
         cfg = self.model_config.forecast
         labels = batch["labels"]
         positions = torch.arange(labels.size(1), device=labels.device)
@@ -274,7 +280,12 @@ class Sleep2worldFinetuning(pl.LightningModule):
                 if len(candidates) > self.args.forecast_train_targets:
                     order = torch.randperm(len(candidates), device=labels.device)
                     row[candidates[order[self.args.forecast_train_targets :]]] = False
-        night, target = torch.where(selected)
+        if all_leads and stage == "test":
+            # The nominal kth target may extend beyond the night for the final k-1 windows.
+            night, end = torch.where((positions >= min_context - 1) & (positions < batch["length"][:, None] - 1))
+            target = end + cfg.lead_tokens
+        else:
+            night, target = torch.where(selected)
         if stage == "train":
             upper = (target - cfg.lead_tokens + 1).clamp(max=cfg.train_context_tokens[1])
             contexts = target.new_tensor([torch.randint(min_context, bound + 1, ()).item() for bound in upper.tolist()])
@@ -285,8 +296,14 @@ class Sleep2worldFinetuning(pl.LightningModule):
         chunks = []
         for start in range(0, len(target), window_batch_size):
             window = slice(start, start + window_batch_size)
-            chunks.append(model(batch, night[window], target[window], contexts[window]))
-        scores = torch.cat(chunks) if chunks else labels.new_empty((0, self.args.output_dim), dtype=torch.float32)
+            args = (batch, night[window], target[window], contexts[window])
+            chunks.append(model(*args, all_leads=True) if all_leads else model(*args))
+        shape = (0, cfg.lead_tokens, self.args.output_dim) if all_leads else (0, self.args.output_dim)
+        scores = torch.cat(chunks) if chunks else labels.new_empty(shape, dtype=torch.float32)
+        return scores, night, target, selected
+
+    def _forecast_logits(self, batch, stage, model):
+        scores, night, target, selected = self._forecast_windows(batch, stage, model, all_leads=False)
         logits = scores.new_zeros((*selected.shape, self.args.output_dim))
         logits[night, target] = scores
         return logits, selected
@@ -294,16 +311,39 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def _shared_step(self, batch, stage: str, model=None):
         model = self.model if model is None else model
         labels = batch["labels"]
+        outputs = self._stage_outputs[stage]
         predicted_mask = None
-        if self.model_config.forecast is None:
+        cfg = self.model_config.forecast
+        if cfg is None:
             logits = model(batch)
+        elif cfg.readout == "all" and stage != "val":
+            scores, night, target, predicted_mask = self._forecast_windows(batch, stage, model, all_leads=True)
+            if stage == "train":
+                positions = target[:, None] + torch.arange(1 - cfg.lead_tokens, 1, device=target.device)
+                labels = labels[night[:, None], positions]
+                return self._score_logits(batch, stage, scores, labels, outputs)
+            for lead, lead_outputs in enumerate([*self._lead_test_outputs, outputs], start=1):
+                pos = target - cfg.lead_tokens + lead
+                valid = (pos >= self.args.forecast_context_tokens + cfg.lead_tokens - 1) & (
+                    pos < batch["length"][night]
+                )
+                logits = scores.new_zeros((*predicted_mask.shape, self.args.output_dim))
+                logits[night[valid], pos[valid]] = scores[valid, lead - 1]
+                self._score_logits(
+                    batch, stage, logits, labels, lead_outputs, predicted_mask, export=lead == cfg.lead_tokens
+                )
+            return
         else:
             logits, predicted_mask = self._forecast_logits(batch, stage, model)
+        return self._score_logits(batch, stage, logits, labels, outputs, predicted_mask, export=stage == "test")
+
+    def _score_logits(self, batch, stage, logits, labels, outputs, predicted_mask=None, *, export=False):
+        if predicted_mask is not None:
             mask = predicted_mask.unsqueeze(-1) if self.is_event_task else predicted_mask
             labels = labels.masked_fill(~mask, -1)
         if self.is_event_task:
-            return self._event_step(batch, logits, labels, stage)
-        if stage == "test" and prediction_export_enabled(self.args):
+            return self._event_step(batch, logits, labels, stage, outputs)
+        if export and prediction_export_enabled(self.args):
             self._prediction_records.extend(
                 extract_prediction_records(self.args, batch, logits, labels, predicted_mask)
             )
@@ -332,7 +372,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
         paths = None
         if stage != "train" and self.args.is_classification and not self.args.is_seq:
             paths = np.asarray(batch["path"])[valid.cpu().numpy()]
-        self._stage_outputs[stage].append(
+        outputs.append(
             (preds.cpu().numpy(), targets.cpu().numpy(), paths, loss.detach().item() * loss_weight, loss_weight)
         )
         if stage == "train":
@@ -348,16 +388,13 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def test_step(self, batch, batch_idx):
         self._shared_step(batch, stage="test", model=self._get_eval_model())
 
-    def _finalize_epoch(self, stage):
-        outputs = self._stage_outputs[stage]
-        self._stage_outputs[stage] = []
+    def _epoch_metrics(self, stage, outputs, *, export=False):
         if self.is_event_task:
-            self._finalize_event_epoch(stage, outputs)
-            return
+            return self._event_epoch_metrics(stage, outputs, export and prediction_export_enabled(self.args))
         if stage != "train":
             outputs = _gather_eval_records(outputs)
         if not outputs:
-            return
+            return {}
         preds, gts, paths, loss_sums, loss_weights = zip(*outputs)
         preds = np.concatenate(preds)
         gts = np.concatenate(gts)
@@ -376,9 +413,32 @@ class Sleep2worldFinetuning(pl.LightningModule):
                 gts[first], preds[first], include_binary_probability_metrics=True, **options
             )
             metrics.update({f"episode_{name}": value for name, value in episode.items()})
+        return metrics
+
+    def _finalize_epoch(self, stage):
+        outputs = self._stage_outputs[stage]
+        self._stage_outputs[stage] = []
+        metrics = self._epoch_metrics(stage, outputs, export=stage == "test")
+        forecast = self.model_config.forecast
+        all_leads = stage == "test" and forecast is not None and forecast.readout == "all"
+        if all_leads:
+            rank, _ = get_rank_world_size()
+            self.lead_metric_rows = []
+            for lead, outputs in enumerate(self._lead_test_outputs, start=1):
+                row = self._epoch_metrics(stage, outputs)
+                outputs.clear()
+                if rank == 0:
+                    self.lead_metric_rows.append({"lead_tokens": lead, **row})
+            if rank == 0:
+                self.lead_metric_rows.append({"lead_tokens": forecast.lead_tokens, **metrics})
         for name, value in metrics.items():
             self.log(
-                f"{stage}_{name}", float(value), prog_bar=stage != "train", sync_dist=stage == "train", on_epoch=True
+                f"{stage}_{name}",
+                torch.tensor(float(value), dtype=torch.float64, device=self.device) if all_leads else float(value),
+                prog_bar=stage != "train",
+                sync_dist=stage == "train" and not self.is_event_task,
+                on_epoch=True,
+                batch_size=1 if all_leads else None,
             )
 
     def on_train_epoch_end(self):

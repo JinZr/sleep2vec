@@ -10,6 +10,8 @@
 #   The task requires sequence classification with five outputs. Allowed monitors are val_accuracy, val_f1_macro,
 #   val_f1_weighted and val_cohen_kappa, all maximized.
 # Example starting values:
+#   This example selects checkpoints by val_accuracy. Choose finetune.task.monitor from the allowed metrics
+#   for your experiment.
 #   These are experiment choices, not recommendations. Every channel in data.input_channels is required. Here,
 #   nights without ppg are excluded.
 #   The full preset with this tokenizer override trains channel fusion, the encoder and the output head. The
