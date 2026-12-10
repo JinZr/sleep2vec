@@ -1,3 +1,27 @@
+# Purpose:
+#   Use whole-night PPG offline to predict 30 one-second respiratory event labels for each 30-second token with
+#   the ahi task.
+# Run with:
+#   To initialize from pretraining, supply this file and the following paths.
+#   python -m sleep2world.finetune --config <this-file> --label-name ahi --results-csv-path <results.csv> --pretrained-backbone-path <pretrain.ckpt>
+#   Set exactly one of data.finetune_data_index (CSV) and data.finetune_preset_path (preset pickle).
+# Fixed by contract:
+#   Pretrained initialization requires matching ordered model.channels and model.backbone, except for chunk
+#   attention settings.
+#   The task requires sequence classification with 30 outputs and maximizes val_ahi_pearson or val_ahi_event_f1.
+#   The loader skips a night if ah_event has more complete tokens than its window, capped by data.max_tokens.
+# Example starting values:
+#   These are experiment choices, not recommendations. Every channel in data.input_channels is required. Here,
+#   nights without ppg are excluded.
+#   The full preset with this tokenizer override trains channel fusion, the encoder and the output head. The
+#   tokenizers stay frozen.
+#   Set learning rate, epochs and batch size on the command line.
+# Resulting checkpoint:
+#   The saved encoder and fusion weights can change from their pretrained initialization.
+#   The checkpoint stores both the live model and its exponential moving average (EMA). Validation and test use
+#   the EMA model here.
+#   After validation fits the threshold, the checkpoint stores ahi_eval_threshold. Test and inference require it.
+#   Inference accepts one checkpoint.
 model:
   backbone:
     name: roformer

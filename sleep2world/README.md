@@ -18,6 +18,8 @@ The RoFormer accepts optional absolute `position_ids` of shape `[batch, length]`
 
 ## Configuration
 
+Use the five headings at the start of each example YAML for new examples as well. **Purpose** identifies the task, **Run with** gives the entrypoint and required inputs, **Fixed by contract** explains what must match, **Example starting values** identifies experimental choices, and **Resulting checkpoint** explains what is saved and how it is used.
+
 The [large pretraining config](../configs/sleep2world/sleep2world_large_pretrain.yaml) specifies four blocks.
 
 - `model` defines the RoFormer backbone, projection head, predictor, and ordered channels. All tokenizers have the same output width.

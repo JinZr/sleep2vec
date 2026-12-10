@@ -1,3 +1,31 @@
+# Purpose:
+#   Use PPG to forecast 30 one-second respiratory event labels for a future 30-second token with the ahi task.
+# Run with:
+#   To initialize from pretraining, supply this file and the following paths.
+#   python -m sleep2world.finetune --config <this-file> --label-name ahi --results-csv-path <results.csv> --pretrained-backbone-path <pretrain.ckpt>
+#   Set exactly one of data.finetune_data_index (CSV) and data.finetune_preset_path (preset pickle).
+# Fixed by contract:
+#   Pretrained initialization requires matching ordered model.channels and model.backbone, except for chunk
+#   attention settings. Forecasting also requires a matching model.predictor.
+#   The task requires sequence classification with 30 outputs and maximizes val_ahi_pearson or val_ahi_event_f1.
+#   The loader skips a night if ah_event has more complete tokens than its window, capped by data.max_tokens.
+#   One run uses one lead. The head reads only the last predictor embedding, lead_tokens after the context ends.
+#   At evaluation, the first eval_context_tokens + lead_tokens - 1 tokens have no predictions or loss. Event
+#   metrics exclude them, but the whole-night reference index includes the prefix.
+# Example starting values:
+#   These are experiment choices, not recommendations. Every channel in data.input_channels is required. Here,
+#   nights without ppg are excluded.
+#   The head_only preset trains the output head and freezes the tokenizers, fusion, encoder and predictor.
+#   This example uses a lead of 4 tokens, training contexts of 60 to 240 and an evaluation context of 60. The
+#   pretraining example draws future blocks of 4, 20 or 60 and crops of 60 to 240 tokens. Forecast settings can
+#   fall outside those values.
+#   Set learning rate, epochs and batch size on the command line.
+# Resulting checkpoint:
+#   The live model retains the loaded encoder and predictor weights alongside the trained head.
+#   The checkpoint stores both the live model and its exponential moving average (EMA). Validation and test use
+#   the EMA model here.
+#   After validation fits the threshold, the checkpoint stores ahi_eval_threshold. Test and inference require it.
+#   Inference accepts one checkpoint.
 model:
   backbone:
     name: roformer

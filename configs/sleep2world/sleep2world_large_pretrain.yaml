@@ -1,3 +1,26 @@
+# Purpose:
+#   Pretrain on whole nights without task labels. The student predicts teacher embeddings at hidden and future
+#   positions.
+# Run with:
+#   Supply this file, a run name and one data source on the command line.
+#   python -m sleep2world.pretrain --config <this-file> --version-name <run-name> --pretrain-data-index <index.csv>
+#   To use a preset, replace --pretrain-data-index with --pretrain-preset-path <preset.pkl>.
+# Fixed by contract:
+#   Pretraining requires an enabled exponential moving average (EMA) teacher. The data.views settings define which
+#   positions the student sees and which teacher states it must predict.
+#   With probe and backbone.chunk_attention omitted, there is no staging probe and the encoder uses full
+#   attention. In eval_visualizations, the contrastive heatmap defaults off. Probe feature planes default on
+#   but require a probe.
+# Example starting values:
+#   These are experiment choices, not recommendations. Whole-night views target a hidden fraction of 0.5 to 0.75
+#   and draw blocks of 10 to 40 tokens. Crops draw 60 to 240 tokens and future blocks draw 4, 20 or 60 tokens,
+#   subject to the remaining night length.
+#   Use these crop and future lengths as references when choosing a downstream context and lead. Set learning
+#   rate, epochs and batch size on the command line.
+# Resulting checkpoint:
+#   Each epoch checkpoint contains student and EMA weights plus model.backbone, ordered model.channels and
+#   model.predictor. Downstream initialization loads the EMA encoder and checks channels and backbone except for
+#   chunk settings. Forecasting also requires a matching predictor and loads its EMA weights.
 model:
   backbone:
     name: roformer

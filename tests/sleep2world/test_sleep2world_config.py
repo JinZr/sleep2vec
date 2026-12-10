@@ -1,4 +1,5 @@
 from argparse import Namespace
+from itertools import takewhile
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,19 @@ from sleep2world.config import TaskConfig, load_adapt_config, load_finetune_conf
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
 FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
+
+
+@pytest.mark.parametrize("path", sorted(CONFIG_PATH.parent.glob("*.yaml")), ids=lambda path: path.name)
+def test_example_config_header(path):
+    headings = [
+        "# Purpose:",
+        "# Run with:",
+        "# Fixed by contract:",
+        "# Example starting values:",
+        "# Resulting checkpoint:",
+    ]
+    header = takewhile(lambda line: line.startswith("#"), path.read_text().splitlines())
+    assert [line for line in header if line in headings] == headings
 
 
 def test_large_pretrain_config():
