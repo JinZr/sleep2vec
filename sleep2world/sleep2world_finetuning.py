@@ -8,7 +8,7 @@ from torch.nn import functional as F
 import yaml
 
 from sleep2world.averagings import build_model_averager
-from sleep2world.checkpoints import validate_checkpoint_channels
+from sleep2world.checkpoints import validate_downstream_checkpoint
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.metrics.ahi import AHI_FINE_THRESHOLD_GRID, compute_ahi_event_metrics
@@ -73,6 +73,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
     def on_save_checkpoint(self, checkpoint):
         super().on_save_checkpoint(checkpoint)
         checkpoint["model_config"] = asdict(self.model_config)
+        if self.model_config.forecast is None:
+            del checkpoint["model_config"]["forecast"], checkpoint["model_config"]["predictor"]
         checkpoint["model_config_yaml"] = yaml.safe_dump(checkpoint["model_config"], sort_keys=True)
         checkpoint["finetune_config"] = asdict(self.finetune_config)
         checkpoint["finetune_config_yaml"] = yaml.safe_dump(checkpoint["finetune_config"], sort_keys=True)
@@ -85,7 +87,7 @@ class Sleep2worldFinetuning(pl.LightningModule):
             self.model_averager.on_fit_start(self.trainer)
 
     def on_load_checkpoint(self, checkpoint):
-        validate_checkpoint_channels(checkpoint, self.model_config)
+        validate_downstream_checkpoint(checkpoint, self.model_config)
         super().on_load_checkpoint(checkpoint)
         if self.model_averager is not None:
             self.model_averager.on_load_checkpoint(checkpoint)
@@ -221,15 +223,56 @@ class Sleep2worldFinetuning(pl.LightningModule):
             for module in self.model.backbone.children():
                 if not any(p.requires_grad for p in module.parameters()):
                     module.eval()
+            if self.model_config.forecast is not None and not self.tuning_config.trains("predictor"):
+                self.model.predictor.eval()
         return self
 
+    def _forecast_logits(self, batch, stage, model):
+        cfg = self.model_config.forecast
+        labels = batch["labels"]
+        positions = torch.arange(labels.size(1), device=labels.device)
+        min_context = cfg.train_context_tokens[0] if stage == "train" else self.args.forecast_context_tokens
+        selected = (positions >= min_context + cfg.lead_tokens - 1) & (positions < batch["length"][:, None])
+        if stage == "train":
+            selected &= labels != -1
+            for row in selected:
+                candidates = torch.where(row)[0]
+                if len(candidates) > self.args.forecast_train_targets:
+                    order = torch.randperm(len(candidates), device=labels.device)
+                    row[candidates[order[self.args.forecast_train_targets :]]] = False
+        night, target = torch.where(selected)
+        if stage == "train":
+            upper = (target - cfg.lead_tokens + 1).clamp(max=cfg.train_context_tokens[1])
+            contexts = target.new_tensor([torch.randint(min_context, bound + 1, ()).item() for bound in upper.tolist()])
+        else:
+            contexts = torch.full_like(target, min_context)
+
+        window_batch_size = self.args.forecast_window_batch_size
+        chunks = []
+        for start in range(0, len(target), window_batch_size):
+            window = slice(start, start + window_batch_size)
+            chunks.append(model(batch, night[window], target[window], contexts[window]))
+        scores = torch.cat(chunks) if chunks else labels.new_empty((0, self.args.output_dim), dtype=torch.float32)
+        logits = scores.new_zeros((*labels.shape, self.args.output_dim))
+        logits[night, target] = scores
+        return logits, selected
+
     def _shared_step(self, batch, stage: str, model=None):
-        logits = (self.model if model is None else model)(batch)
+        model = self.model if model is None else model
+        labels = batch["labels"]
+        predicted_mask = None
+        if self.model_config.forecast is None:
+            logits = model(batch)
+        else:
+            logits, predicted_mask = self._forecast_logits(batch, stage, model)
+            labels = labels.masked_fill(~predicted_mask, -1)
         if self.args.label_name == "ahi":
             return self._ahi_step(batch, logits, stage)
         if stage == "test" and prediction_export_enabled(self.args):
-            self._prediction_records.extend(extract_prediction_records(self.args, batch, logits, batch["labels"]))
-        targets = batch["labels"].reshape(-1)
+            self._prediction_records.extend(
+                extract_prediction_records(self.args, batch, logits, labels, predicted_mask)
+            )
+        targets = labels.reshape(-1)
         valid = targets != -1
         count = int(valid.sum().item())
         if not count:
@@ -329,6 +372,8 @@ class Sleep2worldFinetuning(pl.LightningModule):
 
     @staticmethod
     def _semantic_group_for_param(name: str) -> str:
+        if name.startswith("predictor."):
+            return "predictor"
         if name.startswith(("head.", "temporal_agg.")):
             return "head"
         if name.startswith(("backbone.encoder.", "backbone.embedding_projection.")):

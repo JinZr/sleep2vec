@@ -5,8 +5,8 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sleep2world.checkpoints import load_adapt_init_weights
-from sleep2world.config import TokenizerConfig, load_finetune_config, load_pretrain_config
+from sleep2world.checkpoints import load_adapt_init_weights, validate_downstream_checkpoint
+from sleep2world.config import ForecastConfig, TokenizerConfig, load_finetune_config, load_pretrain_config
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
 
@@ -89,6 +89,121 @@ def test_pretraining_state_names_survive_encoder_split(models):
         "proj_head",
         "predictor",
     }
+
+
+@pytest.fixture
+def forecast_config(models):
+    pretrain, finetune = models
+    return replace(
+        finetune,
+        predictor=pretrain.predictor,
+        forecast=ForecastConfig(train_context_tokens=[2, 4], eval_context_tokens=3, lead_tokens=2),
+    )
+
+
+@torch.no_grad()
+def test_forecast_windows_match_pretraining_views_and_exclude_future(models, forecast_config, tmp_path):
+    pretrain, _ = models
+    teacher = Sleep2worldPretrainModel(pretrain).eval()
+    path = tmp_path / "teacher.ckpt"
+    torch.save(
+        {
+            "model_config": asdict(pretrain),
+            "state_dict": {f"ema_model.{k}": v for k, v in teacher.state_dict().items()},
+        },
+        path,
+    )
+    model = Sleep2worldDownstreamModel(forecast_config, output_dim=5, is_seq=True).eval()
+    model.load_pretrained_backbone(path)
+    first, second = (ch.name for ch in pretrain.channels)
+    batch = {
+        "tokens": {first: torch.randn(8, 4), second: torch.randn(14, 4)},
+        "available_channel_mask": torch.tensor([[True, True], [False, True]]),
+        "length": torch.tensor([8, 6]),
+    }
+    night = torch.tensor([0, 1, 0])
+    targets = torch.tensor([5, 5, 7])
+    contexts = torch.tensor([3, 4, 2])
+    together = model.predict_future(batch, night, targets, contexts)
+    for i, visible in enumerate(([1, 2, 3], [0, 1, 2, 3], [4, 5])):
+        n = night[i : i + 1]
+        views = {
+            "night": n,
+            "visible_pos": torch.tensor([visible]),
+            "visible_len": contexts[i : i + 1],
+            "is_crop": torch.tensor([True]),
+            "channel_mask": batch["available_channel_mask"][n],
+            "target_pos": torch.tensor([[visible[-1] + 1, visible[-1] + 2]]),
+            "target_len": torch.tensor([2]),
+        }
+        hidden = teacher.encode_views({**batch, "views": views})
+        expected = teacher.predict_views(hidden, views)[:, -1]
+        single = model.predict_future(batch, n, targets[i : i + 1], contexts[i : i + 1])
+        torch.testing.assert_close(single, expected, rtol=0, atol=0)
+        torch.testing.assert_close(together[i : i + 1], single, rtol=1e-5, atol=1e-5)
+
+    original = model.predict_future(batch, night[:1], targets[:1], contexts[:1])
+    for tokens in batch["tokens"].values():
+        tokens[4:8] = torch.randn_like(tokens[4:8])
+    assert torch.equal(model.predict_future(batch, night[:1], targets[:1], contexts[:1]), original)
+    batch["tokens"][first][2] = torch.randn(4)
+    assert not torch.equal(model.predict_future(batch, night[:1], targets[:1], contexts[:1]), original)
+
+
+def test_forecast_loads_ema_encoder_and_predictor_only(tmp_path, checkpoint, forecast_config):
+    model = Sleep2worldDownstreamModel(forecast_config, output_dim=5, is_seq=True)
+    head = {key: value.clone() for key, value in model.head.state_dict().items()}
+    path = tmp_path / "teacher.ckpt"
+    torch.save(checkpoint, path)
+    model.load_pretrained_backbone(path)
+    for key, value in model.state_dict().items():
+        if key.startswith("head."):
+            expected = head[key.removeprefix("head.")]
+        else:
+            expected = checkpoint["state_dict"][f"ema_model.{key.removeprefix('backbone.')}"]
+        assert torch.equal(value, expected), key
+
+
+@pytest.mark.parametrize("mismatch", ["predictor_config", "missing_predictor", "extra_predictor", "missing_encoder"])
+def test_forecast_requires_matching_complete_ema(tmp_path, checkpoint, forecast_config, mismatch):
+    state = checkpoint["state_dict"]
+    if mismatch == "predictor_config":
+        checkpoint["model_config"]["predictor"]["num_attention_heads"] = 1
+        error, match = ValueError, "predictor"
+    elif mismatch == "missing_predictor":
+        del state["ema_model.predictor.mask_token"]
+        error, match = RuntimeError, "mask_token"
+    elif mismatch == "extra_predictor":
+        state["ema_model.predictor.extra"] = torch.tensor(0)
+        error, match = RuntimeError, "extra"
+    else:
+        del state["ema_model.fusion.query"]
+        error, match = RuntimeError, "fusion.query"
+    path = tmp_path / "teacher.ckpt"
+    torch.save(checkpoint, path)
+    model = Sleep2worldDownstreamModel(forecast_config, output_dim=5, is_seq=True)
+    with pytest.raises(error, match=match):
+        model.load_pretrained_backbone(path)
+
+
+def test_downstream_checkpoint_matches_forecast_mode_predictor_and_lead(models, forecast_config):
+    _, plain = models
+    checkpoint = {"model_config": asdict(forecast_config)}
+    validate_downstream_checkpoint(
+        checkpoint, replace(forecast_config, forecast=replace(forecast_config.forecast, eval_context_tokens=1))
+    )
+    with pytest.raises(ValueError, match="forecast mode"):
+        validate_downstream_checkpoint(checkpoint, plain)
+    with pytest.raises(ValueError, match="forecast mode"):
+        validate_downstream_checkpoint({"model_config": asdict(plain)}, forecast_config)
+    with pytest.raises(ValueError, match="predictor"):
+        validate_downstream_checkpoint(
+            checkpoint, replace(forecast_config, predictor=replace(forecast_config.predictor, num_attention_heads=1))
+        )
+    with pytest.raises(ValueError, match="lead_tokens"):
+        validate_downstream_checkpoint(
+            checkpoint, replace(forecast_config, forecast=replace(forecast_config.forecast, lead_tokens=1))
+        )
 
 
 @pytest.fixture

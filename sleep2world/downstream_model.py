@@ -3,6 +3,7 @@ from torch import nn
 
 from sleep2world.checkpoints import load_pretrained_encoder_state_dict
 from sleep2world.config import FinetuneModelConfig
+from sleep2world.modules.predictor import LatentPredictor
 from sleep2world.pretrain_model import Sleep2worldEncoder
 
 
@@ -20,6 +21,13 @@ class Sleep2worldDownstreamModel(nn.Module):
         self.backbone = Sleep2worldEncoder(model_config.channels, model_config.backbone)
         self.temporal_agg = MeanAggregator()
         width = model_config.backbone.hidden_size
+        if model_config.forecast is not None:
+            self.predictor = LatentPredictor(
+                width,
+                model_config.predictor,
+                model_config.backbone.attention_backend,
+                self.backbone.encoder.config.max_position_embeddings,
+            )
         hidden_dim = width if model_config.head.hidden_dim is None else model_config.head.hidden_dim
         self.head = nn.Sequential(
             nn.ELU(),
@@ -29,7 +37,28 @@ class Sleep2worldDownstreamModel(nn.Module):
             nn.Linear(hidden_dim, output_dim),
         )
 
-    def forward(self, batch):
+    def predict_future(self, batch, night, target_pos, context_tokens):
+        lead = self.model_config.forecast.lead_tokens
+        end = target_pos - lead
+        slots = torch.arange(int(context_tokens.max()), device=night.device)
+        visible_pos = end[:, None] - context_tokens[:, None] + 1 + slots
+        visible_pos = visible_pos.masked_fill(slots >= context_tokens[:, None], 0)
+        views = {
+            "night": night,
+            "visible_len": context_tokens,
+            "visible_pos": visible_pos,
+            "is_crop": torch.ones_like(night, dtype=torch.bool),
+            "channel_mask": batch["available_channel_mask"][night],
+        }
+        hidden = self.backbone.encode_views({**batch, "views": views})
+        future_pos = end[:, None] + torch.arange(1, lead + 1, device=night.device)
+        return self.predictor(hidden, visible_pos, context_tokens, future_pos, torch.full_like(night, lead))[:, -1]
+
+    def forward(self, batch, night=None, target_pos=None, context_tokens=None):
+        if self.model_config.forecast is not None:
+            if night is None or target_pos is None or context_tokens is None:
+                raise ValueError("Forecast logits require night, target_pos and context_tokens.")
+            return self.head(self.predict_future(batch, night, target_pos, context_tokens))
         hidden = self.backbone.encode_night(batch)
         if not self.is_seq:
             hidden = self.temporal_agg(hidden, batch["length"])
@@ -37,4 +66,10 @@ class Sleep2worldDownstreamModel(nn.Module):
 
     def load_pretrained_backbone(self, ckpt_path):
         state = load_pretrained_encoder_state_dict(ckpt_path, self.model_config)
+        if self.model_config.forecast is not None:
+            predictor = {
+                key.removeprefix("predictor."): value for key, value in state.items() if key.startswith("predictor.")
+            }
+            self.predictor.load_state_dict(predictor, strict=True)
+            state = {key: value for key, value in state.items() if not key.startswith("predictor.")}
         self.backbone.load_state_dict(state, strict=True)

@@ -4,11 +4,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from sleep2world.common import apply_finetune_config, apply_task_flags
+from sleep2world.common import apply_finetune_config, apply_task_flags, dump_cli_args_yaml
 from sleep2world.config import TaskConfig, load_adapt_config, load_finetune_config, load_pretrain_config
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
+FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
 
 
 def test_large_pretrain_config():
@@ -228,6 +229,7 @@ def test_large_finetune_config():
         (("data",), "input_channels", ["ppg", "ppg"], "duplicates"),
         (("finetune", "tuning"), "preset", "custom", "requires every group"),
         (("finetune", "tuning", "groups"), "head", {"train": False}, "must train the head"),
+        (("finetune", "tuning", "groups"), "predictor", {"train": True}, "Unknown key"),
     ],
 )
 def test_reject_finetune_config(tmp_path, block, key, value, error):
@@ -254,14 +256,85 @@ def test_finetune_can_disable_ema_and_override_learning_rate(tmp_path):
     assert not cfg.finetune.tuning.trains("encoder")
 
 
-def test_apply_stage_config_keeps_model_channels_and_deployment_subset():
-    args = Namespace(config=FINETUNE_PATH, label_name="stage5")
+def test_forecast_example_uses_pretrain_predictor_and_eeg():
+    args = Namespace(config=FORECAST_PATH, label_name="stage5")
+    bundle, model = apply_finetune_config(args)
+    assert model.predictor == load_pretrain_config(CONFIG_PATH).model.predictor
+    assert args.input_channels == ["eeg_original"]
+    assert model.forecast.train_context_tokens == [60, 240]
+    assert model.forecast.lead_tokens == 20
+    assert args.forecast_context_tokens == model.forecast.eval_context_tokens == 60
+    assert {name for name, group in bundle.finetune.tuning.groups.items() if group.train} == {"head"}
+
+
+@pytest.mark.parametrize("key", ["forecast", "predictor"])
+def test_forecast_and_predictor_are_required_together(tmp_path, key):
+    raw = yaml.safe_load(FORECAST_PATH.read_text())
+    del raw["model"][key]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="model.forecast and model.predictor"):
+        load_finetune_config(path)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("train_context_tokens", [5]),
+        ("train_context_tokens", [8, 4]),
+        ("train_context_tokens", [True, 3]),
+        ("eval_context_tokens", 0),
+        ("lead_tokens", None),
+    ],
+)
+def test_forecast_bounds_and_required_keys(tmp_path, key, value):
+    raw = yaml.safe_load(FORECAST_PATH.read_text())
+    if value is None:
+        del raw["model"]["forecast"][key]
+    else:
+        raw["model"]["forecast"][key] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"model.forecast.{key}"):
+        load_finetune_config(path)
+
+
+@pytest.mark.parametrize("label", ["ahi", "age", "sex"])
+def test_forecast_requires_a_staging_label(label):
+    with pytest.raises(ValueError, match="only supports stage3, stage4 and stage5"):
+        apply_finetune_config(Namespace(config=FORECAST_PATH, label_name=label))
+
+
+def test_forecast_custom_tuning_requires_predictor(tmp_path):
+    raw = yaml.safe_load(FORECAST_PATH.read_text())
+    groups = {key: {"train": True} for key in ("head", "encoder", "fusion", "tokenizers")}
+    raw["finetune"]["tuning"] = {"preset": "custom", "groups": groups}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="requires every group.*predictor"):
+        load_finetune_config(path)
+    groups["predictor"] = {"train": True, "lr_scale": 0.5}
+    path.write_text(yaml.safe_dump(raw))
+    tuning = load_finetune_config(path).finetune.tuning
+    assert tuning.trains("predictor") and tuning.lr_scale("predictor") == 0.5
+
+
+def test_apply_stage_config_keeps_model_channels_and_deployment_subset(tmp_path):
+    args = Namespace(
+        config=FINETUNE_PATH,
+        label_name="stage5",
+        forecast_context_tokens=None,
+        forecast_train_targets=16,
+        forecast_window_batch_size=256,
+    )
     bundle, model = apply_finetune_config(args)
     assert args.channel_names == [ch.name for ch in model.channels]
     assert args.input_channels == ["ppg"] and len(args.channel_names) == 11
     assert args.finetune_tuning is bundle.finetune.tuning
     assert args.output_dim == 5 and args.label_source_name == "stage5"
     assert args.monitor == "val_accuracy" and args.monitor_mod == "max"
+    recorded = yaml.safe_load(dump_cli_args_yaml(args, tmp_path / "cli_args.yaml").read_text())
+    assert not any(key.startswith("forecast_") for key in recorded)
 
 
 def test_custom_labels_require_explicit_scalar_or_binary_task():

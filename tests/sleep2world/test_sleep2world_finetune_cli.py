@@ -16,10 +16,12 @@ def test_finetune_cli_options():
         --precision --devices --device --label-name --pretrained-backbone-path --ckpt-path
         --version-name --version-prefix --version-tag --results-csv-path --wandb-project
         --wandb-group --wandb-mode --test-after-fit --no-test-after-fit --check-val-every-n-epoch
-        --ckpt-every-n-epochs --export-predictions
+        --ckpt-every-n-epochs --export-predictions --forecast-train-targets --forecast-window-batch-size
         """.split())
     required = ["--config", "stage5.yaml", "--label-name", "stage5", "--results-csv-path", "results.csv"]
     assert parser.parse_args(required).test_after_fit
+    assert parser.parse_args(required).forecast_train_targets == 16
+    assert parser.parse_args(required).forecast_window_batch_size == 256
     assert not parser.parse_args([*required, "--no-test-after-fit"]).test_after_fit
 
 

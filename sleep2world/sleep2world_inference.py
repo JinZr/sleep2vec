@@ -8,7 +8,7 @@ def prediction_export_enabled(args) -> bool:
     return getattr(args, "inference_prediction_csv_path", None) not in (None, "")
 
 
-def extract_prediction_records(args, batch, logits, targets) -> list[dict[str, object]]:
+def extract_prediction_records(args, batch, logits, targets, predicted_mask=None) -> list[dict[str, object]]:
     logits = logits.detach().to(device="cpu", dtype=torch.float32)
     labels = targets.detach().cpu()
     probs = torch.softmax(logits, dim=-1) if args.is_classification else None
@@ -21,6 +21,8 @@ def extract_prediction_records(args, batch, logits, targets) -> list[dict[str, o
             valid = truth != -1
             predicted = probs[i, :length].argmax(dim=-1)
             if args.label_name == "stage5":
+                if predicted_mask is not None:
+                    predicted = predicted.masked_fill(~predicted_mask[i, :length].cpu(), -1)
                 row["prediction_full"] = predicted.tolist()
                 row["token_lengths"] = [length]
             elif not valid.any():

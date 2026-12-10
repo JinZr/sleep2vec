@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 from typing import Any, TypeAlias, TypedDict, TypeGuard, overload
 
+from typing_extensions import NotRequired
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -158,6 +159,8 @@ class NamedComponentSummary(TypedDict):
 
 
 class FinetuneModelSummary(TypedDict):
+    predictor: NotRequired[dict[str, JsonValue]]
+    forecast: NotRequired[dict[str, JsonValue]]
     backbone: JsonValue
     hidden_size: JsonValue
     backbone_depth: JsonValue

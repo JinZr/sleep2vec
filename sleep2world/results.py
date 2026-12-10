@@ -286,6 +286,8 @@ def save_inference_manifest(
         "metrics": dict(metrics or {}),
         "prediction_row_count": prediction_row_count,
     }
+    if getattr(args, "forecast_context_tokens", None) is not None:
+        manifest["runtime"]["forecast_context_tokens"] = args.forecast_context_tokens
     _write_json_atomic(_json_safe(manifest), Path(manifest_path))
 
 

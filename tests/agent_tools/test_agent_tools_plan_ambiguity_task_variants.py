@@ -20,6 +20,7 @@ import yaml
 
 from agent_tools import configs, plan_context, plans
 from agent_tools.adapters.preset_prepare import PRESET_PREPARE_ADAPTER
+from agent_tools.adapters.registry import get_adapter
 from agent_tools.models import REPO_ROOT
 
 pytestmark = pytest.mark.usefixtures("stub_execution_target")
@@ -298,6 +299,43 @@ def test_variant_controls_generated_finetune_module(tmp_path: Path, variant: str
     script = (output_dir / "run.sh").read_text()
     assert f"python -m {variant}.finetune" in script
     assert "--no-test-after-fit" in script
+
+
+def test_sleep2world_forecast_consultation_and_runtime_options(tmp_path: Path):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    config = yaml.safe_load(
+        (REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_forecast_stage5_eeg.yaml").read_text()
+    )
+    config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
+    write_yaml(tmp_path / "config.yaml", config)
+    payload = yaml.safe_load(recipe.read_text())
+    payload["inputs"]["label_name"] = "stage5"
+    payload["evaluation_policy"]["selection_metric"] = "val_accuracy"
+    payload["runtime"].update(forecast_train_targets=8, forecast_window_batch_size=32)
+    write_yaml(recipe, payload)
+    resolved, summary, report = plans.evaluate_recipe(recipe)
+    assert report.exit_code == 0, report.issues
+    assert summary["model"]["forecast"] == config["model"]["forecast"]
+    assert summary["model"]["predictor"] == config["model"]["predictor"]
+    assert yaml.safe_load(summary["_source_config_bytes"]) == config
+    command = get_adapter("finetune").commands(resolved, summary)[0]
+    assert "--forecast-train-targets 8" in command and "--forecast-window-batch-size 32" in command
+
+    payload["task"] = "infer"
+    payload["inputs"].update(ckpt_path="model.ckpt", eval_split="val")
+    payload["runtime"] = {"forecast_context_tokens": 90, "forecast_window_batch_size": 64}
+    command = get_adapter("infer").commands(payload, summary)[0]
+    assert "--forecast-context-tokens 90" in command and "--forecast-window-batch-size 64" in command
+    for task in ("finetune", "infer", "hparam_tune"):
+        adapter = get_adapter(task)
+        assert "forecast_window_batch_size" in adapter.runtime_fields("sleep2world")
+        assert "forecast_window_batch_size" not in adapter.runtime_fields("sleep2vec2")
+
+    del config["model"]["predictor"]
+    write_yaml(tmp_path / "config.yaml", config)
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert report.blocking_issues()
+    assert "model.forecast and model.predictor must be specified together." in summary["blocking_issues"]
 
 
 def test_sleep2world_consults_sensor_subset_and_detects_config_conflict(tmp_path: Path):

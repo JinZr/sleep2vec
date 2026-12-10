@@ -16,9 +16,10 @@ from .. import plan_hparam
 from ..decision_hparam import hparam_recipe_contract_issues, hparam_search_issues, hparam_tune_issues
 from ..decision_models import DecisionIssue, DecisionStatus, ResolvedDecision
 from ..models import ConfigSummaryInput, JsonValue
-from ..plan_rendering import FINETUNE_RUNTIME_FIELDS, INFER_RUNTIME_FIELDS, variant_module
+from ..plan_rendering import variant_module
 from .base import TaskAdapter
 from .finetune import FINETUNE_ADAPTER
+from .infer import INFER_ADAPTER
 
 
 class HparamTuneAdapter(TaskAdapter):
@@ -51,7 +52,7 @@ class HparamTuneAdapter(TaskAdapter):
     }
 
     def runtime_fields(self, variant: Any) -> frozenset[str]:
-        return FINETUNE_RUNTIME_FIELDS | INFER_RUNTIME_FIELDS
+        return FINETUNE_ADAPTER.runtime_fields(variant) | INFER_ADAPTER.runtime_fields(variant)
 
     def required_input_paths(self, recipe: dict[str, JsonValue]) -> list[tuple[str, JsonValue]]:
         return [item for item in FINETUNE_ADAPTER.required_input_paths(recipe) if item[0] == "init_checkpoint_path"]

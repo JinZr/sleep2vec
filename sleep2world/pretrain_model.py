@@ -60,19 +60,6 @@ class Sleep2worldEncoder(nn.Module):
         channel_tokens = self._tokenize(batch, attention_mask)
         return self._fuse_and_encode(channel_tokens, batch["available_channel_mask"], positions, attention_mask)
 
-
-class Sleep2worldPretrainModel(Sleep2worldEncoder):
-    def __init__(self, model_config: ModelConfig):
-        super().__init__(model_config.channels, model_config.backbone)
-        hidden_size = self.encoder.config.hidden_size
-        self.proj_head = build_projection(model_config.projection, in_dim=hidden_size)
-        self.predictor = LatentPredictor(
-            hidden_size,
-            model_config.predictor,
-            model_config.backbone.attention_backend,
-            self.encoder.config.max_position_embeddings,
-        )
-
     def encode_views(self, batch):
         views = batch["views"]
         positions = views["visible_pos"]
@@ -93,6 +80,19 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
                 hidden = encoded.new_zeros((*positions.shape, encoded.size(-1)))
             hidden[rows, :width] = encoded
         return hidden
+
+
+class Sleep2worldPretrainModel(Sleep2worldEncoder):
+    def __init__(self, model_config: ModelConfig):
+        super().__init__(model_config.channels, model_config.backbone)
+        hidden_size = self.encoder.config.hidden_size
+        self.proj_head = build_projection(model_config.projection, in_dim=hidden_size)
+        self.predictor = LatentPredictor(
+            hidden_size,
+            model_config.predictor,
+            model_config.backbone.attention_backend,
+            self.encoder.config.max_position_embeddings,
+        )
 
     def predict_views(self, hidden, views):
         prediction = None

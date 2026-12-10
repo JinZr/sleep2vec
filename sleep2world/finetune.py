@@ -411,6 +411,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="weight decay for AdamW",
     )
     parser.add_argument("--batch-size", type=int, default=12, help="batch size for dataloader")
+    parser.add_argument(
+        "--forecast-train-targets",
+        type=int,
+        default=16,
+        help="Maximum scored forecast targets sampled per training night.",
+    )
+    parser.add_argument(
+        "--forecast-window-batch-size", type=int, default=256, help="Maximum forecast windows per model forward pass."
+    )
     parser.add_argument("--num-workers", type=int, default=8, help="number of dataloader workers")
     parser.add_argument(
         "--patience",

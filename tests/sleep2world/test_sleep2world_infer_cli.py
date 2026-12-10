@@ -1,11 +1,14 @@
 from argparse import Namespace
 import csv
+import json
 
 import numpy as np
 import pytest
 from torch.utils.data import SequentialSampler
 
+from sleep2world.common import apply_finetune_config
 from sleep2world.infer import _build_inference_loader, build_parser, run_inference
+from sleep2world.results import save_inference_manifest
 
 
 def test_inference_cli_options():
@@ -16,12 +19,50 @@ def test_inference_cli_options():
         --device --lr --weight-decay --eval-split --override-dataset-names --inference-preset-path
         --results-root --precision --avg-ckpts --avg-ckpt-dir --seed --pretrained-backbone-path --wandb
         --wandb-project --wandb-name --wandb-entity --wandb-group --wandb-id --wandb-mode --no-wandb-artifact
+        --forecast-window-batch-size --forecast-context-tokens
         """.split())
     args = parser.parse_args(["--config", "stage5.yaml", "--label-name", "stage5", "--ckpt-path", "last"])
     assert args.avg_ckpts == 1
+    assert args.forecast_window_batch_size == 256
     assert args.eval_split == "test"
     assert args.wandb_project == "sleep2world-infer"
     assert not args.wandb
+
+
+@pytest.mark.parametrize(("override", "expected"), [([], 60), (["--forecast-context-tokens", "45"], 45)])
+def test_forecast_manifest_records_effective_context(tmp_path, override, expected):
+    args = build_parser().parse_args(
+        [
+            "--config",
+            "configs/sleep2world/sleep2world_large_finetune_forecast_stage5_eeg.yaml",
+            "--label-name",
+            "stage5",
+            "--ckpt-path",
+            "last",
+            *override,
+        ]
+    )
+    apply_finetune_config(args)
+    args.manifest_path = tmp_path / "run_manifest.json"
+    save_inference_manifest(args)
+    assert json.loads(args.manifest_path.read_text())["runtime"]["forecast_context_tokens"] == expected
+
+
+def test_inference_context_override_requires_forecast_config():
+    args = build_parser().parse_args(
+        [
+            "--config",
+            "configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml",
+            "--label-name",
+            "stage5",
+            "--ckpt-path",
+            "last",
+            "--forecast-context-tokens",
+            "45",
+        ]
+    )
+    with pytest.raises(ValueError, match="forecast"):
+        run_inference(args)
 
 
 def test_ahi_inference_rejects_checkpoint_averaging_before_trainer_setup():

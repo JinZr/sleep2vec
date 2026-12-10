@@ -93,16 +93,31 @@ def validate_checkpoint_channels(checkpoint, model_config) -> None:
         raise ValueError(f"Checkpoint channels differ in name or order: checkpoint={stored}, current={current}.")
 
 
+def validate_downstream_checkpoint(checkpoint, model_config) -> None:
+    validate_checkpoint_channels(checkpoint, model_config)
+    stored = checkpoint["model_config"]
+    forecast = stored.get("forecast")
+    if (forecast is None) != (model_config.forecast is None):
+        raise ValueError("Checkpoint and downstream config differ in forecast mode.")
+    if forecast is not None:
+        if stored.get("predictor") != asdict(model_config.predictor):
+            raise ValueError("Checkpoint and downstream config differ in model.predictor.")
+        if forecast["lead_tokens"] != model_config.forecast.lead_tokens:
+            raise ValueError("Checkpoint and downstream config differ in model.forecast.lead_tokens.")
+
+
 def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> dict[str, torch.Tensor]:
     ckpt = load_checkpoint(ckpt_path, "cpu")
     state, _ = extract_pretrain_init_state_dict(ckpt, prefixes=("ema_model.",))
     validate_checkpoint_channels(ckpt, model_config)
     stored = ckpt["model_config"]
     expected = asdict(model_config)
-    differing = [field for field in ("channels", "backbone") if stored.get(field) != expected[field]]
+    fields = ("channels", "backbone") if model_config.forecast is None else ("channels", "backbone", "predictor")
+    differing = [field for field in fields if stored.get(field) != expected[field]]
     if differing:
         raise ValueError(f"Pretraining checkpoint model_config differs in: {', '.join(differing)}.")
-    return {name: value for name, value in state.items() if not name.startswith(("proj_head.", "predictor."))}
+    excluded = ("proj_head.", "predictor.") if model_config.forecast is None else ("proj_head.",)
+    return {name: value for name, value in state.items() if not name.startswith(excluded)}
 
 
 # PEFT wraps a target module as `<name>.base_layer` and adds `<name>.lora_A/lora_B`, so a

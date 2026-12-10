@@ -16,7 +16,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from sleep2world.checkpoints import average_checkpoints, select_checkpoints, validate_checkpoint_channels
+from sleep2world.checkpoints import average_checkpoints, select_checkpoints, validate_downstream_checkpoint
 from sleep2world.common import apply_finetune_config
 from sleep2world.data.loaders import build_finetune_loader
 from sleep2world.distributed import is_rank_zero_process
@@ -167,9 +167,11 @@ def run_inference(args):
         avg_state = average_checkpoints(
             selected_ckpt_paths,
             device=torch.device("cpu"),
-            validate_checkpoint=lambda ckpt: validate_checkpoint_channels(ckpt, config_bundle.model),
+            validate_checkpoint=lambda ckpt: validate_downstream_checkpoint(ckpt, config_bundle.model),
         )
-        missing_keys, unexpected_keys = model.load_state_dict(avg_state, strict=False)
+        missing_keys, unexpected_keys = model.load_state_dict(
+            avg_state, strict=config_bundle.model.forecast is not None
+        )
         if missing_keys:
             logging.warning("Missing keys when loading averaged checkpoint: %s", missing_keys)
         if unexpected_keys:
@@ -246,6 +248,14 @@ def build_parser():
         ),
     )
     parser.add_argument("--batch-size", type=int, default=12, help="Batch size for inference dataloader.")
+    parser.add_argument(
+        "--forecast-window-batch-size", type=int, default=256, help="Maximum forecast windows per model forward pass."
+    )
+    parser.add_argument(
+        "--forecast-context-tokens",
+        type=int,
+        help="Override model.forecast.eval_context_tokens for this inference run.",
+    )
     parser.add_argument("--num-workers", type=int, default=8, help="Number of dataloader workers.")
     parser.add_argument(
         "--devices",

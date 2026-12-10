@@ -385,10 +385,30 @@ class HeadConfig:
 
 
 @dataclass
+class ForecastConfig:
+    train_context_tokens: list[int]
+    eval_context_tokens: int
+    lead_tokens: int
+
+    def __post_init__(self):
+        bounds = self.train_context_tokens
+        if not isinstance(bounds, list) or len(bounds) != 2:
+            raise ValueError("model.forecast.train_context_tokens must contain two positive integers.")
+        for bound in bounds:
+            _positive_int(bound, "model.forecast.train_context_tokens[]")
+        if bounds[0] > bounds[1]:
+            raise ValueError("model.forecast.train_context_tokens must have min <= max.")
+        _positive_int(self.eval_context_tokens, "model.forecast.eval_context_tokens")
+        _positive_int(self.lead_tokens, "model.forecast.lead_tokens")
+
+
+@dataclass
 class FinetuneModelConfig:
     channels: list[ChannelConfig]
     backbone: BackboneConfig
     head: HeadConfig
+    predictor: PredictorConfig | None = None
+    forecast: ForecastConfig | None = None
 
 
 @dataclass
@@ -438,16 +458,16 @@ class FinetuneTuningConfig:
         return float(entry.lr_scale) if entry is not None else 1.0
 
 
-def _build_finetune_tuning_config(raw) -> FinetuneTuningConfig:
+def _build_finetune_tuning_config(raw, group_names) -> FinetuneTuningConfig:
     block = _keys(raw, "finetune.tuning", ("preset",), ("groups",))
     preset = block["preset"]
     if preset not in FINETUNE_TUNING_PRESETS:
         raise ValueError(f"finetune.tuning.preset must be one of {FINETUNE_TUNING_PRESETS}.")
-    overrides = _keys(block.get("groups", {}), "finetune.tuning.groups", optional=FINETUNE_TUNING_GROUPS)
-    if preset == "custom" and set(overrides) != set(FINETUNE_TUNING_GROUPS):
-        raise ValueError(f"finetune.tuning.preset 'custom' requires every group: {FINETUNE_TUNING_GROUPS}.")
+    overrides = _keys(block.get("groups", {}), "finetune.tuning.groups", optional=group_names)
+    if preset == "custom" and set(overrides) != set(group_names):
+        raise ValueError(f"finetune.tuning.preset 'custom' requires every group: {group_names}.")
     groups = {}
-    for name in FINETUNE_TUNING_GROUPS:
+    for name in group_names:
         if name not in overrides:
             groups[name] = FinetuneGroupConfig(train=(preset == "full" or name == "head"))
             continue
@@ -528,11 +548,21 @@ class FinetuneConfigBundle:
 
 def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
     root = _keys(yaml.safe_load(Path(path).read_text()), "config", ("model", "data", "finetune"), ("model_averaging",))
-    model_block = _keys(root["model"], "model", ("channels", "backbone", "head"))
+    model_block = _keys(root["model"], "model", ("channels", "backbone", "head"), ("predictor", "forecast"))
+    if ("forecast" in model_block) != ("predictor" in model_block):
+        raise ValueError("model.forecast and model.predictor must be specified together.")
     head = _keys(model_block["head"], "model.head", ("name", "hidden_dim", "dropout", "temporal_agg"))
     model = FinetuneModelConfig(
         channels=_build_channels(model_block["channels"]),
         backbone=_construct(BackboneConfig, model_block["backbone"], "model.backbone"),
+        predictor=(
+            _construct(PredictorConfig, model_block["predictor"], "model.predictor")
+            if "predictor" in model_block
+            else None
+        ),
+        forecast=(
+            _construct(ForecastConfig, model_block["forecast"], "model.forecast") if "forecast" in model_block else None
+        ),
         head=HeadConfig(
             name=head["name"],
             hidden_dim=head["hidden_dim"],
@@ -552,7 +582,9 @@ def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
         model=model,
         data=data,
         finetune=FinetuneConfig(
-            tuning=_build_finetune_tuning_config(block["tuning"]),
+            tuning=_build_finetune_tuning_config(
+                block["tuning"], FINETUNE_TUNING_GROUPS + (("predictor",) if model.forecast else ())
+            ),
             loss=_construct(FinetuneLossConfig, block["loss"], "finetune.loss"),
             task=None if task is None else _construct(TaskConfig, task, "finetune.task"),
         ),

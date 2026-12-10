@@ -116,6 +116,8 @@ def finetune_summary_body(
     blocking_issues: list[str] = []
 
     if sleep2world_finetune:
+        if ("forecast" in model) != ("predictor" in model):
+            blocking_issues.append("model.forecast and model.predictor must be specified together.")
         input_channels = data_block.get("input_channels")
         data_channel_names = []
         if "input_channels" not in data_block:
@@ -251,4 +253,9 @@ def finetune_summary_body(
         "warnings": warnings,
         "blocking_issues": blocking_issues,
     }
+    if sleep2world_finetune:
+        if "forecast" in model:
+            summary["model"]["forecast"] = model["forecast"]
+        if "predictor" in model:
+            summary["model"]["predictor"] = model["predictor"]
     return summary

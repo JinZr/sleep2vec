@@ -276,6 +276,21 @@ def validate_and_apply_imbalance_config(args: argparse.Namespace, finetune_cfg: 
 
 def apply_finetune_config(args):
     bundle = load_finetune_config(args.config)
+    context = getattr(args, "forecast_context_tokens", None)
+    forecast_fields = ("forecast_context_tokens", "forecast_train_targets", "forecast_window_batch_size")
+    if bundle.model.forecast is not None:
+        if get_task_stage_names(args.label_name) is None:
+            raise ValueError(f"model.forecast only supports stage3, stage4 and stage5, got {args.label_name!r}.")
+        args.forecast_context_tokens = bundle.model.forecast.eval_context_tokens if context is None else context
+        for field in forecast_fields:
+            if hasattr(args, field) and getattr(args, field) < 1:
+                raise ValueError(f"--{field.replace('_', '-')} must be a positive integer.")
+    elif context is not None:
+        raise ValueError("--forecast-context-tokens requires model.forecast.")
+    else:
+        # Keep the recorded CLI arguments for ordinary whole-night runs unchanged.
+        for field in forecast_fields:
+            vars(args).pop(field, None)
     data = bundle.data
     apply_model_config_args(args, bundle.model)
     args.input_channels = data.input_channels

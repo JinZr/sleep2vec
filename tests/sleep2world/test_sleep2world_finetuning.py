@@ -16,7 +16,7 @@ from sleep2world.infer import build_parser, run_inference
 from sleep2world.sleep2world_finetuning import Sleep2worldFinetuning
 
 
-def _module_inputs(tmp_path, label, preset="full", input_channels=None):
+def _module_inputs(tmp_path, label, preset="full", input_channels=None, forecast=False):
     source = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml"
     cfg = yaml.safe_load(source.read_text())
     model = cfg["model"]
@@ -30,6 +30,9 @@ def _module_inputs(tmp_path, label, preset="full", input_channels=None):
         config_overrides={"max_position_embeddings": 8, "intermediate_size": 16},
     )
     model["head"]["name"] = "regression" if label == "age" else "classification"
+    if forecast:
+        model["predictor"] = dict(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16)
+        model["forecast"] = dict(lead_tokens=1, train_context_tokens=[1, 3], eval_context_tokens=2)
     cfg["data"]["input_channels"] = (
         input_channels if input_channels is not None else [ch["name"] for ch in model["channels"]]
     )
@@ -50,6 +53,8 @@ def _module_inputs(tmp_path, label, preset="full", input_channels=None):
         device="cpu",
         pretrained_backbone_path=None,
         ckpt_path=None,
+        forecast_train_targets=2,
+        forecast_window_batch_size=2,
     )
     bundle, _ = apply_finetune_config(args)
     return args, bundle
@@ -121,6 +126,115 @@ def test_stage_loss_ignores_missing_and_padded_labels(tmp_path):
         torch.testing.assert_close(module.training_step(batch, 0), expected)
         logits[~mask] = float("nan")
         torch.testing.assert_close(module.training_step(batch, 0), expected)
+
+
+@pytest.mark.parametrize("preset", ["head_only", "full"])
+def test_forecast_predictor_tuning(tmp_path, preset):
+    args, bundle = _module_inputs(tmp_path, "stage5", preset, forecast=True)
+    module = Sleep2worldFinetuning(args, bundle)
+    module.trainer = SimpleNamespace(estimated_stepping_batches=10)
+    optimizer = module.configure_optimizers()[0][0]
+    predictor = module.model.predictor
+    before = predictor.out_proj.weight.detach().clone()
+    assert predictor.training == (preset == "full")
+    assert all(p.requires_grad == (preset == "full") for p in predictor.parameters())
+    with patch.object(module, "log"):
+        module.training_step(_batch([torch.tensor([0, 2, 4]), torch.tensor([0, 3])]), 0).backward()
+    if preset == "full":
+        assert predictor.out_proj.weight.grad.abs().sum() > 0
+    optimizer.step()
+    assert torch.equal(before, predictor.out_proj.weight) == (preset == "head_only")
+
+
+def test_forecast_samples_only_scored_targets_and_feasible_contexts(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "stage5", forecast=True)
+    bundle.model.forecast.train_context_tokens = [2, 4]
+    bundle.model.forecast.lead_tokens = 2
+    module = Sleep2worldFinetuning(args, bundle)
+    labels = torch.tensor([[0, 1, -1, 3, -1, 2, 4, 4], [0, 1, 4, 2, -1, -1, 0, -1]])
+    batch = {"labels": labels, "length": torch.tensor([8, 7])}
+    with (
+        patch.object(
+            module.model, "forward", side_effect=lambda batch, night, pos, context: torch.zeros(len(pos), 5)
+        ) as forward,
+        patch.object(module, "log"),
+    ):
+        module.training_step(batch, 0)
+    windows = torch.cat([torch.stack(call.args[1:], dim=1) for call in forward.call_args_list])
+    night, pos, context = windows.T
+    assert torch.bincount(night).tolist() == [2, 2]
+    assert len(set(zip(night.tolist(), pos.tolist()))) == len(pos)
+    assert ((labels[night, pos] != -1) & (pos < batch["length"][night])).all()
+    assert ((context >= 2) & (context <= 4) & (pos - 2 - context + 1 >= 0)).all()
+    assert module._stage_outputs["train"][0][1].tolist() == labels[night, pos].tolist()
+
+
+def test_forecast_evaluates_every_eligible_token_and_masks_loss_metrics_and_export(tmp_path):
+    base_args, _ = _module_inputs(tmp_path, "stage5", forecast=True)
+    args = build_parser().parse_args(
+        [
+            "--config",
+            str(base_args.config),
+            "--label-name",
+            "stage5",
+            "--ckpt-path",
+            "last",
+            "--device",
+            "cpu",
+            "--forecast-context-tokens",
+            "3",
+            "--forecast-window-batch-size",
+            "2",
+        ]
+    )
+    bundle, _ = apply_finetune_config(args)
+    assert bundle.model.forecast.eval_context_tokens == 2
+    args.inference_prediction_csv_path = "predictions.csv"
+    module = Sleep2worldFinetuning(args, bundle).eval()
+    batch = {
+        "labels": torch.tensor([[0, 1, 2, 3, -1, 0, 4], [4, 3, -1, -1, -1, -1, -1]]),
+        "length": torch.tensor([7, 2]),
+        "path": ["long", "short"],
+    }
+
+    def score(batch, night, pos, context):
+        assert (night == 0).all() and (context == 3).all()
+        assert len(pos) <= args.forecast_window_batch_size
+        return F.one_hot(pos % 5, num_classes=5).float()
+
+    metrics = {}
+    with (
+        patch.object(module._get_eval_model(), "forward", side_effect=score) as forward,
+        patch.object(module, "log", side_effect=lambda k, v, **kw: metrics.update({k: v})),
+    ):
+        module.test_step(batch, 0)
+        module.on_test_epoch_end()
+    positions = torch.cat([call.args[2] for call in forward.call_args_list])
+    assert positions.tolist() == [3, 4, 5, 6]
+    long, short = module.prediction_rows
+    assert long["prediction_full"] == [-1, -1, -1, 3, 4, 0, 1]
+    assert long["prediction"] == [3, 0, 1] and long["groundtruth"] == [3, 0, 4]
+    assert all(len(long[f"{kind}_{c}"]) == 3 for kind in ("prob", "logit") for c in range(5))
+    assert short["prediction_full"] == [-1, -1] and short["n_predictions"] == 0
+    assert metrics["test_accuracy"] == pytest.approx(2 / 3)
+    expected = F.cross_entropy(
+        F.one_hot(torch.tensor([3, 0, 1]), num_classes=5).float(),
+        torch.tensor([3, 0, 4]),
+        weight=module._class_weights,
+    )
+    assert metrics["test_loss"] == pytest.approx(expected.item())
+
+
+def test_empty_forecast_batch_skips_evaluation_and_rejects_training(tmp_path):
+    args, bundle = _module_inputs(tmp_path, "stage5", forecast=True)
+    module = Sleep2worldFinetuning(args, bundle)
+    batch = {"length": torch.tensor([1]), "labels": torch.tensor([[4]])}
+    with patch.object(module._get_eval_model(), "forward") as forward:
+        module.validation_step(batch, 0)
+        assert not module._stage_outputs["val"]
+        forward.assert_not_called()
+    with pytest.raises(ValueError, match="No valid labels"):
+        module.training_step(batch, 0)
 
 
 def test_weighted_validation_loss_uses_target_weights_across_batches(tmp_path):
@@ -231,20 +345,24 @@ def test_finetune_checkpoint_requires_matching_channel_order(tmp_path):
         module.on_load_checkpoint(checkpoint)
 
 
-@pytest.mark.parametrize("reordered_epoch", [None, 0, 1])
-def test_averaged_inference_checks_every_checkpoint_order(tmp_path, reordered_epoch):
-    args, bundle = _module_inputs(tmp_path, "age")
+@pytest.mark.parametrize("reordered_epoch, forecast", [(None, False), (0, False), (1, False), (None, True)])
+def test_averaged_inference_checks_every_checkpoint_order(tmp_path, reordered_epoch, forecast):
+    args, bundle = _module_inputs(tmp_path, "stage5" if forecast else "age", forecast=forecast)
     module = Sleep2worldFinetuning(args, bundle)
     for epoch in range(2):
         checkpoint = {"state_dict": module.state_dict()}
         module.on_save_checkpoint(checkpoint)
+        if forecast:
+            for prefix, offset in (("model", 1), ("ema_model", 5)):
+                key = f"{prefix}.predictor.mask_token"
+                checkpoint["state_dict"][key] = torch.full_like(checkpoint["state_dict"][key], offset + 2 * epoch)
         if epoch == reordered_epoch:
             checkpoint["model_config"]["channels"].reverse()
         path = tmp_path / f"epoch={epoch}.ckpt"
         torch.save(checkpoint, path)
 
     inference_args = build_parser().parse_args(
-        ["--config", str(args.config), "--label-name", "age", "--ckpt-path", str(path), "--avg-ckpts", "2"]
+        ["--config", str(args.config), "--label-name", args.label_name, "--ckpt-path", str(path), "--avg-ckpts", "2"]
     )
     inference_args.device = inference_args.accelerator = "cpu"
     inference_args.results_root = tmp_path
@@ -262,6 +380,9 @@ def test_averaged_inference_checks_every_checkpoint_order(tmp_path, reordered_ep
                 loaded.model.backbone.fusion.channel_embedding.weight,
                 module.model.backbone.fusion.channel_embedding.weight,
             )
+            if forecast:
+                assert (loaded.model.predictor.mask_token == 2).all()
+                assert (loaded._get_eval_model().predictor.mask_token == 6).all()
 
 
 @pytest.mark.parametrize("weighted_resume", [False, True])
