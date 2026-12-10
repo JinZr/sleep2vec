@@ -45,13 +45,14 @@ def test_large_pretrain_config():
 def test_adaptation_extends_the_pretraining_schema(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     raw["adapt"] = {"new_channels": ["ppg", "actigraphy"]}
-    raw["probe"] = {"label_name": "stage3"}
+    raw["probe"] = {"label_name": "stage3", "chunk_tokens": 4}
     path = tmp_path / "adapt.yaml"
     path.write_text(yaml.safe_dump(raw))
     config = load_adapt_config(path)
     base = load_pretrain_config(CONFIG_PATH)
     assert config.adapt.new_channels == ["ppg", "actigraphy"]
     assert config.probe.label_name == "stage3"
+    assert config.probe.chunk_tokens == 4
     assert (config.model, config.loss, config.data, config.averaging) == (
         base.model,
         base.loss,
@@ -72,6 +73,7 @@ def test_pretrain_probe_config(tmp_path):
     path.write_text(yaml.safe_dump(raw))
     config = load_pretrain_config(path)
     assert config.probe.label_name == "stage5"
+    assert config.probe.chunk_tokens is None
     assert config.eval_visualizations.contrastive_heatmap.enabled is True
     assert config.eval_visualizations.probe_feature_planes.enabled is False
 
@@ -87,6 +89,9 @@ def test_pretrain_probe_config(tmp_path):
         ({}, "Missing required key probe.label_name"),
         ({"label_name": "stage5", "bins": 96}, "Unknown key probe.bins"),
         ({"label_name": 5}, "probe.label_name must be a string"),
+        ({"label_name": "stage5", "chunk_tokens": 0}, "probe.chunk_tokens must be a positive integer"),
+        ({"label_name": "stage5", "chunk_tokens": True}, "probe.chunk_tokens must be a positive integer"),
+        ({"label_name": "stage5", "chunk_tokens": None}, "probe.chunk_tokens must be a positive integer"),
     ],
 )
 def test_pretrain_rejects_invalid_probe_block(tmp_path, block, error):

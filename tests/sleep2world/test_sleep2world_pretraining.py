@@ -896,6 +896,9 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         )
         logged = {}
         monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
+        encode = model.ema_model.encode_night
+        calls = Mock(wraps=encode)
+        monkeypatch.setattr(model.ema_model, "encode_night", calls)
         model.train()
         model.on_train_epoch_start()
         loss = model.training_step(batch, 0)
@@ -906,6 +909,20 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             model.on_validation_epoch_start()
             model.validation_step(batch, 0)
             model.on_validation_epoch_end()
+        if model.chunk_probe is None:
+            assert [call.kwargs for call in calls.call_args_list] == [{}, {}]
+        else:
+            assert [call.kwargs for call in calls.call_args_list] == [{}, {"chunk_tokens": 2}] * 2
+            expected = StageProbe("stage3", feature_planes=False)
+            expected.reset("cpu", config.model.backbone.hidden_size)
+            with torch.no_grad():
+                chunk_states = encode(batch, chunk_tokens=2)
+            expected.accumulate(chunk_states, batch["probe_labels"])
+            expected.fit()
+            expected.score(chunk_states, batch["probe_labels"])
+            assert not torch.equal(expected.gram, model.probe.gram)
+            assert torch.equal(expected.gram, model.chunk_probe.gram)
+            assert torch.equal(expected.confusion, model.chunk_probe.confusion)
         if config.probe and config.eval_visualizations.probe_feature_planes.enabled:
             logger.log_image.assert_called_once()
             assert logger.log_image.call_args.kwargs["key"] == "val_probe_stage3_feature_planes"
@@ -921,6 +938,7 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             reference = run(bundle)
             probe_config = replace(bundle, probe=ProbeConfig(label_name="stage3"))
             actual = run(probe_config)
+            chunked = run(replace(bundle, probe=ProbeConfig(label_name="stage3", chunk_tokens=2)))
             scalar_only = run(
                 replace(
                     probe_config,
@@ -936,7 +954,17 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
     assert torch.equal(loss, reference[0])
     assert logged.keys() - reference[1].keys() == probe_metrics
     assert scalar_only[1].keys() == logged.keys()
+    assert chunked[1].keys() - logged.keys() == {
+        "val_probe_stage3_chunk2_macro_f1",
+        "val_probe_stage3_chunk2_kappa",
+        "val_probe_stage3_chunk2_accuracy",
+        "train_teacher_chunk2_effective_rank",
+    }
+    assert torch.equal(chunked[0], loss) and torch.equal(chunked[4], rng)
+    assert chunked[3] == keys and chunked[2].keys() == gradients.keys()
+    assert all(torch.equal(chunked[2][name], grad) for name, grad in gradients.items())
     for name in logged:
+        torch.testing.assert_close(chunked[1][name], logged[name], rtol=0, atol=0, equal_nan=True)
         torch.testing.assert_close(scalar_only[1][name], logged[name], equal_nan=True)
     assert all(logged[name].isfinite() for name in probe_metrics)
     for name, value in reference[1].items():
@@ -949,7 +977,7 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
 
 @torch.no_grad()
 def test_staging_probe_counts_each_distributed_validation_night_once(bundle, monkeypatch):
-    config = replace(bundle, probe=ProbeConfig(label_name="stage5"))
+    config = replace(bundle, probe=ProbeConfig(label_name="stage5", chunk_tokens=2))
     model = Sleep2worldPretraining(SimpleNamespace(), config).eval()
     monkeypatch.setattr(model, "log_dict", lambda *args, **kwargs: None)
     samples = _samples(bundle, lengths=[5] * 223)
@@ -960,9 +988,10 @@ def test_staging_probe_counts_each_distributed_validation_night_once(bundle, mon
     features[:, :, 5] = nights[:, None]
     for i, sample in enumerate(samples):
         sample.update(id=i, probe_labels=(i // 5 + stages) % 5)
-    monkeypatch.setattr(model.ema_model, "encode_night", lambda batch: features[batch["id"]])
+    monkeypatch.setattr(model.ema_model, "encode_night", lambda batch, chunk_tokens=None: features[batch["id"]])
     model.on_train_epoch_start()
     model.probe.accumulate(features[:1], stages[None])
+    model.chunk_probe.accumulate(features[:1], stages[None])
 
     seen = []
     score = model.probe.score
@@ -979,6 +1008,7 @@ def test_staging_probe_counts_each_distributed_validation_night_once(bundle, mon
         model.on_validation_epoch_start()
         for batch_idx, batch in enumerate(loader):
             model.validation_step(batch, batch_idx)
+        assert torch.equal(model.chunk_probe.confusion, model.probe.confusion)
         return model.probe.confusion.clone()
 
     reference = validate()

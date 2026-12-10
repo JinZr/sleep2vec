@@ -22,9 +22,10 @@ def _scored_nights(features, labels):
 
 
 class StageProbe:
-    def __init__(self, label_name, *, feature_planes=True):
+    def __init__(self, label_name, *, feature_planes=True, chunk_tokens=None):
         self.label_name = label_name
         self.feature_planes = feature_planes
+        self.chunk_tokens = chunk_tokens
         self.stage_names = get_probe_stage_names(label_name)
         self.classes = len(self.stage_names)
 
@@ -143,12 +144,13 @@ class StageProbe:
         active = actual > 0
         accuracy = matrix.trace() / matrix.sum()
         expected = (actual @ predicted) / matrix.sum().square()
-        prefix = f"val_probe_{self.label_name}"
+        suffix = "" if self.chunk_tokens is None else f"_chunk{self.chunk_tokens}"
+        prefix = f"val_probe_{self.label_name}{suffix}"
         return {
             f"{prefix}_macro_f1": (2 * matrix.diagonal()[active] / (actual + predicted)[active]).mean(),
             f"{prefix}_kappa": (accuracy - expected) / (1 - expected),
             f"{prefix}_accuracy": accuracy,
-            "train_teacher_effective_rank": self.effective_rank,
+            f"train_teacher{suffix}_effective_rank": self.effective_rank,
         }
 
     def image(self, epoch, metrics):

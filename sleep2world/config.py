@@ -286,6 +286,7 @@ class ModelAveragingConfig:
 @dataclass
 class ProbeConfig:
     label_name: str
+    chunk_tokens: int | None = None
 
     def __post_init__(self):
         if not isinstance(self.label_name, str):
@@ -379,6 +380,9 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         plot.enabled = options.get("enabled", plot.enabled)
         if type(plot.enabled) is not bool:
             raise ValueError(f"{path}.enabled must be a boolean.")
+    probe = _construct(ProbeConfig, root["probe"], "probe") if "probe" in root else None
+    if probe is not None and "chunk_tokens" in root["probe"]:
+        _positive_int(probe.chunk_tokens, "probe.chunk_tokens")
     return PretrainConfigBundle(
         eval_visualizations=visualizations,
         model=model,
@@ -388,7 +392,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         ),
         data=PretrainDataConfig(max_tokens=data["max_tokens"], views=views),
         averaging=averaging,
-        probe=_construct(ProbeConfig, root["probe"], "probe") if "probe" in root else None,
+        probe=probe,
     )
 
 
