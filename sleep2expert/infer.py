@@ -188,11 +188,9 @@ def run_inference(args):
         selected_ckpt_paths = ckpt_paths
         logging.info("Averaging checkpoints: %s", ", ".join(str(p) for p in ckpt_paths))
         avg_state = average_checkpoints(ckpt_paths, device=torch.device("cpu"))
-        missing_keys, unexpected_keys = model.load_state_dict(avg_state, strict=False)
-        if missing_keys:
-            logging.warning("Missing keys when loading averaged checkpoint: %s", missing_keys)
-        if unexpected_keys:
-            logging.warning("Unexpected keys when loading averaged checkpoint: %s", unexpected_keys)
+        if model.model_averager is not None:
+            model.model_averager.on_load_checkpoint({"state_dict": avg_state})
+        model.load_state_dict(avg_state, strict=True)
         ckpt_path = None
 
     route_expert_groups = getattr(args, "route_expert_groups", None)
