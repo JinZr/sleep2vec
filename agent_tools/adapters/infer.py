@@ -65,7 +65,9 @@ class InferAdapter(TaskAdapter):
     slurm_launch_subcommand = "infer-launch"
 
     def runtime_fields(self, variant: Any) -> frozenset[str]:
-        return INFER_RUNTIME_FIELDS.union(INFER_FORECAST_FIELDS) if variant == "sleep2world" else INFER_RUNTIME_FIELDS
+        if variant == "sleep2world":
+            return INFER_RUNTIME_FIELDS.union(INFER_FORECAST_FIELDS, {"offline_head"})
+        return INFER_RUNTIME_FIELDS
 
     def bind_effective_recipe(
         self,

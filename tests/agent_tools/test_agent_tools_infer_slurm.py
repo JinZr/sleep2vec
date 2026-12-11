@@ -80,10 +80,11 @@ def _infer_slurm_recipe(tmp_path: Path, *, variant: str, task: str, runtime_comm
     inputs_dir.mkdir(parents=True)
     workdir = tmp_path / "runtime"
     workdir.mkdir(exist_ok=True)
-    preset_input = {}
+    variant_inputs = {}
+    runtime = {"batch_size": 2, "num_workers": 0}
     if variant == "sleep2world":
         config_values = yaml.safe_load(
-            (REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml").read_text()
+            (REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_forecast_ahi_ppg.yaml").read_text()
         )
         preset_path = inputs_dir / "nights.pickle"
         preset_path.write_bytes(b"preset")
@@ -91,7 +92,10 @@ def _infer_slurm_recipe(tmp_path: Path, *, variant: str, task: str, runtime_comm
         config = write_yaml(inputs_dir / "config.yaml", config_values)
         override = inputs_dir / "external-nights.pickle"
         override.write_bytes(b"external preset")
-        preset_input["inference_preset_path"] = str(override)
+        pretraining = inputs_dir / "pretraining.ckpt"
+        pretraining.write_bytes(b"pretraining checkpoint")
+        variant_inputs.update(inference_preset_path=str(override), pretrained_backbone_path=str(pretraining))
+        runtime["offline_head"] = True
         label = "ahi"
     elif variant == "sex_age_baseline":
         index = inputs_dir / "index.csv"
@@ -117,13 +121,13 @@ def _infer_slurm_recipe(tmp_path: Path, *, variant: str, task: str, runtime_comm
             "variant": variant,
             "step": {"id": "unit-infer", "phase": "evaluate", "purpose": "Exercise ordinary managed inference."},
             "inputs": {
-                **preset_input,
+                **variant_inputs,
                 "config": str(config),
                 "ckpt_path": str(checkpoint),
                 "label_name": label,
                 "eval_split": "val",
             },
-            "runtime": {"batch_size": 2, "num_workers": 0},
+            "runtime": runtime,
             "execution": {
                 "workdir": str(workdir),
                 "python": sys.executable,
@@ -309,6 +313,7 @@ def test_infer_slurm_round_trip_preserves_unsubmitted_identity(
     argv = shlex.split(command)
     assert argv[:3] == [sys.executable, "-m", f"{variant}.infer"]
     if variant == "sleep2world":
+        assert argv.count("--offline-head") == 1
         assert argv[argv.index("--inference-preset-path") + 1] == frozen_recipe["inputs"]["inference_preset_path"]
     for path_field, digest_field in (
         ("config", "config_sha256"),

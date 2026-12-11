@@ -340,6 +340,81 @@ def test_sleep2world_forecast_consultation_and_runtime_options(tmp_path: Path):
     assert any("model.predictor is required" in issue for issue in summary["blocking_issues"])
 
 
+def _offline_head_infer_recipe(tmp_path, variant="sleep2world"):
+    recipe = write_finetune_recipe(tmp_path, variant=variant)
+    config_path = tmp_path / "config.yaml"
+    if variant == "sleep2world":
+        example = REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_forecast_ahi_ppg.yaml"
+        config = yaml.safe_load(example.read_text())
+        config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
+        write_yaml(config_path, config)
+    offline, pretrained = tmp_path / "offline.ckpt", tmp_path / "pretrain.ckpt"
+    offline.touch()
+    pretrained.touch()
+    return write_yaml(
+        recipe,
+        {
+            "task": "infer",
+            "variant": variant,
+            "inputs": {
+                "config": str(config_path),
+                "label_name": "ahi",
+                "ckpt_path": str(offline),
+                "pretrained_backbone_path": str(pretrained),
+                "eval_split": "val",
+            },
+            "evaluation_policy": {"external_test_locked": True, "final_test_unlocked": False},
+        },
+    )
+
+
+def test_sleep2world_infer_renders_offline_head_only_when_true(tmp_path):
+    recipe = _offline_head_infer_recipe(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    commands = []
+    for runtime in ({}, {"offline_head": False}, {"offline_head": True}):
+        write_yaml(recipe, {**payload, "runtime": runtime})
+        resolved, summary, report = plans.evaluate_recipe(recipe)
+        assert report.exit_code == 0, report.issues
+        (command,) = get_adapter("infer").commands(resolved, summary)
+        commands.append(command)
+    omitted, disabled, enabled = commands
+    assert omitted == disabled
+    assert "--offline-head" not in omitted
+    assert enabled.split().count("--offline-head") == 1
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_sleep2world_infer_requires_boolean_offline_head(tmp_path, value):
+    recipe = _offline_head_infer_recipe(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    write_yaml(recipe, {**payload, "runtime": {"offline_head": value}})
+    _, _, report = plans.evaluate_recipe(recipe)
+    assert any(
+        issue.field == "runtime.offline_head" and "boolean" in issue.message for issue in report.blocking_issues()
+    )
+
+
+@pytest.mark.parametrize(
+    ("variant", "task"), [("sleep2vec2", "infer"), ("sleep2world", "finetune"), ("sleep2world", "hparam_tune")]
+)
+def test_offline_head_is_unknown_outside_sleep2world_infer(tmp_path, variant, task):
+    if task == "infer":
+        recipe = _offline_head_infer_recipe(tmp_path, variant)
+    else:
+        writer = write_finetune_recipe if task == "finetune" else write_variant_hparam_recipe
+        recipe = writer(tmp_path, variant=variant)
+        _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    payload.setdefault("runtime", {})["offline_head"] = True
+    write_yaml(recipe, payload)
+    _, _, report = plans.evaluate_recipe(recipe)
+    assert any(
+        issue.field == "runtime.offline_head" and "Unknown runtime field" in issue.message
+        for issue in report.blocking_issues()
+    )
+
+
 @pytest.mark.parametrize("readout", ["predicted", "visible"])
 def test_sleep2world_infill_summary_requires_the_matching_predictor(tmp_path: Path, readout: str):
     recipe = write_finetune_recipe(tmp_path, variant="sleep2world")

@@ -52,7 +52,7 @@ class HparamTuneAdapter(TaskAdapter):
     }
 
     def runtime_fields(self, variant: Any) -> frozenset[str]:
-        return FINETUNE_ADAPTER.runtime_fields(variant) | INFER_ADAPTER.runtime_fields(variant)
+        return FINETUNE_ADAPTER.runtime_fields(variant) | (INFER_ADAPTER.runtime_fields(variant) - {"offline_head"})
 
     def required_input_paths(self, recipe: dict[str, JsonValue]) -> list[tuple[str, JsonValue]]:
         return [item for item in FINETUNE_ADAPTER.required_input_paths(recipe) if item[0] == "init_checkpoint_path"]

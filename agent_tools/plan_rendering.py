@@ -206,6 +206,7 @@ def infer_runtime_cli_args(runtime: dict[str, Any]) -> list[Any]:
         append_option(args, flag, runtime.get(key))
     for key in INFER_FORECAST_FIELDS:
         append_option(args, "--" + key.replace("_", "-"), runtime.get(key))
+    append_bool_option(args, runtime.get("offline_head"), "--offline-head")
     return args
 
 

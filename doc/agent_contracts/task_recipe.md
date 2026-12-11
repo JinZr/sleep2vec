@@ -232,6 +232,9 @@ substituted.
   columns, so it stays required. `preset_prepare` always validates the sidecar
   files needed to build that preset.
 - Checkpoint and pretrained-backbone inputs must be files.
+- A standalone sleep2world inference recipe can set the boolean
+  `runtime.offline_head` to evaluate its offline checkpoint with an infill or
+  forecast config.
 - Checkpoint averaging rejects AHI. `avg_ckpts` must be a positive integer,
   `best`/`last` aliases require an explicit `avg_ckpt_dir`, and any explicit
   averaging directory is validated from the runtime cwd.

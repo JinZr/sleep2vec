@@ -144,6 +144,12 @@ def runtime_structure_issues(task: str | None, recipe: dict, *, source_layer: st
                 source_layer,
             )
         )
+    if "offline_head" in allowed_fields and "offline_head" in runtime and type(runtime["offline_head"]) is not bool:
+        issues.append(
+            _contract_issue(
+                "runtime.offline_head", "runtime.offline_head must be a boolean.", runtime["offline_head"], source_layer
+            )
+        )
     return issues
 
 

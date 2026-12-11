@@ -21,6 +21,8 @@ Use the recipe `variant` to choose the module: `python -m sleep2vec.infer`, `pyt
 
 Sleep2world evaluates whole nights using the sensors in the finetuning config’s `data.input_channels`. The downstream checkpoint supplies the trained head and encoder; optional pretrained initialization reads the sleep2world EMA teacher.
 
+Set `runtime.offline_head: true` in a sleep2world inference recipe to evaluate an offline head with an infill or forecast config. Supply the offline checkpoint in `inputs.ckpt_path` and, when the config uses a predictor, its original pretraining checkpoint in `inputs.pretrained_backbone_path` as required by the inference entrypoint.
+
 For rolling latest-main maintenance, use one existing checkout. Run
 `python -m agent_tools runtime-sync --workdir <checkout>` first;
 add `--execute` only to perform an authorized clean fast-forward of

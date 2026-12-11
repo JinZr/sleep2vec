@@ -125,6 +125,8 @@ For forecast and predicted infill, pass the original pretraining checkpoint with
 
 Evaluation follows the selected config's usual readout and averaging settings. Forecast with `readout: all` also writes the per-lead table. Event tasks use the threshold saved with the offline head. The inference manifest records `runtime.offline_head` when the flag is used.
 
+In a managed recipe with `task: infer` and `variant: sleep2world`, set `runtime.offline_head: true` to pass `--offline-head`.
+
 ### Apnea–hypopnea index
 
 The [PPG AHI config](../configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml) uses `--label-name ahi`. Each 30-second token has 30 one-second event labels from the NPZ `ah_event` array. The AHI task excludes nights whose recording is longer than `data.max_tokens`. AHI evaluation keeps unscored (`-1`) seconds on the recording timeline, where they hold no event, are never predicted active, do not count as sleep, and are never bridged by the 3-second event merge, so events on either side of an unscored gap stay separate. The NPZ must also contain the auxiliary `stage5` sequence, a finite scalar `ahi` of at least zero, and a finite positive scalar `tst` in hours.
