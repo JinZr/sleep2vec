@@ -246,6 +246,18 @@ def test_ema_teacher_required(tmp_path):
 @pytest.mark.parametrize(
     ("source", "loader"), [(CONFIG_PATH, load_pretrain_config), (FINETUNE_PATH, load_finetune_config)]
 )
+def test_ema_rejects_configurable_state_prefix(tmp_path, source, loader):
+    raw = yaml.safe_load(source.read_text())
+    raw["model_averaging"]["params"]["state_prefix"] = "teacher"
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=r"Unknown key model_averaging\.params\.state_prefix"):
+        loader(path)
+
+
+@pytest.mark.parametrize(
+    ("source", "loader"), [(CONFIG_PATH, load_pretrain_config), (FINETUNE_PATH, load_finetune_config)]
+)
 @pytest.mark.parametrize("value", [None, "false"])
 def test_enabled_ema_requires_explicit_boolean_eval_policy(tmp_path, source, loader, value):
     raw = yaml.safe_load(source.read_text())

@@ -275,7 +275,7 @@ class ModelAveragingConfig:
             self.params,
             "model_averaging.params",
             ("enabled",),
-            ("base_momentum", "final_momentum", "use_for_eval", "state_prefix"),
+            ("base_momentum", "final_momentum", "use_for_eval"),
         )
         if type(self.params["enabled"]) is not bool:
             raise ValueError("model_averaging.params.enabled must be a boolean.")

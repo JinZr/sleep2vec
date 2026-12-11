@@ -12,8 +12,6 @@ def sleep2world_adapt(args):
         raise ValueError(f"Adaptation requires ddp or none for single-file checkpoints, got {args.strategy}.")
     if args.precision not in ("32", "32-true", "bf16", "bf16-mixed", "16-mixed"):
         raise ValueError(f"Adaptation requires FP32 parameter storage, got --precision {args.precision}.")
-    if (config.averaging.params.get("state_prefix") or "ema_model") != "ema_model":
-        raise ValueError("Adaptation requires the ema_model checkpoint prefix.")
     if args.ckpt_path is None and args.pretrained_backbone_path is None:
         raise ValueError("Fresh adaptation requires --pretrained-backbone-path.")
     grouped = {name for group in config.data.views.channel_groups.values() for name in group}
