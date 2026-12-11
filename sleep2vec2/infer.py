@@ -182,11 +182,9 @@ def run_inference(args):
         avg_state = average_checkpoints(
             ckpt_paths, device=torch.device("cpu"), validate_checkpoint=model.validate_checkpoint_fold_preprocessing
         )
-        missing_keys, unexpected_keys = model.load_state_dict(avg_state, strict=False)
-        if missing_keys:
-            logging.warning("Missing keys when loading averaged checkpoint: %s", missing_keys)
-        if unexpected_keys:
-            logging.warning("Unexpected keys when loading averaged checkpoint: %s", unexpected_keys)
+        if model.model_averager is not None:
+            model.model_averager.on_load_checkpoint({"state_dict": avg_state})
+        model.load_state_dict(avg_state, strict=True)
         ckpt_path = None
 
     prepare_inference_result_paths(
