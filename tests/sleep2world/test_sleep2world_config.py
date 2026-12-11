@@ -89,6 +89,7 @@ def test_pretrain_probe_config(tmp_path):
     config = load_pretrain_config(path)
     assert config.probe.label_name == "stage5"
     assert config.probe.chunk_tokens is None
+    assert config.probe.events == []
     assert config.eval_visualizations.contrastive_heatmap.enabled is True
     assert config.eval_visualizations.probe_feature_planes.enabled is False
 
@@ -107,6 +108,9 @@ def test_pretrain_probe_config(tmp_path):
         ({"label_name": "stage5", "chunk_tokens": 0}, "probe.chunk_tokens must be a positive integer"),
         ({"label_name": "stage5", "chunk_tokens": True}, "probe.chunk_tokens must be a positive integer"),
         ({"label_name": "stage5", "chunk_tokens": None}, "probe.chunk_tokens must be a positive integer"),
+        ({"label_name": "stage5", "events": "ah_event"}, "probe.events"),
+        ({"label_name": "stage5", "events": ["ahi"]}, "probe.events"),
+        ({"label_name": "stage5", "events": ["ah_event", "ah_event"]}, "probe.events"),
     ],
 )
 def test_pretrain_rejects_invalid_probe_block(tmp_path, block, error):

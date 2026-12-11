@@ -67,6 +67,18 @@ def test_pretraining_allows_data_scan(pretrain_run, monkeypatch, case):
     loader.assert_called_once()
 
 
+def test_pretrain_passes_event_probes_to_loaders(pretrain_run, tmp_path):
+    args, _, loader = pretrain_run
+    raw = yaml.safe_load(args.config.read_text())
+    raw["probe"] = {"label_name": "stage5", "events": ["arousal_coarse", "ah_event"], "chunk_tokens": 1}
+    args.config = tmp_path / "events.yaml"
+    args.config.write_text(yaml.safe_dump(raw))
+    with pytest.raises(RuntimeError, match="reached data scan"):
+        pretrain.sleep2world_pretrain(args)
+    assert loader.call_args.kwargs["probe_label_name"] == "stage5"
+    assert loader.call_args.kwargs["probe_events"] == ["arousal_coarse", "ah_event"]
+
+
 @pytest.fixture
 def adapt_run(pretrain_run, monkeypatch, tmp_path):
     pretrain_args, _, loader = pretrain_run

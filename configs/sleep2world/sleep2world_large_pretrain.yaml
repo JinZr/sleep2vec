@@ -11,6 +11,8 @@
 #   With probe and backbone.chunk_attention omitted, there is no staging probe and the encoder uses full
 #   attention. In eval_visualizations, the contrastive heatmap defaults off. Probe feature planes default on
 #   but require a probe.
+#   To monitor staging and both 1 Hz events with full and causal attention, add this top-level block.
+#   probe: {label_name: stage5, chunk_tokens: 1, events: [arousal_coarse, ah_event]}
 # Example starting values:
 #   These are experiment choices, not recommendations. Whole-night views target a hidden fraction of 0.5 to 0.75
 #   and draw blocks of 10 to 40 tokens. Crops draw 60 to 240 tokens and future blocks draw 4, 20 or 60 tokens,

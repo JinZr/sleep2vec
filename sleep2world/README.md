@@ -70,6 +70,23 @@ The logs report `val_probe_<label>_macro_f1` (mean F1 across stages present in v
 
 `train_teacher_effective_rank` measures how many directions carry variance in the scored training features. The probe accumulates per-night products in float64 and treats variance below one millionth of the mean squared feature coordinate as zero. In the W&B image `val_probe_<label>_feature_planes`, the upper row shows the two directions that best separate training stages (LDA), and the lower row shows the two directions of greatest training variance (PCA). The leftmost column overlays stage contours on the pooled validation-token density in grey. Each contour encloses half of that stage’s smoothed in-range density. The other columns repeat the corresponding contour and show the individual stage’s density in blue, scaled to its own peak, over the same grey background. Each row reports the fraction of all scored validation tokens inside its plotting range. The axes are refitted each epoch, so compare stage separation across epochs rather than individual coordinates.
 
+### Online event probes
+
+Add either or both NPZ label names to the optional `probe.events` list alongside the required staging `label_name`. Omitting the list keeps staging alone. This example monitors all three tasks with full attention and with one-token causal attention.
+
+```yaml
+probe:
+  label_name: stage5
+  chunk_tokens: 1
+  events: [arousal_coarse, ah_event]
+```
+
+Each event probe fits 30 linear ridge outputs per teacher embedding, one score for each second of the current 30-second token. All probes share the same teacher forward for a given attention mode. With `chunk_tokens: 1`, the encoder sees the entire current token and earlier tokens. These metrics measure event recognition at the end of a token. They do not measure advance warning.
+
+The two tasks use independent 1 Hz binary labels. Only complete, fully scored tokens within the signal window contribute to each fit and score. Missing keys, short labels, padding and unscored `ah_event` seconds (`-1`) exclude affected tokens from that probe alone. Neither `ahi` nor `tst` is required. An enabled probe needs at least one scored training token each epoch. Labels never contribute model gradients.
+
+Lightning sends pooled validation average precision (`auprc`) and ROC AUC (`auroc`) to W&B and the metrics CSV. Each score pools individual seconds across all ranks, excluding distributed validation padding. Both metrics are NaN if fewer than two classes are present. For example, `val_probe_ah_event_auprc` monitors full attention and `val_probe_ah_event_chunk1_auprc` monitors one-token chunks. The same naming applies to `arousal_coarse`.
+
 ## Adapt channels to a trained model
 
 `python -m sleep2world.adapt` uses the pretraining YAML with one additional required block, `adapt.new_channels`. List the channels whose tokenizers and fusion ID rows should train. A listed channel already in the base checkpoint continues from its EMA tokenizer and ID row. A listed channel absent from the checkpoint starts fresh. Keep every base channel and its configuration, and keep the backbone, projection, and predictor configurations identical to the base. At least one unlisted (legacy) channel must remain.

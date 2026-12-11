@@ -287,10 +287,15 @@ class ModelAveragingConfig:
 class ProbeConfig:
     label_name: str
     chunk_tokens: int | None = None
+    events: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         if not isinstance(self.label_name, str):
             raise ValueError("probe.label_name must be a string.")
+        if not isinstance(self.events, list) or any(name not in ("arousal_coarse", "ah_event") for name in self.events):
+            raise ValueError("probe.events must be a list of arousal_coarse or ah_event labels.")
+        if len(set(self.events)) != len(self.events):
+            raise ValueError("probe.events must not contain duplicate labels.")
 
 
 @dataclass

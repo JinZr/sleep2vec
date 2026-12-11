@@ -46,7 +46,7 @@ from sleep2world.losses import (
 )
 from sleep2world.modules.channel_fusion import ChannelSetFusion
 from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
-from sleep2world.probe import StageProbe
+from sleep2world.probe import EventProbe, StageProbe
 from sleep2world.sleep2world_adaptation import Sleep2worldAdaptation
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
@@ -875,10 +875,59 @@ def test_probe_refuses_epoch_without_scored_training_tokens():
         probe.fit()
 
 
+def test_event_probe_fits_per_second_and_pools_scores_across_nights():
+    probe = EventProbe("ah_event")
+    probe.reset("cpu", 1)
+    x = torch.tensor([[[-1.0], [1.0], [99.0]]], requires_grad=True)
+    labels = torch.zeros(1, 3, 30, dtype=torch.int8)
+    labels[0, 0, :15] = 1
+    labels[0, 1, 15:] = 1
+    labels[0, 2, -1] = -1  # A partially scored token cannot contribute to the shared fit.
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        probe.accumulate(x, labels)
+    probe.fit()
+    assert not probe.weights.requires_grad
+    torch.testing.assert_close(probe.weights[0], torch.tensor([-1.0] * 15 + [1.0] * 15).double() / 2.0002)
+    torch.testing.assert_close(probe.weights[1], torch.full((30,), 0.5, dtype=torch.float64))
+    probe.score(x, labels)
+    probe.score(torch.zeros_like(x), torch.zeros_like(labels))
+    # The 30 positives outrank all negatives, including 90 tied scores from the other night.
+    assert probe.metrics() == {"val_probe_ah_event_auprc": 1.0, "val_probe_ah_event_auroc": 1.0}
+    probe.reset("cpu", 1)
+    probe.accumulate(x, torch.full_like(labels, -1))
+    with pytest.raises(ValueError, match="ah_event.*no scored labels"):
+        probe.fit()
+
+
+def test_event_probe_pools_ranks_before_computing_auc(monkeypatch):
+    probe = EventProbe("arousal_coarse")
+    probe.reset("cpu", 1)
+    x = torch.tensor([[[-1.0], [1.0]]])
+    labels = torch.tensor([0, 1], dtype=torch.int8).view(1, 2, 1).expand(-1, -1, 30)
+    probe.accumulate(x, labels)
+    probe.fit()
+    probe.score(x[:, :1], labels[:, :1])
+    assert all(value.isnan() for value in probe.metrics().values())
+
+    def gather(records, gathered, dst):
+        gathered[0] = records
+        gathered[1] = [(np.ones((1, 30), dtype=np.int8), np.ones((1, 30)))]
+
+    monkeypatch.setattr("sleep2world.probe.get_rank_world_size", lambda: (0, 2))
+    monkeypatch.setattr(torch.distributed, "gather_object", gather)
+    broadcast = Mock()
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+    assert probe.metrics() == {"val_probe_arousal_coarse_auprc": 1.0, "val_probe_arousal_coarse_auroc": 1.0}
+    broadcast.assert_called_once()
+    assert broadcast.call_args.args[0].tolist() == [1.0, 1.0]
+
+
 def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatch):
     samples = _samples(bundle)
     for sample in samples:
         sample["probe_labels"] = torch.arange(sample["length"]) % 3
+        events = (torch.arange(30 * sample["length"]).view(-1, 30) % 7 == 0).to(torch.int8)
+        sample["probe_events"] = {"arousal_coarse": events, "ah_event": 1 - events}
     batch = _batch(bundle, samples)
     probe_metrics = {
         "val_probe_stage3_macro_f1",
@@ -938,7 +987,10 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             reference = run(bundle)
             probe_config = replace(bundle, probe=ProbeConfig(label_name="stage3"))
             actual = run(probe_config)
-            chunked = run(replace(bundle, probe=ProbeConfig(label_name="stage3", chunk_tokens=2)))
+            chunk_probe = ProbeConfig(label_name="stage3", chunk_tokens=2)
+            chunked = run(replace(bundle, probe=chunk_probe))
+            events_probe = replace(chunk_probe, events=["arousal_coarse", "ah_event"])
+            with_events = run(replace(bundle, probe=events_probe))
             scalar_only = run(
                 replace(
                     probe_config,
@@ -960,9 +1012,12 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         "val_probe_stage3_chunk2_accuracy",
         "train_teacher_chunk2_effective_rank",
     }
-    assert torch.equal(chunked[0], loss) and torch.equal(chunked[4], rng)
-    assert chunked[3] == keys and chunked[2].keys() == gradients.keys()
-    assert all(torch.equal(chunked[2][name], grad) for name, grad in gradients.items())
+    for result in (chunked, with_events):
+        assert torch.equal(result[0], loss) and torch.equal(result[4], rng)
+        assert result[3] == keys and result[2].keys() == gradients.keys()
+        assert all(torch.equal(result[2][name], grad) for name, grad in gradients.items())
+    for name, value in chunked[1].items():
+        torch.testing.assert_close(with_events[1][name], value, rtol=0, atol=0, equal_nan=True)
     for name in logged:
         torch.testing.assert_close(chunked[1][name], logged[name], rtol=0, atol=0, equal_nan=True)
         torch.testing.assert_close(scalar_only[1][name], logged[name], equal_nan=True)
@@ -973,6 +1028,58 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
     assert all(torch.equal(grad, reference[2][name]) for name, grad in gradients.items())
     assert keys == reference[3]
     assert torch.equal(rng, reference[4])
+
+
+@torch.no_grad()
+def test_event_probes_fit_independently_and_ignore_distributed_padding(bundle, monkeypatch):
+    config = replace(
+        bundle, probe=ProbeConfig(label_name="stage5", chunk_tokens=1, events=["arousal_coarse", "ah_event"])
+    )
+    model = Sleep2worldPretraining(SimpleNamespace(), config)
+    logged = {}
+    monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
+    slots = torch.arange(8)
+    labels = {
+        "arousal_coarse": (slots % 2).to(torch.int8)[:, None].expand(-1, 30),
+        "ah_event": (slots // 2 % 2).to(torch.int8)[:, None].expand(-1, 30),
+    }
+    samples = _samples(bundle, lengths=[8, 8, 8])
+    for i, sample in enumerate(samples):
+        sample["probe_labels"] = slots % 5
+        sample["probe_events"] = {name: 1 - y if i == 0 else y for name, y in labels.items()}
+    sampler = DistributedSampler(samples, num_replicas=2, rank=1, shuffle=False)
+    assert list(sampler) == [1, 0]  # Night 0 is a padded duplicate with deliberately inverted labels.
+    loader = DataLoader(samples, batch_size=2, sampler=sampler, collate_fn=lambda rows: _batch(bundle, rows))
+    model.trainer = SimpleNamespace(val_dataloaders=loader, global_rank=1)
+    train = _batch(bundle, samples[1:])
+    train["probe_labels"][0] = -1
+    train["probe_events"]["ah_event"][0] = -1
+    train["probe_events"]["arousal_coarse"][1] = -1
+
+    def encode(batch, chunk_tokens=None):
+        hidden = torch.zeros(len(batch["id"]), 8, bundle.model.backbone.hidden_size)
+        hidden[:, :, 0] = 2 * (slots % 2) - 1
+        hidden[:, :, 1] = 2 * (slots // 2 % 2) - 1
+        if chunk_tokens == 1:
+            hidden[:, :, 0] *= -1
+            if model.training:
+                hidden[:, :, 1] *= -1  # Only the causal AH readout reverses on validation.
+        return hidden
+
+    monkeypatch.setattr(model.ema_model, "encode_night", encode)
+    model.train()
+    model.on_train_epoch_start()
+    model.training_step(train, 0)
+    model.eval()
+    model.on_validation_epoch_start()
+    model.validation_step(next(iter(loader)), 0)
+    model.on_validation_epoch_end()
+    for event in labels:
+        for suffix in ("", "_chunk1"):
+            prefix = f"val_probe_{event}{suffix}"
+            reversed_scores = event == "ah_event" and suffix == "_chunk1"
+            assert logged[f"{prefix}_auroc"].item() == (0.0 if reversed_scores else 1.0)
+            assert logged[f"{prefix}_auprc"].item() == (0.5 if reversed_scores else 1.0)
 
 
 @torch.no_grad()

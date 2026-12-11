@@ -24,6 +24,21 @@ class SampleIndex:
     metadata: dict = field(default_factory=dict)
 
 
+def _probe_event_labels(npz, name, length):
+    labels = np.full(length * 30, -1, dtype=np.int8)
+    if name in npz.files:
+        events = npz[name]
+        if events.ndim == 2 and events.shape[1] == 1:
+            events = events[:, 0]
+        if events.ndim != 1:
+            raise ValueError(f"Expected {name} with shape [S] or [S, 1], got {events.shape}.")
+        allowed = (-1, 0, 1) if name == "ah_event" else (0, 1)
+        if events.dtype.kind not in "buif" or not np.isin(events, allowed).all():
+            raise ValueError(f"{name} probe labels must contain only numeric values in {allowed}.")
+        labels[: len(events)] = events[: len(labels)]
+    return torch.from_numpy(labels.reshape(length, 30))
+
+
 def _metadata_target(value, label_name, is_classification):
     if is_classification:
         if isinstance(value, str):
@@ -66,6 +81,7 @@ class NightDataset(Dataset):
         sources=(),
         new_channels=None,
         probe_label_name=None,
+        probe_events=(),
     ):
         if (index is None) == (load_preset_path is None):
             raise ValueError("Provide exactly one of index and load_preset_path.")
@@ -76,6 +92,7 @@ class NightDataset(Dataset):
         self.label_name = label_name
         self.label_channel = get_task_label_source_name(label_name) if is_seq else None
         self.probe_label_name = probe_label_name
+        self.probe_events = probe_events
         if probe_label_name is not None:
             self.probe_num_classes = len(get_probe_stage_names(probe_label_name))
             self.probe_label_channel = get_task_label_source_name(probe_label_name)
@@ -247,6 +264,8 @@ class NightDataset(Dataset):
             }
             if self.probe_label_name is not None:
                 sample["probe_labels"] = self._probe_labels(npz, record.end, length)
+            if self.probe_events:
+                sample["probe_events"] = {name: _probe_event_labels(npz, name, length) for name in self.probe_events}
         if self.label_name is not None:
             if self.label_channel is None:
                 sample["labels"] = self.metadata_labels[i]

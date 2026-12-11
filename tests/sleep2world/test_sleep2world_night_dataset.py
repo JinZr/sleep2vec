@@ -99,6 +99,7 @@ def test_loaders_collate_mixed_nights(night_index, monkeypatch):
     assert not train.pin_memory and not val.pin_memory
     batch = next(iter(train))
     assert "probe_labels" not in batch and "probe_labels" not in train.dataset[0]
+    assert "probe_events" not in batch and "probe_events" not in train.dataset[0]
     assert batch["length"].dtype == torch.long
     assert batch["available_channel_mask"].dtype == torch.bool
     assert sorted(batch["length"].tolist()) == [3, 5]
@@ -165,6 +166,57 @@ def test_probe_labels_follow_signal_lengths_and_preserve_nights(tmp_path, label,
         for night_id, row in zip(batch["id"], batch["probe_labels"]):
             values = rows_by_id[night_id]
             assert row.tolist() == values + [-1] * (5 - len(values))
+
+
+def test_probe_events_follow_signal_windows_without_requiring_metadata_or_filtering_nights(tmp_path):
+    ah = np.tile([-1.0, 0.0, 1.0], 21)
+    arousal = np.arange(120, dtype=np.uint8) % 2
+    np.savez(tmp_path / "long.npz", ecg=np.arange(8), stage5=[0, 1, 2, 3], arousal_coarse=arousal[:, None])
+    np.savez(tmp_path / "short.npz", ecg=np.arange(6), ah_event=ah)
+    np.savez(tmp_path / "missing.npz", ecg=np.arange(4))
+    records = [
+        SampleIndex(name, str(tmp_path / f"{name}.npz"), 0, 3, {"available_channels": ["ecg"]}, {"split": split})
+        for split in ("train", "val")
+        for name in ("long", "short", "missing")
+    ]
+    preset = tmp_path / "nights.pkl"
+    preset.write_bytes(pickle.dumps(records))
+    loaders = build_pretrain_dataloaders(
+        **DATA_ARGS,
+        views_cfg=replace(load_pretrain_config(PRETRAIN_CONFIG).data.views, channel_groups={"ecg": ["ecg"]}),
+        index=None,
+        preset_path=preset,
+        probe_label_name="stage5",
+        probe_events=("arousal_coarse", "ah_event"),
+        batch_size=3,
+        num_workers=0,
+        val_num_workers=0,
+    )
+    for loader in loaders:
+        (batch,) = loader
+        assert set(batch["id"]) == {"long", "short", "missing"}
+        long, short, missing = (batch["id"].index(name) for name in ("long", "short", "missing"))
+        assert batch["length"][[long, short, missing]].tolist() == [3, 3, 2]
+        assert batch["probe_labels"][long].tolist() == [0, 1, 2]
+        ar = batch["probe_events"]["arousal_coarse"]
+        assert torch.equal(ar[long], torch.tensor(arousal[:90]).view(3, 30))
+        assert (ar[[short, missing]] == -1).all()
+        events = batch["probe_events"]["ah_event"]
+        assert torch.equal(events[short].flatten()[:63], torch.tensor(ah))
+        assert (events[short].flatten()[63:] == -1).all()
+        assert (events[[long, missing]] == -1).all()
+
+
+@pytest.mark.parametrize(
+    ("name", "values"),
+    [("arousal_coarse", [-1]), ("ah_event", [0.5]), ("ah_event", np.zeros((30, 2)))],
+)
+def test_probe_rejects_malformed_events_only_when_enabled(night_index, name, values):
+    np.savez(night_index.parent / "heldout.npz", ecg=np.arange(6), **{name: values})
+    args = dict(**DATA_ARGS, split="val", index=night_index)
+    assert NightDataset(**args)[0]["length"] == 3
+    with pytest.raises(ValueError, match=name):
+        NightDataset(**args, probe_events=(name,))[0]
 
 
 def test_adaptation_loaders_filter_unpaired_nights_in_both_splits(tmp_path, caplog):

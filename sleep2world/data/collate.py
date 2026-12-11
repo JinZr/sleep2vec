@@ -41,6 +41,11 @@ def collate_nights(samples, channel_names, view_generator=None, *, deterministic
             batch["probe_labels"] = pad_sequence(
                 [s["probe_labels"] for s in samples], batch_first=True, padding_value=-1
             )
+        if "probe_events" in samples[0]:
+            batch["probe_events"] = {
+                name: pad_sequence([s["probe_events"][name] for s in samples], batch_first=True, padding_value=-1)
+                for name in samples[0]["probe_events"]
+            }
         generators = []
         for night_id in ids:
             if deterministic:
