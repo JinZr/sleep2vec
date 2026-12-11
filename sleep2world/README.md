@@ -79,6 +79,11 @@ probe:
   label_name: stage5
   chunk_tokens: 1
   events: [arousal_coarse, ah_event]
+
+eval_visualizations:
+  probe_feature_planes: {enabled: true}
+  probe_event_curves: {enabled: true}
+  probe_event_timeline: {enabled: true}
 ```
 
 Each event probe fits 30 linear ridge outputs per teacher embedding, one score for each second of the current 30-second token. All probes share the same teacher forward for a given attention mode. With `chunk_tokens: 1`, the encoder sees the entire current token and earlier tokens. These metrics measure event recognition at the end of a token. They do not measure advance warning.
@@ -86,6 +91,16 @@ Each event probe fits 30 linear ridge outputs per teacher embedding, one score f
 The two tasks use independent 1 Hz binary labels. Only complete, fully scored tokens within the signal window contribute to each fit and score. Missing keys, short labels, padding and unscored `ah_event` seconds (`-1`) exclude affected tokens from that probe alone. Neither `ahi` nor `tst` is required. An enabled probe needs at least one scored training token each epoch. Labels never contribute model gradients.
 
 Lightning sends pooled validation average precision (`auprc`) and ROC AUC (`auroc`) to W&B and the metrics CSV. Each score pools individual seconds across all ranks, excluding distributed validation padding. Both metrics are NaN if fewer than two classes are present. For example, `val_probe_ah_event_auprc` monitors full attention and `val_probe_ah_event_chunk1_auprc` monitors one-token chunks. The same naming applies to `arousal_coarse`.
+
+#### Event plots in W&B
+
+Each switch controls images independently. Turning off all three keeps the scalar metrics. The plots reuse the teacher features and fitted readouts from the same epoch.
+
+- `probe_feature_planes` defaults on. Alongside staging, each event gets a full-attention `val_probe_<event>_feature_planes` image. A fully scored token is positive if any of its 30 seconds contains the event. The upper panel pairs the single binary LDA direction with the residual of a principal component after removing its association with that direction. The lower panel shows the first two principal components. Both projections are fitted on training tokens and display validation densities.
+- `probe_event_curves` defaults off. Each `val_probe_<event>_curves` image compares precision–recall and ROC curves on the same pooled validation seconds. Dashed lines mark event prevalence and chance performance. The plot is omitted when either class is absent. The scalar scores use all thresholds even when the display subsamples a long curve.
+- `probe_event_timeline` defaults off. The `val_probe_event_timeline` gallery shows up to three validation nights, preferring nights with more of the requested tasks scored and breaking ties by dataset order. Numbers are one-based validation positions. The plots use elapsed hours and contain no subject identifiers. Red marks true events, grey marks unscored tokens, and the traces show raw ridge scores on a shared scale per event. Missing intervals retain their original duration.
+
+Curves and timelines include the offline readout and the optional chunked readout. Only a chunk size of one is labelled causal.
 
 ## Adapt channels to a trained model
 

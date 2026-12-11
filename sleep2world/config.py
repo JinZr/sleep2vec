@@ -307,6 +307,8 @@ class EvalVisualizationPlotConfig:
 class EvalVisualizationsConfig:
     contrastive_heatmap: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     probe_feature_planes: EvalVisualizationPlotConfig = field(default_factory=lambda: EvalVisualizationPlotConfig(True))
+    probe_event_curves: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
+    probe_event_timeline: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
 
 
 @dataclass

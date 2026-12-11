@@ -6,7 +6,7 @@ import yaml
 
 from sleep2world.averagings import build_model_averager
 from sleep2world.checkpoints import checkpoint_model_config, validate_pretrain_resume_checkpoint
-from sleep2world.distributed import is_torch_distributed_ready
+from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.losses import latent_prediction_loss, sample_contrastive_pairs, teacher_sigma, token_info_nce
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
 from sleep2world.probe import EventProbe, StageProbe
@@ -26,12 +26,16 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.model_config = config_bundle.model
         self.loss_config = config_bundle.loss
         self.contrastive_heatmap = config_bundle.eval_visualizations.contrastive_heatmap.enabled
+        self.event_timeline = False
         self.val_seed = config_bundle.data.views.val_seed
         self.horizons = tuple(dict.fromkeys(config_bundle.data.views.future_tokens))
         self.probe = None
         self.chunk_probe = None
         self.probe_groups = []
         if config_bundle.probe is not None:
+            self.event_timeline = (
+                bool(config_bundle.probe.events) and config_bundle.eval_visualizations.probe_event_timeline.enabled
+            )
             self.probe = StageProbe(
                 config_bundle.probe.label_name,
                 feature_planes=config_bundle.eval_visualizations.probe_feature_planes.enabled,
@@ -42,7 +46,15 @@ class Sleep2worldPretraining(pl.LightningModule):
                 )
             for stage in (self.probe, self.chunk_probe):
                 if stage is not None:
-                    events = [EventProbe(name, chunk_tokens=stage.chunk_tokens) for name in config_bundle.probe.events]
+                    events = [
+                        EventProbe(
+                            name,
+                            chunk_tokens=stage.chunk_tokens,
+                            feature_planes=stage.feature_planes,
+                            curves=config_bundle.eval_visualizations.probe_event_curves.enabled,
+                        )
+                        for name in config_bundle.probe.events
+                    ]
                     self.probe_groups.append((stage, events))
         self.model = Sleep2worldPretrainModel(self.model_config)
         self.model_averager = self._build_model_averager(config_bundle)
@@ -84,6 +96,23 @@ class Sleep2worldPretraining(pl.LightningModule):
             for probe in (stage, *events):
                 probe.reset(self.device, self.model_config.backbone.hidden_size)
 
+    def _select_timelines(self, batch, count):
+        sampler = self._val_sampler
+        rank, stride = (sampler.rank, sampler.num_replicas) if sampler is not None else (0, 1)
+        available = torch.stack([(y[:count] >= 0).all(-1).any(-1) for y in batch["probe_events"].values()])
+        # Prefer nights with all tasks, then use the unshuffled dataset order across ranks.
+        for i, tasks in enumerate(available.sum(0).tolist()):
+            index = rank + stride * (self._val_nights_seen + i)
+            key = (-tasks, index)
+            if not tasks or (len(self._timelines) == 3 and key >= max(self._timelines)):
+                continue
+            if len(self._timelines) == 3:
+                self._timelines.pop(max(self._timelines))
+            stages = batch["probe_labels"][i, : batch["length"][i]].cpu().numpy()
+            self._timelines[key] = (stages, {})
+        start = rank + stride * self._val_nights_seen
+        return {(index - start) // stride: entry for (_, index), entry in self._timelines.items() if index >= start}
+
     def shared_step(self, batch, batch_idx, prefix, *, pair_results=None):
         views = batch["views"]
         night = views["night"]
@@ -96,12 +125,15 @@ class Sleep2worldPretraining(pl.LightningModule):
             teacher_batch = self._teacher_batch(batch)
             full_target = teacher.encode_night(teacher_batch)
             count = len(full_target)
+            timelines = None
             if prefix == "val" and (self.probe is not None or pair_results is not None):
                 sampler = self._val_sampler
                 if sampler is not None:
                     real_nights = len(range(sampler.rank, len(sampler.dataset), sampler.num_replicas))
                     count = min(count, max(0, real_nights - self._val_nights_seen))
-                    self._val_nights_seen += len(full_target)
+                if self.event_timeline:
+                    timelines = self._select_timelines(batch, count)
+                self._val_nights_seen += len(full_target)
             for stage, events in self.probe_groups:
                 features = (
                     full_target
@@ -112,8 +144,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                     labels = batch["probe_labels"] if probe is stage else batch["probe_events"][probe.label_name]
                     if prefix == "train":
                         probe.accumulate(features, labels)
-                    else:
+                    elif probe is stage:
                         probe.score(features[:count], labels[:count])
+                    else:
+                        probe.score(features[:count], labels[:count], timelines=timelines)
                 del features  # Release the extra whole-night features before the student forward.
             raw_sigma = teacher_sigma(full_target, batch["length"])
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)[night, None]
@@ -202,6 +236,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         return loss
 
     def on_validation_epoch_start(self):
+        self._timelines = {}
         self._val_horizon_totals = torch.zeros(len(self.horizons), 4, device=self.device, dtype=torch.float64)
         if self.probe is not None or self.contrastive_heatmap:
             loader = self.trainer.val_dataloaders if self._trainer is not None else None
@@ -254,15 +289,44 @@ class Sleep2worldPretraining(pl.LightningModule):
         for stage, events in self.probe_groups:
             for probe in (stage, *events):
                 metrics.update(probe.metrics())
-        if self.probe is not None and self.probe.feature_planes and self.global_rank == 0:
+        if self.event_timeline:
+            rank, size = get_rank_world_size()
+            if size > 1:
+                gathered = [None] * size if rank == 0 else None
+                torch.distributed.gather_object(self._timelines, gathered, dst=0)
+                if rank == 0:
+                    self._timelines = {k: v for group in gathered for k, v in group.items()}
+        if self.probe is not None and self.global_rank == 0:
             for logger in self.loggers:
                 if isinstance(logger, WandbLogger):
-                    logger.log_image(
-                        key=f"val_probe_{self.probe.label_name}_feature_planes",
-                        images=[self.probe.image(self.current_epoch, metrics)],
-                        step=self.global_step,
-                    )
+                    self._log_probe_images(logger, metrics)
         self.log_dict(metrics)
+
+    def _log_probe_images(self, logger, metrics):
+        from sleep2world.visualization.events import render_event_curves, render_event_timeline
+
+        epoch = self.current_epoch
+        stage, events = self.probe_groups[0]
+        for probe in (stage, *events):
+            if probe.feature_planes:
+                logger.log_image(
+                    key=f"val_probe_{probe.label_name}_feature_planes",
+                    images=[probe.image(epoch, metrics)],
+                    step=self.global_step,
+                )
+        for group in zip(*(events for _, events in self.probe_groups)):
+            if group[0].curve is not None:
+                logger.log_image(
+                    key=f"val_probe_{group[0].label_name}_curves",
+                    images=[render_event_curves(epoch, group, metrics)],
+                    step=self.global_step,
+                )
+        if self._timelines:
+            images = [
+                render_event_timeline(epoch, key[1], stage.stage_names, *self._timelines[key])
+                for key in sorted(self._timelines)[:3]
+            ]
+            logger.log_image(key="val_probe_event_timeline", images=images, step=self.global_step)
 
     def configure_optimizers(self):
         decay, no_decay = [], []

@@ -54,6 +54,8 @@ def test_large_pretrain_config():
     assert config.model.predictor.hidden_size == 384
     assert config.loss.prediction.sigma_floor == 0.05
     assert config.eval_visualizations.contrastive_heatmap.enabled is False
+    assert config.eval_visualizations.probe_event_curves.enabled is False
+    assert config.eval_visualizations.probe_event_timeline.enabled is False
     assert config.averaging.params["use_for_eval"] is False
 
 
@@ -96,6 +98,22 @@ def test_pretrain_probe_config(tmp_path):
     raw["eval_visualizations"]["contrastive_heatmap"]["enabled"] = "false"
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match=r"eval_visualizations\.contrastive_heatmap\.enabled"):
+        load_pretrain_config(path)
+
+
+@pytest.mark.parametrize("plot", ["probe_event_curves", "probe_event_timeline"])
+def test_event_plot_config(tmp_path, plot):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["probe"] = {"label_name": "stage5", "events": ["arousal_coarse", "ah_event"], "chunk_tokens": 1}
+    raw["eval_visualizations"] = {plot: {"enabled": True}}
+    path = tmp_path / "events.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    config = load_pretrain_config(path)
+    assert getattr(config.eval_visualizations, plot).enabled
+    assert config.eval_visualizations.probe_feature_planes.enabled
+    raw["eval_visualizations"][plot]["enabled"] = "false"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"eval_visualizations.{plot}.enabled"):
         load_pretrain_config(path)
 
 

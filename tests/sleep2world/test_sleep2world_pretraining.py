@@ -926,8 +926,9 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
     samples = _samples(bundle)
     for sample in samples:
         sample["probe_labels"] = torch.arange(sample["length"]) % 3
-        events = (torch.arange(30 * sample["length"]).view(-1, 30) % 7 == 0).to(torch.int8)
-        sample["probe_events"] = {"arousal_coarse": events, "ah_event": 1 - events}
+        events = torch.zeros(sample["length"], 30, dtype=torch.int8)
+        events[::2, 5:12] = 1
+        sample["probe_events"] = {"arousal_coarse": events, "ah_event": events.roll(1, dims=0)}
     batch = _batch(bundle, samples)
     probe_metrics = {
         "val_probe_stage3_macro_f1",
@@ -936,7 +937,7 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         "train_teacher_effective_rank",
     }
 
-    def run(config):
+    def run(config, image_keys=()):
         torch.manual_seed(177)
         model = Sleep2worldPretraining(SimpleNamespace(), config)
         logger = Mock(spec=WandbLogger)
@@ -972,12 +973,14 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             assert not torch.equal(expected.gram, model.probe.gram)
             assert torch.equal(expected.gram, model.chunk_probe.gram)
             assert torch.equal(expected.confusion, model.chunk_probe.confusion)
-        if config.probe and config.eval_visualizations.probe_feature_planes.enabled:
-            logger.log_image.assert_called_once()
-            assert logger.log_image.call_args.kwargs["key"] == "val_probe_stage3_feature_planes"
-            assert logger.log_image.call_args.kwargs["step"] == 37
-        else:
-            logger.log_image.assert_not_called()
+        assert logger.log_image.call_count == len(image_keys)
+        assert {call.kwargs["key"] for call in logger.log_image.call_args_list} == set(image_keys)
+        for call in logger.log_image.call_args_list:
+            assert call.kwargs["step"] == 37
+            images = call.kwargs["images"]
+            assert len(images) == (len(samples) if call.kwargs["key"] == "val_probe_event_timeline" else 1)
+            for image in images:
+                _assert_rgb_image(image)
         return loss.detach(), logged, gradients, model.state_dict().keys(), torch.get_rng_state()
 
     threads = torch.get_num_threads()
@@ -986,20 +989,37 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         with torch.random.fork_rng(devices=[]):
             reference = run(bundle)
             probe_config = replace(bundle, probe=ProbeConfig(label_name="stage3"))
-            actual = run(probe_config)
+            stage_plane = "val_probe_stage3_feature_planes"
+            actual = run(probe_config, [stage_plane])
             chunk_probe = ProbeConfig(label_name="stage3", chunk_tokens=2)
-            chunked = run(replace(bundle, probe=chunk_probe))
+            chunked = run(replace(bundle, probe=chunk_probe), [stage_plane])
             events_probe = replace(chunk_probe, events=["arousal_coarse", "ah_event"])
-            with_events = run(replace(bundle, probe=events_probe))
-            scalar_only = run(
-                replace(
-                    probe_config,
-                    eval_visualizations=replace(
-                        probe_config.eval_visualizations,
-                        probe_feature_planes=EvalVisualizationPlotConfig(enabled=False),
-                    ),
-                )
+            events_config = replace(bundle, probe=events_probe)
+            with_events = run(
+                events_config,
+                [stage_plane, "val_probe_arousal_coarse_feature_planes", "val_probe_ah_event_feature_planes"],
             )
+            no_planes = EvalVisualizationsConfig(probe_feature_planes=EvalVisualizationPlotConfig(enabled=False))
+            events_scalar_only = run(replace(events_config, eval_visualizations=no_planes))
+            curves = run(
+                replace(
+                    events_config,
+                    eval_visualizations=replace(
+                        no_planes, probe_event_curves=EvalVisualizationPlotConfig(enabled=True)
+                    ),
+                ),
+                ["val_probe_arousal_coarse_curves", "val_probe_ah_event_curves"],
+            )
+            timeline = run(
+                replace(
+                    events_config,
+                    eval_visualizations=replace(
+                        no_planes, probe_event_timeline=EvalVisualizationPlotConfig(enabled=True)
+                    ),
+                ),
+                ["val_probe_event_timeline"],
+            )
+            scalar_only = run(replace(probe_config, eval_visualizations=no_planes))
     finally:
         torch.set_num_threads(threads)
     loss, logged, gradients, keys, rng = actual
@@ -1012,10 +1032,12 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         "val_probe_stage3_chunk2_accuracy",
         "train_teacher_chunk2_effective_rank",
     }
-    for result in (chunked, with_events):
+    for result in (chunked, events_scalar_only, with_events, curves, timeline):
         assert torch.equal(result[0], loss) and torch.equal(result[4], rng)
         assert result[3] == keys and result[2].keys() == gradients.keys()
         assert all(torch.equal(result[2][name], grad) for name, grad in gradients.items())
+    for result in (with_events, curves, timeline):
+        torch.testing.assert_close(result[1], events_scalar_only[1], rtol=0, atol=0, equal_nan=True)
     for name, value in chunked[1].items():
         torch.testing.assert_close(with_events[1][name], value, rtol=0, atol=0, equal_nan=True)
     for name in logged:
@@ -1796,3 +1818,114 @@ def test_adaptation_resume_requires_matching_listed_channels(module, tmp_path):
         adapt.on_load_checkpoint({**checkpoint, "adapt": {"new_channels": ["heartbeat"]}})
     with pytest.raises(ValueError, match="adapt"):
         adapt.on_load_checkpoint({k: v for k, v in checkpoint.items() if k != "adapt"})
+
+
+def test_event_plane_counts_tokens_and_keeps_discriminant_separate_from_residual():
+    probe = EventProbe("arousal_coarse", feature_planes=True)
+    probe.reset("cpu", 2)
+    x, stages = _probe_training_nights()
+    labels = torch.zeros(*stages.shape, 30, dtype=torch.int8)
+    labels[:, :, -1] = (stages == 1).to(torch.int8)
+    labels[1, -1, 0] = -1
+    probe.accumulate(x, labels)
+    probe.fit()
+    assert probe.class_sums[:, -1].tolist() == [7, 4]
+    covariance = torch.cov(x[stages >= 0].T.double(), correction=0)
+    first, residual = probe.planes[0].T
+    assert (first @ covariance @ residual).item() == pytest.approx(0, abs=1e-12)
+    assert (residual @ covariance @ residual).item() == pytest.approx(1)
+    probe.score(x, labels)
+    metrics = probe.metrics()
+    assert probe.scored_tokens == 11
+    assert probe.histograms.sum(dim=(2, 3)).tolist() == [[7, 4], [7, 4]]
+    _assert_rgb_image(probe.image(0, metrics))
+
+
+def test_event_curves_pool_seconds_and_skip_undefined_validation_epochs():
+    from sklearn.metrics import precision_recall_curve, roc_curve
+
+    probe = EventProbe("ah_event", curves=True, feature_planes=True)
+    probe.reset("cpu", 2)
+    x = torch.zeros(1, 3, 2)
+    y = torch.zeros(1, 3, 30, dtype=torch.int8)
+    y[0, 0, :3] = 1
+    y[0, 2, 20] = -1
+    probe.accumulate(x, y)
+    probe.fit()
+    probe.score(x, y)
+    metrics = probe.metrics()
+    truth, scores = (a.ravel() for a in probe.records[0])
+    pr, roc, rate = probe.curve
+    assert rate == pytest.approx(3 / 60)
+    np.testing.assert_array_equal(pr, precision_recall_curve(truth, scores)[1::-1])
+    np.testing.assert_array_equal(roc, roc_curve(truth, scores)[:2])
+    # The first three seconds tie across both tokens. Three of the six top scores are positive.
+    assert metrics["val_probe_ah_event_auprc"].item() == pytest.approx(0.5)
+    probe.reset("cpu", 2)
+    probe.accumulate(x, torch.zeros_like(y))
+    probe.fit()
+    probe.score(x, torch.zeros_like(y))
+    metrics = probe.metrics()
+    assert probe.curve is None
+    assert all(v.isnan() for v in metrics.values())
+    assert torch.isfinite(probe.planes).all()
+    _assert_rgb_image(probe.image(1, metrics))
+
+
+def test_timeline_selection_matches_unshuffled_order_across_ranks(bundle):
+    model = Sleep2worldPretraining(SimpleNamespace(), bundle)
+    samples = list(range(7))
+
+    def select(sampler):
+        model._val_sampler = sampler
+        model._timelines = {}
+        model._val_nights_seen = 0
+        rows = torch.tensor(list(sampler) if sampler is not None else samples)
+        for start in range(0, len(rows), 2):
+            ids = rows[start : start + 2]
+            ar = torch.zeros(len(ids), 2, 30, dtype=torch.int8)
+            ar[ids < 2] = -1
+            ah = torch.zeros_like(ar)
+            ah[ids == 2] = -1
+            batch = {
+                "probe_labels": ids[:, None].expand(-1, 2),
+                "probe_events": {"arousal_coarse": ar, "ah_event": ah},
+                "length": torch.tensor([1 if i == 3 else 2 for i in ids]),
+            }
+            count = len(ids) if sampler is None else max(0, min(len(ids), len(samples[sampler.rank :: 2]) - start))
+            for i, (stages, _) in model._select_timelines(batch, count).items():
+                assert stages.tolist() == [ids[i].item()] * batch["length"][i].item()
+            model._val_nights_seen += len(ids)
+        return sorted(model._timelines)
+
+    serial = select(None)
+    parts = [select(DistributedSampler(samples, num_replicas=2, rank=r, shuffle=False)) for r in range(2)]
+    assert serial == sorted(parts[0] + parts[1])[:3] == [(-2, 3), (-2, 4), (-2, 5)]
+
+
+def test_event_timeline_preserves_unscored_time_and_matches_pooled_scores():
+    from sleep2world.visualization.events import render_event_timeline
+
+    x = torch.tensor([[[-1.0], [0.0], [1.0], [0.0]]])
+    y = torch.zeros(1, 4, 30, dtype=torch.int8)
+    y[0, 1, 0] = -1
+    y[0, 2, -1] = 1
+    y[0, 3] = -1  # Batch padding follows the end of the third token.
+    timelines = {0: (np.array([0, 1, 2]), {}), 1: (np.array([-1, 2, 3]), {})}
+    for chunk in (None, 1):
+        probe = EventProbe("ah_event", chunk_tokens=chunk)
+        probe.reset("cpu", 1)
+        probe.accumulate(x, y)
+        probe.fit()
+        probe.score(x.expand(2, -1, -1), torch.cat([y, torch.full_like(y, -1)]), timelines=timelines)
+        assert len(probe.records) == 1
+        assert np.isnan(timelines[1][1]["ah_event"][1][chunk]).all()
+        truth, traces = timelines[0][1]["ah_event"]
+        assert np.flatnonzero(truth.ravel() == 1).tolist() == [89]
+        trace = traces[chunk]
+        assert np.flatnonzero(np.isnan(trace)).tolist() == list(range(30, 60))
+        np.testing.assert_array_equal(trace[np.isfinite(trace)], probe.records[0][1].ravel())
+    assert set(traces) == {None, 1}
+    images = [render_event_timeline(1, i, ["W", "N1", "N2", "N3", "REM"], *t) for i, t in timelines.items()]
+    assert images[0].shape == images[1].shape  # W&B combines a night's panels into a fixed-size image list.
+    assert not np.array_equal(images[0], images[1])
