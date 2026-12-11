@@ -118,9 +118,11 @@ def validate_pretrain_resume_checkpoint(checkpoint, model_config) -> None:
 
 def validate_downstream_checkpoint(checkpoint, model_config, *, offline_head=False) -> None:
     validate_checkpoint_channels(checkpoint, model_config)
+    stored = checkpoint["model_config"]
+    if stored["channels"] != [asdict(channel) for channel in model_config.channels]:
+        raise ValueError("Checkpoint and downstream config differ in model.channels.")
     if _checkpoint_backbone(checkpoint) != asdict(model_config.backbone):
         raise ValueError("Checkpoint and downstream config differ in model.backbone.")
-    stored = checkpoint["model_config"]
     if offline_head:
         if "infill" in stored or "forecast" in stored:
             raise ValueError(

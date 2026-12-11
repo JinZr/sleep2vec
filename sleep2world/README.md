@@ -86,7 +86,7 @@ For joint training, use ordinary `sleep2world.pretrain` with the full channel li
 
 Start with a copy of the [PPG stage-5 finetune config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml). Set exactly one of `data.finetune_data_index` (CSV) and `data.finetune_preset_path` (whole-night pickle). Set `data.input_channels` to the sensors available at deployment. Each retained night must have every requested sensor. The channel mask excludes all other sensors from fusion.
 
-To initialize from pretraining, keep the ordered `model.channels` list and `model.backbone` identical to the checkpoint. `--pretrained-backbone-path` loads the EMA teacher’s encoder weights, including its tokenizers and fusion. The downstream head starts fresh. To resume an existing finetuning checkpoint, use `--ckpt-path` with a fresh run directory.
+To initialize from pretraining, keep the ordered `model.channels` list and `model.backbone` identical to the checkpoint. `--pretrained-backbone-path` loads the EMA teacher’s encoder weights, including its tokenizers and fusion. The downstream head starts fresh. To resume an existing finetuning checkpoint, use `--ckpt-path` with a fresh run directory. Restoring or evaluating a downstream checkpoint requires `model.channels` (including tokenizer settings) and `model.backbone` to match the checkpoint.
 
 For the stage-5 PPG example, substitute your configured YAML and selected pretraining checkpoint in this command template.
 

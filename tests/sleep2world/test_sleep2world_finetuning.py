@@ -617,6 +617,32 @@ def test_finetune_checkpoint_requires_matching_channel_order(tmp_path):
         module.on_load_checkpoint(checkpoint)
 
 
+@pytest.mark.parametrize("offline_head", [False, True])
+@pytest.mark.parametrize("mixing", ["residual_scaled", "ffn_scaled"])
+def test_downstream_restore_requires_matching_tokenizer_settings(tmp_path, offline_head, mixing):
+    args, bundle = _module_inputs(tmp_path, "age")
+    tokenizer = bundle.model.channels[0].tokenizer
+    tokenizer.name = "sundial2"
+    tokenizer.kwargs["residual_mixing"] = "residual_scaled"
+    source = Sleep2worldFinetuning(args, bundle)
+    checkpoint = {"state_dict": source.state_dict()}
+    source.on_save_checkpoint(checkpoint)
+
+    args, bundle = _module_inputs(tmp_path, "age", infill="visible" if offline_head else None)
+    tokenizer = bundle.model.channels[0].tokenizer
+    tokenizer.name = "sundial2"
+    tokenizer.kwargs["residual_mixing"] = mixing
+    restored = Sleep2worldFinetuning(args, bundle)
+    restored.load_state_dict(checkpoint["state_dict"], strict=True)
+    with nullcontext() if mixing == "residual_scaled" else pytest.raises(ValueError, match=r"model\.channels"):
+        if offline_head:
+            path = tmp_path / "offline.ckpt"
+            torch.save(checkpoint, path)
+            restored.load_offline_head_checkpoint(path)
+        else:
+            restored.on_load_checkpoint(checkpoint)
+
+
 @pytest.mark.parametrize("forecast", [False, True])
 @pytest.mark.parametrize("stored,current", [(None, None), (None, 2), (2, None), (2, 2), (2, 4)])
 def test_downstream_restore_and_averaging_require_matching_chunks(tmp_path, forecast, stored, current):
