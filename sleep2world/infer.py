@@ -182,13 +182,9 @@ def run_inference(args):
             device=torch.device("cpu"),
             validate_checkpoint=lambda ckpt: validate_downstream_checkpoint(ckpt, config_bundle.model),
         )
-        missing_keys, unexpected_keys = model.load_state_dict(
-            avg_state, strict=config_bundle.model.predictor is not None
-        )
-        if missing_keys:
-            logging.warning("Missing keys when loading averaged checkpoint: %s", missing_keys)
-        if unexpected_keys:
-            logging.warning("Unexpected keys when loading averaged checkpoint: %s", unexpected_keys)
+        if model.model_averager is not None:
+            model.model_averager.on_load_checkpoint({"state_dict": avg_state})
+        model.load_state_dict(avg_state, strict=True)
         ckpt_path = None
 
     logging.info("Running inference on split=%s with %s samples/batch", args.eval_split, args.batch_size)

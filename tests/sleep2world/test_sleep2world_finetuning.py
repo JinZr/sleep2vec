@@ -684,6 +684,48 @@ def test_averaged_inference_checks_every_checkpoint_order(tmp_path, reordered_ep
                 assert (loaded._get_eval_model().predictor.mask_token == 6).all()
 
 
+@pytest.mark.parametrize("stored_ema,eval_ema", [(False, True), (True, True), (True, False)])
+def test_averaged_offline_inference_restores_evaluation_weights(tmp_path, stored_ema, eval_ema):
+    args, bundle = _module_inputs(tmp_path, "age")
+    if not stored_ema:
+        bundle.averaging = None
+    module = Sleep2worldFinetuning(args, bundle)
+    for epoch in range(2):
+        checkpoint = {
+            "state_dict": {
+                key: torch.full_like(value, (5 if key.startswith("ema_model.") else 1) + 2 * epoch)
+                for key, value in module.state_dict().items()
+            }
+        }
+        module.on_save_checkpoint(checkpoint)
+        path = tmp_path / f"epoch={epoch}.ckpt"
+        torch.save(checkpoint, path)
+
+    if not eval_ema:
+        config = yaml.safe_load(args.config.read_text())
+        del config["model_averaging"]
+        args.config.write_text(yaml.safe_dump(config))
+    args = build_parser().parse_args(
+        ["--config", str(args.config), "--label-name", "age", "--ckpt-path", str(path), "--avg-ckpts", "2"]
+    )
+    args.device = args.accelerator = "cpu"
+    args.results_root = tmp_path
+    with patch("sleep2world.infer.pl.Trainer") as trainer, patch("sleep2world.infer._build_inference_loader"):
+        if not eval_ema:
+            with pytest.raises(RuntimeError, match="Unexpected key.*ema_model"):
+                run_inference(args)
+            trainer.return_value.test.assert_not_called()
+            return
+        trainer.return_value.test.return_value = []
+        run_inference(args)
+        loaded = trainer.return_value.test.call_args.kwargs["model"]
+        assert loaded._get_eval_model() is loaded.ema_model
+        for value in loaded.model.state_dict().values():
+            assert torch.equal(value, torch.full_like(value, 2))
+        for value in loaded._get_eval_model().state_dict().values():
+            assert torch.equal(value, torch.full_like(value, 6 if stored_ema else 2))
+
+
 def test_averaged_predicted_infill_requires_complete_predictor(tmp_path):
     args, bundle = _module_inputs(tmp_path, "age", infill="predicted")
     module = Sleep2worldFinetuning(args, bundle)
