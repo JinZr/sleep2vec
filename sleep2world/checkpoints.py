@@ -106,6 +106,16 @@ def _checkpoint_backbone(checkpoint):
     return {"chunk_attention": None, "chunk_tokens": None, **checkpoint["model_config"]["backbone"]}
 
 
+def validate_pretrain_resume_checkpoint(checkpoint, model_config) -> None:
+    validate_checkpoint_channels(checkpoint, model_config)
+    stored = dict(checkpoint["model_config"])
+    if isinstance(stored.get("backbone"), dict):
+        stored["backbone"] = _checkpoint_backbone(checkpoint)
+    differing = [field for field, value in asdict(model_config).items() if stored.get(field) != value]
+    if differing:
+        raise ValueError(f"Pretraining checkpoint model_config differs in: {', '.join(differing)}.")
+
+
 def validate_downstream_checkpoint(checkpoint, model_config, *, offline_head=False) -> None:
     validate_checkpoint_channels(checkpoint, model_config)
     if _checkpoint_backbone(checkpoint) != asdict(model_config.backbone):

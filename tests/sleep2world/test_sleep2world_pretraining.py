@@ -1237,6 +1237,34 @@ def test_resume_rejects_unknown_channel_order_before_ema_fallback(module, pretra
     assert set(state) == {"model.fusion.channel_embedding.weight"}
 
 
+@pytest.mark.parametrize("section", ["channels", "backbone", "projection", "predictor"])
+def test_pretraining_resume_rejects_changed_model_section(bundle, module, pretrain_checkpoint, section):
+    config = deepcopy(bundle)
+    if section == "channels":
+        config.model.channels[0].tokenizer.kwargs["norm_layer"] = False
+    elif section == "projection":
+        config.model.projection.kwargs["hidden_dim"] = 16
+    else:
+        getattr(config.model, section).num_attention_heads = 1
+    resumed = Sleep2worldPretraining(module.args, config)
+    with pytest.raises(ValueError, match=section):
+        resumed.on_load_checkpoint(pretrain_checkpoint)
+
+
+def test_adaptation_resume_rejects_changed_attention_heads(bundle, module):
+    config = AdaptConfigBundle(**vars(bundle), adapt=AdaptConfig([bundle.model.channels[0].name]))
+    original = Sleep2worldAdaptation(module.args, config)
+    checkpoint = {"state_dict": original.state_dict()}
+    original.on_save_checkpoint(checkpoint)
+    changed = deepcopy(config)
+    changed.model.backbone.num_attention_heads = changed.model.predictor.num_attention_heads = 1
+    resumed = Sleep2worldAdaptation(module.args, changed)
+    resumed.load_state_dict(checkpoint["state_dict"], strict=True)
+    with pytest.raises(ValueError) as exc:
+        resumed.on_load_checkpoint(checkpoint)
+    assert "backbone" in str(exc.value) and "predictor" in str(exc.value)
+
+
 @pytest.mark.parametrize("has_teacher", [False, True])
 def test_resume_with_matching_channels_preserves_ema_restore(module, pretrain_checkpoint, has_teacher):
     key = "fusion.channel_embedding.weight"
