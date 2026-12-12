@@ -31,6 +31,15 @@ def _positive_int(value, path):
         raise ValueError(f"{path} must be a positive integer.")
 
 
+def _context_bounds(bounds, path):
+    if not isinstance(bounds, list) or len(bounds) != 2:
+        raise ValueError(f"{path} must contain two positive integers.")
+    for bound in bounds:
+        _positive_int(bound, f"{path}[]")
+    if bounds[0] > bounds[1]:
+        raise ValueError(f"{path} must have min <= max.")
+
+
 def _positive_number(value, path):
     if type(value) not in (int, float) or not value > 0:
         raise ValueError(f"{path} must be positive.")
@@ -488,6 +497,124 @@ def load_codebook_config(path: str | Path) -> CodebookConfigBundle:
 
 
 @dataclass
+class PredictorModelConfig:
+    predictor: PredictorConfig
+
+
+@dataclass
+class PredictorDataConfig:
+    max_tokens: int
+    context_tokens: list[int]
+    future_tokens: int
+    windows_per_night: int
+    val_seed: int
+
+    def __post_init__(self):
+        _context_bounds(self.context_tokens, "data.context_tokens")
+        for name in ("max_tokens", "future_tokens", "windows_per_night"):
+            _positive_int(getattr(self, name), f"data.{name}")
+        if self.context_tokens[1] + self.future_tokens > self.max_tokens:
+            raise ValueError("data.context_tokens plus data.future_tokens must fit within data.max_tokens.")
+        if type(self.val_seed) is not int:
+            raise ValueError("data.val_seed must be an integer.")
+
+
+@dataclass
+class SmoothL1Config:
+    name: str
+    beta: float
+    sigma_floor: float
+
+    def __post_init__(self):
+        _positive_number(self.beta, "loss.beta")
+        _positive_number(self.sigma_floor, "loss.sigma_floor")
+
+
+@dataclass
+class CodebookLossConfig:
+    name: str
+    num_codes: int
+    normalization: str
+
+    def __post_init__(self):
+        if type(self.num_codes) is not int or self.num_codes < 2:
+            raise ValueError("loss.num_codes must be an integer >= 2.")
+        if self.normalization not in ("none", "l2"):
+            raise ValueError("loss.normalization must be none or l2.")
+
+
+@dataclass
+class PredictorProbeConfig:
+    label_name: str
+    events: list[str]
+    forecast: ForecastProbeConfig
+    train_nights: int
+
+    def __post_init__(self):
+        if self.label_name != "stage5":
+            raise ValueError("probe.label_name must be stage5.")
+        if self.events not in (["arousal_coarse", "ah_event"], ["ah_event", "arousal_coarse"]):
+            raise ValueError("probe.events must contain both arousal_coarse and ah_event exactly once.")
+        _positive_int(self.train_nights, "probe.train_nights")
+
+
+@dataclass
+class PredictorVisualizationsConfig:
+    probe_forecast: EvalVisualizationPlotConfig
+    probe_forecast_timeline: EvalVisualizationPlotConfig
+    probe_forecast_events: EvalVisualizationPlotConfig
+    probe_codebook_distribution: EvalVisualizationPlotConfig
+    probe_codebook_uncertainty: EvalVisualizationPlotConfig
+
+
+@dataclass
+class PredictorConfigBundle:
+    model: PredictorModelConfig
+    data: PredictorDataConfig
+    loss: SmoothL1Config | CodebookLossConfig
+    probe: PredictorProbeConfig
+    eval_visualizations: PredictorVisualizationsConfig
+
+
+def load_predictor_config(path: str | Path) -> PredictorConfigBundle:
+    root = _keys(
+        yaml.safe_load(Path(path).read_text()), "config", ("model", "data", "loss", "probe", "eval_visualizations")
+    )
+    model = _keys(root["model"], "model", ("predictor",))
+    predictor = _construct(PredictorConfig, model["predictor"], "model.predictor")
+    data = _construct(PredictorDataConfig, root["data"], "data")
+    raw = root["loss"]
+    if not isinstance(raw, dict) or "name" not in raw:
+        raise ValueError("Missing required key loss.name.")
+    if raw["name"] == "smooth_l1":
+        loss = _construct(SmoothL1Config, raw, "loss")
+    elif raw["name"] == "codebook":
+        loss = _construct(CodebookLossConfig, raw, "loss")
+    else:
+        raise ValueError("loss.name must be smooth_l1 or codebook.")
+
+    probe = _construct(PredictorProbeConfig, root["probe"], "probe")
+    probe.forecast = _construct(ForecastProbeConfig, root["probe"]["forecast"], "probe.forecast")
+    if probe.forecast.attention != "full":
+        raise ValueError("probe.forecast.attention must be full for predictor training with a frozen encoder.")
+    if probe.forecast.context_tokens + data.future_tokens > data.max_tokens:
+        raise ValueError("probe.forecast.context_tokens plus data.future_tokens must fit within data.max_tokens.")
+    if max(probe.forecast.lead_tokens) > data.future_tokens:
+        raise ValueError("probe.forecast.lead_tokens must not exceed data.future_tokens.")
+
+    plots = _construct(PredictorVisualizationsConfig, root["eval_visualizations"], "eval_visualizations")
+    for name, options in vars(plots).items():
+        key = f"eval_visualizations.{name}"
+        enabled = _keys(options, key, ("enabled",))["enabled"]
+        if type(enabled) is not bool:
+            raise ValueError(f"{key}.enabled must be a boolean.")
+        if enabled and name.startswith("probe_codebook_") and loss.name != "codebook":
+            raise ValueError(f"{key}.enabled requires loss.name=codebook.")
+        setattr(plots, name, EvalVisualizationPlotConfig(enabled))
+    return PredictorConfigBundle(PredictorModelConfig(predictor), data, loss, probe, plots)
+
+
+@dataclass
 class TemporalAggConfig:
     name: str
 
@@ -518,13 +645,7 @@ class ForecastConfig:
     readout: str
 
     def __post_init__(self):
-        bounds = self.train_context_tokens
-        if not isinstance(bounds, list) or len(bounds) != 2:
-            raise ValueError("model.forecast.train_context_tokens must contain two positive integers.")
-        for bound in bounds:
-            _positive_int(bound, "model.forecast.train_context_tokens[]")
-        if bounds[0] > bounds[1]:
-            raise ValueError("model.forecast.train_context_tokens must have min <= max.")
+        _context_bounds(self.train_context_tokens, "model.forecast.train_context_tokens")
         _positive_int(self.eval_context_tokens, "model.forecast.eval_context_tokens")
         _positive_int(self.lead_tokens, "model.forecast.lead_tokens")
         if self.readout not in ("last", "all"):

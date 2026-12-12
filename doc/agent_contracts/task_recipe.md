@@ -187,6 +187,7 @@ canonicalization, step registration, and lifecycle ownership belong to
 | task | accepted variant | generated runtime |
 | --- | --- | --- |
 | `build_codebook` | `sleep2world` | `sleep2world.build_codebook` |
+| `train_predictor` | `sleep2world` | `sleep2world.train_predictor` |
 | `sleep2stat` | omitted or `null` | `python -m sleep2stat` |
 | `preset_prepare` | `sleep2vec`, `sleep2vec2`, `sleep2expert` | package-local `preprocess/save_dataset_presets.py` |
 | `finetune`, `hparam_tune` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | `<variant>.finetune` |
@@ -224,6 +225,19 @@ Set `runtime.seed` and a fresh `runtime.output_dir`. For parallel extraction
 inside the authorized allocation. The script owns lifecycle updates.
 Each codebook fits all training shards together and uses validation nights
 for scoring. Test nights are excluded.
+
+### Sleep2world predictor training
+
+Use `task: train_predictor` with `variant: sleep2world` to train a new predictor
+on a frozen EMA encoder. Select the checkpoint in `inputs.pretrained_backbone_path`
+and specify either `inputs.pretrain_preset_path` or `inputs.pretrain_data_index`
+with whole nights split into train and val. For a [codebook objective](../../configs/sleep2world/sleep2world_predictor_k256.yaml),
+set `inputs.codebook_path` to the matching fitted codebook file. Omit this
+field for [continuous prediction](../../configs/sleep2world/sleep2world_predictor_continuous.yaml).
+
+Supply a fresh `runtime.output_dir`, `seed`, `epochs`, `lr` and `batch_size`.
+The plan freezes the configuration, checkpoint, data source and any codebook
+by SHA-256. Launch each authorized plan's `run.sh` once on one allocated GPU.
 
 ### Runtime paths and data inputs
 
@@ -266,7 +280,7 @@ substituted.
 
 ## Non-hparam runtime identity
 
-`build_codebook`, `preset_prepare` and `infer` accept `execution.python` and
+`build_codebook`, `train_predictor`, `preset_prepare` and `infer` accept `execution.python` and
 `execution.runtime_commit`. Declaring either turns the otherwise-common
 `execution.workdir` into an all-or-none local/default-local runtime identity.
 Python is one executable name or path without whitespace, arguments, or `~`

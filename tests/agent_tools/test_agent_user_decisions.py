@@ -577,7 +577,7 @@ def test_doctor_writes_task_template_for_explicit_ask_user_sentinel(tmp_path: Pa
         "source": "explicit_user",
         "question": (
             "Which task should be performed: preset_prepare, finetune, infer, hparam_tune, "
-            "sleep2stat, or build_codebook?"
+            "sleep2stat, build_codebook, or train_predictor?"
         ),
     }
 

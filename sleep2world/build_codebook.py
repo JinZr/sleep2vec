@@ -28,11 +28,9 @@ from sleep2world.codebook_evaluation import (
     retention_metrics,
     transition_counts,
 )
-from sleep2world.common import channel_input_dims_from_model_config
 from sleep2world.config import load_codebook_config
 from sleep2world.data.collate import collate_nights
-from sleep2world.data.loaders import _seed_worker
-from sleep2world.data.night_dataset import NightDataset
+from sleep2world.data.loaders import _seed_worker, build_teacher_datasets
 from sleep2world.visualization.codebook import (
     render_codebook_profiles,
     render_codebook_retention,
@@ -71,22 +69,13 @@ def extract_features(encoder, loader, device, *, split, tokens_per_night, seed):
 
 
 def _datasets(args, config, model):
-    kwargs = dict(
-        channel_names=[ch.name for ch in model.channels],
-        channel_input_dims=channel_input_dims_from_model_config(model),
-        channel_aliases={ch.name: ch.alias for ch in model.channels if ch.alias},
+    train, val = build_teacher_datasets(
+        model,
         max_tokens=config.data.max_tokens,
         index=args.pretrain_data_index,
-        load_preset_path=args.pretrain_preset_path,
-        probe_label_name="stage5",
-        probe_events=EVENTS,
+        preset_path=args.pretrain_preset_path,
+        events=EVENTS,
     )
-    train = NightDataset(split="train", **kwargs)
-    val = NightDataset(split="val", **kwargs)
-    if not train or not val:
-        raise ValueError("Codebook fitting and evaluation require both train and val nights.")
-    if {r.path for r in train.data}.intersection(r.path for r in val.data):
-        raise ValueError("Codebook train and val splits contain overlapping night paths.")
     sources = [str(r.metadata.get("source", "")) for r in val.data]
     subjects = None
     column = config.data.subject_column

@@ -316,7 +316,18 @@ class CodebookConfigSummary(ConfigDiagnostics):
     data: dict[str, JsonValue]
 
 
-ConfigSummary = FinetuneConfigSummary | SexAgeConfigSummary | Sleep2statConfigSummary | CodebookConfigSummary
+class PredictorConfigSummary(ConfigDiagnostics):
+    loss: dict[str, JsonValue]
+    data: dict[str, JsonValue]
+
+
+ConfigSummary = (
+    FinetuneConfigSummary
+    | SexAgeConfigSummary
+    | Sleep2statConfigSummary
+    | CodebookConfigSummary
+    | PredictorConfigSummary
+)
 ConfigSummaryInput = ConfigSummary | dict[str, Any]
 
 

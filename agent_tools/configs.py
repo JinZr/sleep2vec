@@ -1,6 +1,6 @@
 """Thin shell that resolves a config path to its structured summary.
 
-Config families claimed by shape come first: sleep2stat, sleep2world codebook, then
+Config families claimed by shape come first: sleep2stat, sleep2world frozen teacher tasks, then
 ``sex_age_baseline`` (also forced by that variant). Everything else gets
 the generic body from ``domain.finetune_summary``. Also owns the recipe-level
 loader that summarizes a recipe's ``inputs.config`` relative to the recipe's
@@ -23,6 +23,7 @@ from .models import (
     CodebookConfigSummary,
     ConfigSummary,
     JsonValue,
+    PredictorConfigSummary,
     load_yaml,
     repo_relative,
     resolve_repo_path,
@@ -46,6 +47,24 @@ def _codebook_summary(path: Path, data: dict[str, JsonValue]) -> CodebookConfigS
         "data_backend": None,
         "codebook": book,
         "data": source,
+        "warnings": [],
+        "blocking_issues": issues,
+    }
+
+
+def _predictor_summary(path: Path, data: dict[str, JsonValue], loss: JsonValue) -> PredictorConfigSummary:
+    issues = []
+    if not isinstance(data.get("context_tokens"), list) or type(data.get("future_tokens")) is not int:
+        issues.append("Predictor training requires data.context_tokens as a list and data.future_tokens as an integer.")
+    objective = loss if isinstance(loss, dict) else {}
+    if objective.get("name") not in ("smooth_l1", "codebook"):
+        issues.append("Predictor loss.name must be smooth_l1 or codebook.")
+    return {
+        "config_path": repo_relative(path),
+        "authoritative_variant": "sleep2world",
+        "data_backend": None,
+        "loss": objective,
+        "data": data,
         "warnings": [],
         "blocking_issues": issues,
     }
@@ -86,8 +105,10 @@ def config_summary(
             return summary
         if "codebook" in data:
             return _codebook_summary(resolved, data)
-        structural_match = looks_like_sex_age_baseline_config_data(data)
         data_block = data.get("data")
+        if isinstance(data_block, dict) and "context_tokens" in data_block and "future_tokens" in data_block:
+            return _predictor_summary(resolved, data_block, data.get("loss"))
+        structural_match = looks_like_sex_age_baseline_config_data(data)
         whole_night_config = (
             isinstance(data.get("finetune"), dict) and isinstance(data_block, dict) and "input_channels" in data_block
         )
@@ -144,6 +165,8 @@ def load_config_summary_for_recipe(
     )
     if "codebook" in summary and recipe.get("task") != "build_codebook":
         summary["blocking_issues"].append("A codebook config requires task=build_codebook.")
+    if "loss" in summary and recipe.get("task") != "train_predictor":
+        summary["blocking_issues"].append("A predictor training config requires task=train_predictor.")
     return summary
 
 

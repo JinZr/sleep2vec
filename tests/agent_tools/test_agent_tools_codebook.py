@@ -39,17 +39,44 @@ def codebook(tmp_path):
     }
 
 
+def _predictor_recipe(codebook, objective, tmp_path):
+    config = REPO_ROOT / f"configs/sleep2world/sleep2world_predictor_{objective}.yaml"
+    codebook["task"] = codebook["decisions"]["task"]["value"] = "train_predictor"
+    codebook["inputs"]["config"] = codebook["decisions"]["config"]["value"] = str(config)
+    if objective != "continuous":
+        centers = tmp_path / "frozen codebook.pt"
+        centers.write_bytes(b"centers")
+        codebook["inputs"]["codebook_path"] = str(centers)
+    runtime = codebook["runtime"]
+    runtime.pop("device")
+    runtime.pop("devices")
+    runtime.update(
+        epochs=5,
+        lr=0.0001,
+        warmup_steps=10,
+        weight_decay=0.05,
+        precision="bf16-mixed",
+        wandb_project="unit-predictor",
+        wandb_mode="offline",
+    )
+
+
 @pytest.mark.parametrize(
-    ("source", "reuse_parts"),
+    ("source", "reuse_parts", "objective"),
     [
-        ("pretrain_preset_path", False),
-        ("pretrain_preset_path", True),
-        ("pretrain_data_index", False),
-        ("pretrain_data_index", True),
-        ("features_dir", False),
+        ("pretrain_preset_path", False, None),
+        ("pretrain_preset_path", True, None),
+        ("pretrain_data_index", False, None),
+        ("pretrain_data_index", True, None),
+        ("features_dir", False, None),
+        ("pretrain_data_index", False, "continuous"),
+        ("pretrain_preset_path", False, "k256"),
+        ("pretrain_preset_path", False, "k1024"),
     ],
 )
-def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, source, reuse_parts):
+def test_doctor_and_plan_freeze_teacher_inputs_and_command(tmp_path, codebook, source, reuse_parts, objective):
+    if objective:
+        _predictor_recipe(codebook, objective, tmp_path)
     inputs = codebook["inputs"]
     source_file = Path(inputs.pop("pretrain_preset_path"))
     if source == "pretrain_data_index":
@@ -62,6 +89,8 @@ def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, so
         codebook["runtime"].update(device="cpu", devices=1)
     inputs[source] = str(source_file.parent if source == "features_dir" else source_file)
     frozen = {source: source_file, "pretrained_backbone_path": Path(inputs["pretrained_backbone_path"])}
+    if "codebook_path" in inputs:
+        frozen["codebook_path"] = Path(inputs["codebook_path"])
     if reuse_parts:
         progress = tmp_path / "previous features" / "progress.json"
         progress.parent.mkdir()
@@ -81,7 +110,7 @@ def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, so
     assert command in Path(run["script"]).read_text()
     assert Path(run["config"]).read_bytes() == Path(inputs["config"]).read_bytes()
     argv = shlex.split(command)
-    assert argv[:3] == ["python", "-m", "sleep2world.build_codebook"]
+    assert argv[:3] == ["python", "-m", "sleep2world." + codebook["task"]]
     expected = {**inputs, **codebook["runtime"], "config": run["config"]}
     assert dict(zip(argv[3::2], argv[4::2], strict=True)) == {
         "--" + key.replace("_", "-"): str(value) for key, value in expected.items()
@@ -162,6 +191,59 @@ def test_codebook_blocks_invalid_build_before_rendering(tmp_path, codebook, inva
     recipe = write_yaml(tmp_path / "recipe.yaml", codebook)
     plan_dir = tmp_path / "plan"
 
+    result = run_cli("plan", "--recipe", str(recipe), "--output-dir", str(plan_dir))
+    assert result.returncode != 0
+    assert field in result.stdout, result.stdout + result.stderr
+    assert not (plan_dir / "run.sh").exists()
+    assert not (plan_dir / "plan.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("invalid", "field"),
+    [
+        ("missing_centers", "codebook_path"),
+        ("extra_centers", "codebook_path"),
+        ("nonexistent_file", "codebook_path"),
+        ("missing_epochs", "runtime.epochs"),
+        ("missing_batch_size", "runtime.batch_size"),
+        ("missing_lr", "runtime.lr"),
+        ("missing_source", "exactly one"),
+        ("train_only_index", "train and val"),
+        ("multiple_devices", "devices"),
+        ("wrong_config", "config"),
+        ("wrong_loss", "loss.name"),
+    ],
+)
+def test_predictor_plan_fails_before_publication(tmp_path, codebook, invalid, field):
+    _predictor_recipe(codebook, "continuous" if invalid == "extra_centers" else "k256", tmp_path)
+    inputs = codebook["inputs"]
+    if invalid == "missing_centers":
+        inputs.pop("codebook_path")
+    elif invalid == "extra_centers":
+        inputs["codebook_path"] = inputs["pretrained_backbone_path"]
+    elif invalid == "nonexistent_file":
+        Path(inputs["codebook_path"]).unlink()
+    elif invalid == "missing_source":
+        inputs.pop("pretrain_preset_path")
+    elif invalid == "train_only_index":
+        inputs.pop("pretrain_preset_path")
+        index = tmp_path / "train.csv"
+        index.write_text("path,split,duration\na.npz,train,36000\n")
+        inputs["pretrain_data_index"] = str(index)
+    elif invalid == "multiple_devices":
+        codebook["runtime"]["devices"] = 2
+    elif invalid in ("wrong_config", "wrong_loss"):
+        config = REPO_ROOT / "configs/sleep2world/sleep2world_large_codebook.yaml"
+        if invalid == "wrong_loss":
+            cfg = yaml.safe_load(Path(inputs["config"]).read_text())
+            cfg["loss"]["name"] = "bad"
+            config = write_yaml(tmp_path / "bad_loss.yaml", cfg)
+        inputs["config"] = codebook["decisions"]["config"]["value"] = str(config)
+    else:
+        codebook["runtime"].pop(invalid.removeprefix("missing_"))
+
+    recipe = write_yaml(tmp_path / "recipe.yaml", codebook)
+    plan_dir = tmp_path / "plan"
     result = run_cli("plan", "--recipe", str(recipe), "--output-dir", str(plan_dir))
     assert result.returncode != 0
     assert field in result.stdout, result.stdout + result.stderr

@@ -1,10 +1,10 @@
 # Skill: pretraining
 
 ## When to use
-Use for `pretrain` tasks that launch model pretraining.
+Use for pretraining, sleep2world codebook fitting and predictor training.
 
 ## Required inputs
-Requires config YAML, an explicit data source supported by the variant, a version name, and device/runtime settings.
+Supply config YAML, an explicit data source, and runtime settings. Pretraining uses a version name. Frozen-teacher runs require an EMA checkpoint, a fresh output directory and a seed.
 
 ## First information-gathering commands
 - `python -m agent_tools config-summary --config <config> --json`
@@ -26,8 +26,15 @@ A completed extraction can supply `inputs.features_dir` for a later fit.
 After an interruption, pair `inputs.reuse_parts_from` with the original
 preset or index and use a fresh output directory.
 
+For predictor training with a frozen sleep2world encoder, run `doctor` and
+`plan` on a [`train_predictor` recipe](../../doc/agent_contracts/task_recipe.md#sleep2world-predictor-training).
+Confirm the teacher checkpoint, train and val nights, history and prediction
+lengths, objective and probe settings. Include the fitted codebook file only
+when predicting state codes. Each authorized run uses a fresh output directory
+and one allocated GPU.
+
 ## Expected artifacts
-`log-pretrain/<run>/checkpoints/`, copied `config.yaml`, `cli_args.yaml`, and W&B logs if enabled.
+`log-pretrain/<run>/checkpoints/`, copied `config.yaml`, `cli_args.yaml`, and W&B logs if enabled. Predictor training writes `metrics.csv`, enabled probe images and per-epoch checkpoints under `runtime.output_dir`. Check `success.json` for successful completion.
 
 ## Validation gates
 Run config checks. On variants that provide `--print-diagnostics`, an authorized smoke run is optional.

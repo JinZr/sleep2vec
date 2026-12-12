@@ -403,3 +403,54 @@ def test_reuse_verified_parts_after_interruption(args, monkeypatch):
     with pytest.raises(ValueError, match="SHA-256"):
         build_codebook.build_codebooks(args)
     assert not (args.output_dir / "success.json").exists()
+
+
+@pytest.mark.parametrize("discrete", [False, True])
+def test_frozen_predictor_run_saves_reloadable_weights_and_logs_matched_probes(args, monkeypatch, discrete):
+    from sleep2world import train_predictor
+    from sleep2world.modules.predictor import LatentPredictor
+
+    root = Path(__file__).resolve().parents[2] / "configs/sleep2world"
+    cfg = yaml.safe_load((root / f"sleep2world_predictor_{'k256' if discrete else 'continuous'}.yaml").read_text())
+    cfg["model"]["predictor"].update(hidden_size=8, num_attention_heads=2, num_hidden_layers=1, intermediate_size=16)
+    cfg["data"].update(max_tokens=16, context_tokens=[2, 4], future_tokens=2)
+    cfg["probe"]["forecast"].update(context_tokens=2, lead_tokens=[1, 2])
+    args.codebook_path = None
+    teacher_hash = file_sha256(args.pretrained_backbone_path)
+    if discrete:
+        cfg["loss"]["num_codes"] = 3
+        args.codebook_path = args.config.parent / "book.pt"
+        Codebook(torch.eye(3, 8), "l2", teacher_hash, {"backbone": {"hidden_size": 8}}, 2, 3, torch.ones(3)).save(
+            args.codebook_path
+        )
+    args.config.write_text(yaml.safe_dump(cfg))
+    vars(args).update(
+        epochs=1,
+        lr=0.001,
+        warmup_steps=0,
+        weight_decay=0.01,
+        precision="32-true",
+        wandb_mode="disabled",
+        wandb_project="test",
+    )
+    wb = MagicMock()
+    monkeypatch.setattr(train_predictor, "wandb", wb)
+    train_predictor.train_predictor(args, device="cpu")
+    result = json.loads((args.output_dir / "success.json").read_text())
+    assert result["global_step"] == 2
+    assert result["encoder_checkpoint_sha256"] == teacher_hash
+    ckpt = torch.load(args.output_dir / "checkpoints/epoch=01-step=2.ckpt", weights_only=True)
+    model = train_predictor.load_predictor_config(args.config).model
+    predictor = LatentPredictor(8, model.predictor, "eager", 16)
+    if discrete:
+        predictor.out_proj = torch.nn.Linear(8, 3)
+    predictor.load_state_dict(ckpt["predictor"], strict=True)
+    row = pd.read_csv(args.output_dir / "metrics.csv").iloc[0]
+    assert row.val_windows == 7 and np.isfinite(row.val_loss)
+    assert row.val_probe_stage5_scored_tokens == 14
+    metrics = wb.init.return_value.__enter__.return_value.log.call_args.args[0]
+    assert metrics["val_loss"] == pytest.approx(row.val_loss)
+    assert metrics["val_probe_stage5_forecast_macro_f1"] == pytest.approx(row.val_probe_stage5_forecast_macro_f1)
+    assert len(list(args.output_dir.glob("*.png"))) == wb.Image.call_count == (5 if discrete else 3)
+    with pytest.raises(FileExistsError):
+        train_predictor.train_predictor(args, device="cpu")

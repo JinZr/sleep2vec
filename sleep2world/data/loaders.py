@@ -5,6 +5,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from sleep2world.common import channel_input_dims_from_model_config
+
 from .collate import collate_nights
 from .night_dataset import NightDataset
 from .views import ViewGenerator
@@ -14,6 +16,26 @@ def _seed_worker(worker_id: int):
     worker_seed = torch.initial_seed() % (2**32)
     np.random.seed(worker_seed)
     random.seed(worker_seed)
+
+
+def build_teacher_datasets(model, *, max_tokens, index, preset_path, events):
+    kwargs = dict(
+        channel_names=[ch.name for ch in model.channels],
+        channel_input_dims=channel_input_dims_from_model_config(model),
+        channel_aliases={ch.name: ch.alias for ch in model.channels if ch.alias},
+        max_tokens=max_tokens,
+        index=index,
+        load_preset_path=preset_path,
+        probe_label_name="stage5",
+        probe_events=events,
+    )
+    train = NightDataset(split="train", **kwargs)
+    val = NightDataset(split="val", **kwargs)
+    if not train or not val:
+        raise ValueError("Frozen teacher evaluation requires both train and val nights.")
+    if {r.path for r in train.data}.intersection(r.path for r in val.data):
+        raise ValueError("Teacher train and val splits contain overlapping night paths.")
+    return train, val
 
 
 def build_pretrain_dataloaders(

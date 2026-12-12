@@ -11,11 +11,14 @@ from sleep2world.config import (
     load_adapt_config,
     load_codebook_config,
     load_finetune_config,
+    load_predictor_config,
     load_pretrain_config,
 )
+from utils.check_configs import check_config_file
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 CODEBOOK_PATH = CONFIG_PATH.with_name("sleep2world_large_codebook.yaml")
+PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_continuous.yaml")
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
 FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
 INFILL_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_infill_age_ppg.yaml")
@@ -93,6 +96,81 @@ def test_codebook_requires_explicit_sampling_and_takes_model_from_checkpoint(tmp
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="Missing required key codebook.tokens_per_night"):
         load_codebook_config(path)
+
+
+def test_predictor_examples_share_encoder_contexts_and_probe_settings():
+    continuous = load_predictor_config(PREDICTOR_PATH)
+    check_config_file(PREDICTOR_PATH)
+    assert continuous.model.predictor == load_pretrain_config(CONFIG_PATH).model.predictor
+    assert continuous.data.context_tokens == [60, 240]
+    assert continuous.data.future_tokens == 60
+    assert continuous.probe.forecast.context_tokens == 240
+    assert continuous.probe.forecast.lead_tokens == [4, 20, 60]
+    assert continuous.probe.events == ["arousal_coarse", "ah_event"]
+    assert vars(continuous.loss) == {"name": "smooth_l1", "beta": 1.0, "sigma_floor": 0.05}
+    for name, plot in vars(continuous.eval_visualizations).items():
+        assert plot.enabled == (not name.startswith("probe_codebook_"))
+    for k in (256, 1024):
+        path = CONFIG_PATH.with_name(f"sleep2world_predictor_k{k}.yaml")
+        check_config_file(path)
+        config = load_predictor_config(path)
+        assert (config.model, config.data, config.probe) == (continuous.model, continuous.data, continuous.probe)
+        assert vars(config.loss) == {"name": "codebook", "num_codes": k, "normalization": "l2"}
+        assert all(plot.enabled for plot in vars(config.eval_visualizations).values())
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("model.channels", []),
+        ("model.predictor.num_hidden_layers", None),
+        ("data.context_tokens", [30, 12]),
+        ("data.context_tokens", [0, 60]),
+        ("data.future_tokens", [4, 20, 60]),
+        ("data.windows_per_night", 0),
+        ("data.max_tokens", 299),
+        ("data.val_seed", None),
+        ("loss.name", "l2"),
+        ("loss.beta", None),
+        ("loss.sigma_floor", 0),
+        ("loss.num_codes", 256),
+        ("probe.label_name", "stage3"),
+        ("probe.events", ["ah_event"]),
+        ("probe.train_nights", 0),
+        ("probe.forecast.context_tokens", 1500),
+        ("probe.forecast.attention", "causal"),
+        ("probe.forecast.lead_tokens", [61]),
+        ("eval_visualizations.probe_forecast", None),
+        ("eval_visualizations.probe_forecast_events.enabled", "false"),
+        ("eval_visualizations.probe_forecast_timeline.enabled", None),
+        ("eval_visualizations.probe_codebook_distribution.enabled", True),
+        ("eval_visualizations.probe_codebook_uncertainty.enabled", True),
+    ],
+)
+def test_predictor_requires_explicit_compatible_choices(tmp_path, setting, value):
+    raw = yaml.safe_load(PREDICTOR_PATH.read_text())
+    *parents, field = setting.split(".")
+    node = raw
+    for key in parents:
+        node = node[key]
+    if value is None:
+        del node[field]
+    else:
+        node[field] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=setting):
+        load_predictor_config(path)
+
+
+@pytest.mark.parametrize("field,value", [("num_codes", 1), ("normalization", None), ("beta", 1.0)])
+def test_codebook_predictor_rejects_incompatible_loss_fields(tmp_path, field, value):
+    raw = yaml.safe_load(CONFIG_PATH.with_name("sleep2world_predictor_k256.yaml").read_text())
+    raw["loss"][field] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"loss.{field}"):
+        check_config_file(path, "sleep2world")
 
 
 def test_large_pretrain_config():
