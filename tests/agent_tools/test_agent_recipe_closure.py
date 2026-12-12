@@ -26,7 +26,7 @@ from agent_tools.recipes import load_recipe_with_base, load_yaml_file
 def test_recipe_structure_accepts_minimal_registered_adapter_recipe(task):
     recipe = {"task": task}
     if task != "sleep2stat":
-        recipe["variant"] = "sleep2vec"
+        recipe["variant"] = "sleep2world" if task == "build_codebook" else "sleep2vec"
 
     assert decision_rules.recipe_structure_issues(task, recipe, source_layer="unit") == []
 
@@ -38,6 +38,7 @@ def test_recipe_structure_accepts_minimal_registered_adapter_recipe(task):
         ("finetune", {"task": "finetune"}, "variant"),
         ("finetune", {"task": "finetune", "variant": "unknown"}, "variant"),
         ("sleep2stat", {"task": "sleep2stat", "variant": "sleep2vec"}, "variant"),
+        ("build_codebook", {"task": "build_codebook", "variant": "sleep2vec2"}, "variant"),
         (
             "preset_prepare",
             {"task": "preset_prepare", "variant": "sex_age_baseline"},
@@ -121,6 +122,18 @@ def _evaluate_payload(recipe: Path, payload: dict):
 def _set_explicit_input(payload: dict, field: str, value: object) -> None:
     payload["inputs"][field] = value
     payload["decisions"][field] = {"value": value, "source": "explicit_recipe"}
+
+
+@pytest.mark.parametrize("task", ["finetune", "infer"])
+def test_codebook_config_cannot_drive_downstream_task(tmp_path: Path, task: str):
+    recipe = _write_infer_recipe(tmp_path) if task == "infer" else write_finetune_recipe(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    payload["variant"] = "sleep2world"
+    _set_explicit_input(payload, "config", str(REPO_ROOT / "configs/sleep2world/sleep2world_large_codebook.yaml"))
+
+    report = _evaluate_payload(recipe, payload)
+
+    assert any(issue.field == "config" and "codebook" in issue.message for issue in report.blocking_issues())
 
 
 @pytest.mark.parametrize(

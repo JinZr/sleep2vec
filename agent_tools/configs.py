@@ -1,7 +1,7 @@
 """Thin shell that resolves a config path to its structured summary.
 
-Config families claimed by shape come first: a sleep2stat config, then a
-``sex_age_baseline`` config (also forced by that variant). Everything else gets
+Config families claimed by shape come first: sleep2stat, sleep2world codebook, then
+``sex_age_baseline`` (also forced by that variant). Everything else gets
 the generic body from ``domain.finetune_summary``. Also owns the recipe-level
 loader that summarizes a recipe's ``inputs.config`` relative to the recipe's
 runtime workdir. Never imports the adapter registry.
@@ -17,7 +17,38 @@ import yaml
 from .adapters import sleep2stat
 from .domain.finetune_summary import finetune_summary_body, guess_variant
 from .domain.sex_age_summary import looks_like_sex_age_baseline_config_data, sex_age_baseline_config_summary
-from .models import REPO_ROOT, YAML_SAFE_LOADER, ConfigSummary, load_yaml, repo_relative, resolve_repo_path
+from .models import (
+    REPO_ROOT,
+    YAML_SAFE_LOADER,
+    CodebookConfigSummary,
+    ConfigSummary,
+    JsonValue,
+    load_yaml,
+    repo_relative,
+    resolve_repo_path,
+)
+
+
+def _codebook_summary(path: Path, data: dict[str, JsonValue]) -> CodebookConfigSummary:
+    issues = []
+    raw_book, raw_data = data.get("codebook"), data.get("data")
+    book = raw_book if isinstance(raw_book, dict) else {}
+    source = raw_data if isinstance(raw_data, dict) else {}
+    if set(data) != {"codebook", "data"}:
+        issues.append("A codebook config must contain only codebook and data.")
+    if set(book) != {"num_codes", "normalization", "tokens_per_night"}:
+        issues.append("codebook requires exactly num_codes, normalization and tokens_per_night.")
+    if "max_tokens" not in source or set(source) - {"max_tokens", "subject_column"}:
+        issues.append("data requires max_tokens and allows an optional subject_column.")
+    return {
+        "config_path": repo_relative(path),
+        "authoritative_variant": "sleep2world",
+        "data_backend": None,
+        "codebook": book,
+        "data": source,
+        "warnings": [],
+        "blocking_issues": issues,
+    }
 
 
 def config_summary(
@@ -53,6 +84,8 @@ def config_summary(
             summary = sleep2stat.sleep2stat_config_summary(summary_path)
             summary["config_path"] = repo_relative(resolved)
             return summary
+        if "codebook" in data:
+            return _codebook_summary(resolved, data)
         structural_match = looks_like_sex_age_baseline_config_data(data)
         data_block = data.get("data")
         whole_night_config = (
@@ -102,13 +135,16 @@ def load_config_summary_for_recipe(
     resolved = resolve_repo_path(config)
     if resolved is None or (config_bytes is None and not resolved.exists()):
         return None
-    return config_summary(
+    summary = config_summary(
         config,
         variant=recipe.get("variant"),
         local_path_base=runtime_path_base(recipe),
         config_bytes=config_bytes,
         validated_sidecar_keys=validated_sidecar_keys,
     )
+    if "codebook" in summary and recipe.get("task") != "build_codebook":
+        summary["blocking_issues"].append("A codebook config requires task=build_codebook.")
+    return summary
 
 
 def runtime_path_base(recipe: dict) -> Path:

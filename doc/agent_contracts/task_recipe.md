@@ -68,7 +68,7 @@ Materialization follows these rules:
 - For hparam, `inputs.ckpt_path` is reserved for the selected final-evaluation
   checkpoint and is not rendered into tuning finetune commands.
 - Empty or null rendered decisions remain unresolved instead of falling back
-  to older canonical values. Explicit `pretrained_backbone_path: null` retains
+  to older canonical values. In finetuning, explicit `pretrained_backbone_path: null` retains
   its established train-without-pretraining meaning.
 
 Before config or data reads, the effective recipe and its retained source layers
@@ -186,6 +186,7 @@ canonicalization, step registration, and lifecycle ownership belong to
 
 | task | accepted variant | generated runtime |
 | --- | --- | --- |
+| `build_codebook` | `sleep2world` | `sleep2world.build_codebook` |
 | `sleep2stat` | omitted or `null` | `python -m sleep2stat` |
 | `preset_prepare` | `sleep2vec`, `sleep2vec2`, `sleep2expert` | package-local `preprocess/save_dataset_presets.py` |
 | `finetune`, `hparam_tune` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | `<variant>.finetune` |
@@ -199,6 +200,24 @@ preset generation. Sleep2world reads whole nights from an index or an existing w
 `pretrain` and `adapt` have direct runtime skills and CLIs but are not runnable
 task-recipe values because agent tools have no renderer for them. Missing or
 unsupported routing blocks command generation.
+
+### Sleep2world codebooks
+
+Use `task: build_codebook` with a [codebook config](../../configs/sleep2world/sleep2world_large_codebook.yaml)
+and the selected pretraining checkpoint in `inputs.pretrained_backbone_path`.
+Declare one whole-night input in `inputs.pretrain_preset_path` or
+`inputs.pretrain_data_index`. To fit a new grid on saved features, use
+`inputs.features_dir` alone as the data source. Keep the checkpoint, seed,
+data settings and training token budget unchanged. The plan freezes the
+config, checkpoint and preset, index or feature manifest by SHA-256.
+The runtime checks feature shard hashes against that manifest.
+
+Set `runtime.seed` and a fresh `runtime.output_dir`. For parallel extraction
+`runtime.devices` counts local devices and `runtime.batch_size` and
+`runtime.num_workers` apply per process. Run the published `run.sh` once
+inside the authorized allocation. The script owns lifecycle updates.
+Each codebook fits all training shards together and uses validation nights
+for scoring. Test nights are excluded.
 
 ### Runtime paths and data inputs
 
@@ -241,7 +260,7 @@ substituted.
 
 ## Non-hparam runtime identity
 
-`preset_prepare` and `infer` accept `execution.python` and
+`build_codebook`, `preset_prepare` and `infer` accept `execution.python` and
 `execution.runtime_commit`. Declaring either turns the otherwise-common
 `execution.workdir` into an all-or-none local/default-local runtime identity.
 Python is one executable name or path without whitespace, arguments, or `~`

@@ -226,6 +226,9 @@ def index_summary(
     for column, exists in required_columns.items():
         if not exists:
             blocking_issues.append(f"Index CSV missing required column: {column}")
+    if cfg and "codebook" in cfg and split_values == ["train", "val"] and split_column in df:
+        if not set(split_values).issubset(df[split_column]):
+            blocking_issues.append("Codebook fitting and evaluation require both train and val nights.")
     survival_key = _key_summary(df, survival_key_column, sidecar_keys=survival_sidecar_keys)
     if survival_key is not None and not survival_key["exists"]:
         blocking_issues.append(f"Index CSV missing required survival key column: {survival_key_column}")

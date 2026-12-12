@@ -482,7 +482,11 @@ def _config_field_value(field: str, config_summary: ConfigSummaryInput | None) -
     if spec is None:
         return _MISSING
     summary: Any = config_summary
-    if field == "required_channels" and summary.get("authoritative_variant") == "sleep2world":
+    if (
+        field == "required_channels"
+        and summary.get("authoritative_variant") == "sleep2world"
+        and summary.get("is_finetune")
+    ):
         return summary["data"]["data_channel_names"]
     node: Any = summary
     for part in spec.summary_path[:-1]:

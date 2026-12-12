@@ -9,6 +9,7 @@ from agent_tools.models import VARIANTLESS_TASKS
 
 ALL_TASKS = (
     "sleep2stat",
+    "build_codebook",
     "preset_prepare",
     "infer",
     "finetune",

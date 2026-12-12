@@ -311,7 +311,12 @@ class Sleep2statConfigSummary(ConfigDiagnostics):
     agent_risk_issues: list[str]
 
 
-ConfigSummary = FinetuneConfigSummary | SexAgeConfigSummary | Sleep2statConfigSummary
+class CodebookConfigSummary(ConfigDiagnostics):
+    codebook: dict[str, JsonValue]
+    data: dict[str, JsonValue]
+
+
+ConfigSummary = FinetuneConfigSummary | SexAgeConfigSummary | Sleep2statConfigSummary | CodebookConfigSummary
 ConfigSummaryInput = ConfigSummary | dict[str, Any]
 
 

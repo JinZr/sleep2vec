@@ -9,6 +9,8 @@ Recipes use a closed, task-aware contract. Unknown or task-inapplicable fields f
 
 Set `variant` to `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, or `sex_age_baseline`; generated commands use the matching package namespace. Sleep2world finetune, infer, and hparam recipes use whole nights and take their required sensors from `data.input_channels`. Optional backbone initialization loads the EMA teacher from a sleep2world pretraining checkpoint.
 
+Use the [sleep2world codebook recipe](../doc/agent_contracts/task_recipe.md#sleep2world-codebooks) to extract whole nights on multiple devices and fit a shared codebook, or to compare new grids on saved features.
+
 For hyper-parameter tuning, use `runtime.<name>` search keys for supported CLI/runtime values and `yaml:/json/pointer/path` keys for generated config overrides.
 
 Use `python -m agent_tools doctor --recipe <recipe.yaml>` to validate a recipe and consultation policy.
