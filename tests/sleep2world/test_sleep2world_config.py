@@ -12,6 +12,13 @@ CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / 
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
 FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
 INFILL_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_infill_age_ppg.yaml")
+FORECAST_PROBE = {
+    "context_tokens": 60,
+    "lead_tokens": [4, 20, 60],
+    "attention": "full",
+    "train_targets_per_night": 4,
+    "val_targets_per_night": 32,
+}
 
 
 @pytest.mark.parametrize("path", sorted(CONFIG_PATH.parent.glob("*.yaml")), ids=lambda path: path.name)
@@ -56,6 +63,7 @@ def test_large_pretrain_config():
     assert config.eval_visualizations.contrastive_heatmap.enabled is False
     assert config.eval_visualizations.probe_event_curves.enabled is False
     assert config.eval_visualizations.probe_event_timeline.enabled is False
+    assert config.eval_visualizations.probe_forecast.enabled is False
     assert config.averaging.params["use_for_eval"] is False
 
 
@@ -92,12 +100,85 @@ def test_pretrain_probe_config(tmp_path):
     assert config.probe.label_name == "stage5"
     assert config.probe.chunk_tokens is None
     assert config.probe.events == []
+    assert config.probe.forecast is None
     assert config.eval_visualizations.contrastive_heatmap.enabled is True
     assert config.eval_visualizations.probe_feature_planes.enabled is False
 
     raw["eval_visualizations"]["contrastive_heatmap"]["enabled"] = "false"
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match=r"eval_visualizations\.contrastive_heatmap\.enabled"):
+        load_pretrain_config(path)
+
+
+@pytest.mark.parametrize("attention", ["full", "causal"])
+def test_forecast_probe_with_matched_leads_for_pretraining_and_adaptation(tmp_path, attention):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["data"]["max_tokens"] = 120
+    forecast = {**FORECAST_PROBE, "attention": attention}
+    raw["probe"] = {"label_name": "stage5", "chunk_tokens": 1, "events": ["ah_event"], "forecast": forecast}
+    raw["eval_visualizations"] = {"probe_forecast": {"enabled": True}}
+    path = tmp_path / "probe.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    config = load_pretrain_config(path)
+    assert vars(config.probe.forecast) == forecast
+    assert config.probe.chunk_tokens == 1 and config.probe.events == ["ah_event"]
+    assert config.eval_visualizations.probe_forecast.enabled
+    raw["adapt"] = {"new_channels": ["ppg"]}
+    path.write_text(yaml.safe_dump(raw))
+    assert load_adapt_config(path).probe == config.probe
+
+
+@pytest.mark.parametrize("name", FORECAST_PROBE)
+def test_forecast_probe_requires_explicit_settings(tmp_path, name):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["probe"] = {"label_name": "stage5", "forecast": {k: v for k, v in FORECAST_PROBE.items() if k != name}}
+    path = tmp_path / "probe.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"Missing required key probe.forecast.{name}"):
+        load_pretrain_config(path)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("seed", 123),
+        ("attention", "chunk1"),
+        ("context_tokens", 0),
+        ("lead_tokens", 4),
+        ("lead_tokens", []),
+        ("lead_tokens", [4, 4]),
+        ("lead_tokens", [True]),
+        ("lead_tokens", [4, 0]),
+        ("train_targets_per_night", -1),
+        ("val_targets_per_night", 1.5),
+    ],
+)
+def test_invalid_forecast_probe_settings(tmp_path, setting, value):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["probe"] = {"label_name": "stage5", "forecast": {**FORECAST_PROBE, setting: value}}
+    path = tmp_path / "probe.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"probe.forecast.{setting}"):
+        load_pretrain_config(path)
+
+
+def test_forecast_probe_needs_room_for_history_and_longest_lead(tmp_path):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["data"]["max_tokens"] = 119
+    raw["probe"] = {"label_name": "stage5", "forecast": FORECAST_PROBE}
+    path = tmp_path / "probe.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="probe.forecast.*data.max_tokens"):
+        load_pretrain_config(path)
+
+
+def test_forecast_visualization_requires_forecast_probe(tmp_path):
+    raw = yaml.safe_load(CONFIG_PATH.read_text())
+    raw["probe"] = {"label_name": "stage5"}
+    raw["eval_visualizations"] = {"probe_forecast": {"enabled": True}}
+    path = tmp_path / "probe.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="eval_visualizations.probe_forecast.enabled requires probe.forecast"):
         load_pretrain_config(path)
 
 

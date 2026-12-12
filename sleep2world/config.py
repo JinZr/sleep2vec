@@ -284,10 +284,32 @@ class ModelAveragingConfig:
 
 
 @dataclass
+class ForecastProbeConfig:
+    context_tokens: int
+    lead_tokens: list[int]
+    attention: str
+    train_targets_per_night: int
+    val_targets_per_night: int
+
+    def __post_init__(self):
+        for name in ("context_tokens", "train_targets_per_night", "val_targets_per_night"):
+            _positive_int(getattr(self, name), f"probe.forecast.{name}")
+        if not isinstance(self.lead_tokens, list) or not self.lead_tokens:
+            raise ValueError("probe.forecast.lead_tokens must be a non-empty list.")
+        for lead in self.lead_tokens:
+            _positive_int(lead, "probe.forecast.lead_tokens")
+        if len(set(self.lead_tokens)) != len(self.lead_tokens):
+            raise ValueError("probe.forecast.lead_tokens must not contain duplicates.")
+        if self.attention not in ("full", "causal"):
+            raise ValueError("probe.forecast.attention must be full or causal.")
+
+
+@dataclass
 class ProbeConfig:
     label_name: str
     chunk_tokens: int | None = None
     events: list[str] = field(default_factory=list)
+    forecast: ForecastProbeConfig | None = None
 
     def __post_init__(self):
         if not isinstance(self.label_name, str):
@@ -309,6 +331,7 @@ class EvalVisualizationsConfig:
     probe_feature_planes: EvalVisualizationPlotConfig = field(default_factory=lambda: EvalVisualizationPlotConfig(True))
     probe_event_curves: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     probe_event_timeline: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
+    probe_forecast: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
 
 
 @dataclass
@@ -387,9 +410,17 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         plot.enabled = options.get("enabled", plot.enabled)
         if type(plot.enabled) is not bool:
             raise ValueError(f"{path}.enabled must be a boolean.")
+    data_config = PretrainDataConfig(max_tokens=data["max_tokens"], views=views)
     probe = _construct(ProbeConfig, root["probe"], "probe") if "probe" in root else None
     if probe is not None and "chunk_tokens" in root["probe"]:
         _positive_int(probe.chunk_tokens, "probe.chunk_tokens")
+    if probe is not None and "forecast" in root["probe"]:
+        forecast = _construct(ForecastProbeConfig, root["probe"]["forecast"], "probe.forecast")
+        if forecast.context_tokens + max(forecast.lead_tokens) > data_config.max_tokens:
+            raise ValueError("probe.forecast.context_tokens plus the longest lead must not exceed data.max_tokens.")
+        probe.forecast = forecast
+    if visualizations.probe_forecast.enabled and (probe is None or probe.forecast is None):
+        raise ValueError("eval_visualizations.probe_forecast.enabled requires probe.forecast.")
     return PretrainConfigBundle(
         eval_visualizations=visualizations,
         model=model,
@@ -397,7 +428,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
             prediction=_construct(PredictionLossConfig, loss["prediction"], "loss.prediction"),
             contrastive=_construct(ContrastiveLossConfig, loss["contrastive"], "loss.contrastive"),
         ),
-        data=PretrainDataConfig(max_tokens=data["max_tokens"], views=views),
+        data=data_config,
         averaging=averaging,
         probe=probe,
     )

@@ -6,8 +6,16 @@ import pytest
 import torch
 
 from sleep2world.checkpoints import load_adapt_init_weights, validate_downstream_checkpoint
-from sleep2world.config import ForecastConfig, InfillConfig, TokenizerConfig, load_finetune_config, load_pretrain_config
+from sleep2world.config import (
+    ForecastConfig,
+    ForecastProbeConfig,
+    InfillConfig,
+    TokenizerConfig,
+    load_finetune_config,
+    load_pretrain_config,
+)
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
+from sleep2world.forecast_probe import forecast_features
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
 
 
@@ -119,6 +127,53 @@ def forecast_config(models):
         predictor=pretrain.predictor,
         forecast=ForecastConfig(readout="last", train_context_tokens=[2, 4], eval_context_tokens=3, lead_tokens=2),
     )
+
+
+@pytest.mark.parametrize("attention,chunk", [("full", None), ("causal", 1)])
+@torch.no_grad()
+def test_forecast_probe_matches_downstream_and_uses_only_the_history(models, forecast_config, attention, chunk):
+    teacher = Sleep2worldPretrainModel(models[0]).eval()
+    config = ForecastProbeConfig(3, [1, 3], attention, 1, 1)
+    first, second = (ch.name for ch in models[0].channels)
+    batch = {
+        "tokens": {first: torch.randn(8, 4), second: torch.randn(15, 4)},
+        "available_channel_mask": torch.tensor([[True, True], [False, True]]),
+        "length": torch.tensor([8, 7]),
+    }
+    night = torch.tensor([0, 1])
+    target = torch.tensor([7, 6])
+    inputs = teacher.night_inputs(batch)[0]
+    for lead in config.lead_tokens:
+        downstream = Sleep2worldDownstreamModel(
+            replace(
+                forecast_config,
+                backbone=replace(forecast_config.backbone, chunk_tokens=chunk),
+                forecast=replace(forecast_config.forecast, lead_tokens=lead),
+            ),
+            output_dim=5,
+            is_seq=True,
+        ).eval()
+        downstream.backbone.load_state_dict(
+            {k: v for k, v in teacher.state_dict().items() if not k.startswith(("predictor.", "proj_head."))}
+        )
+        downstream.predictor.load_state_dict(teacher.predictor.state_dict())
+        expected = downstream.predict_future(batch, night, target, torch.full_like(night, 3), all_leads=True)
+        last, pred = forecast_features(teacher, inputs, night, target, config, lead)
+        torch.testing.assert_close(pred, expected, atol=1e-6, rtol=1e-5)
+        endpoint = downstream.predict_future(batch, night, target, torch.full_like(night, 3))
+        torch.testing.assert_close(pred[:, -1], endpoint, atol=1e-6, rtol=1e-5)
+        end = target - lead
+        visible = end[:, None] - torch.arange(2, -1, -1)
+        mask = torch.ones_like(visible, dtype=torch.bool)
+        history = teacher.encode_inputs(inputs[night[:, None], visible], visible, mask, chunk)
+        assert torch.equal(last, history[:, -1])
+        changed = {k: torch.randn_like(x) for k, x in batch["tokens"].items()}
+        changed[first][visible[0]] = batch["tokens"][first][visible[0]]
+        rows = torch.cat((visible[0], visible[1] + 8))
+        changed[second][rows] = batch["tokens"][second][rows]
+        perturbed = teacher.night_inputs({**batch, "tokens": changed})[0]
+        actual = forecast_features(teacher, perturbed, night, target, config, lead)
+        assert torch.equal(actual[0], last) and torch.equal(actual[1], pred)
 
 
 @pytest.mark.parametrize("chunk", [None, 2])

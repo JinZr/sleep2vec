@@ -25,7 +25,7 @@ def _scored_nights(features, labels):
             yield night[valid], scored
 
 
-def _fit_ridge(gram, sums, name):
+def fit_ridge(gram, sums, name):
     if is_torch_distributed_ready():
         torch.distributed.all_reduce(gram)
         torch.distributed.all_reduce(sums)
@@ -230,7 +230,7 @@ class EventProbe(_FeaturePlanes):
 
     @torch.no_grad()
     def fit(self):
-        self.weights = _fit_ridge(self.gram, self.sums, f"probe.events.{self.label_name}")
+        self.weights = fit_ridge(self.gram, self.sums, f"probe.events.{self.label_name}")
         if self.feature_planes:
             if is_torch_distributed_ready():
                 torch.distributed.all_reduce(self.class_sums)
@@ -319,7 +319,7 @@ class StageProbe(_FeaturePlanes):
 
     @torch.no_grad()
     def fit(self):
-        self.weights = _fit_ridge(self.gram, self.sums, f"probe.label_name={self.label_name}")
+        self.weights = fit_ridge(self.gram, self.sums, f"probe.label_name={self.label_name}")
         self.confusion = self.gram.new_zeros((self.classes, self.classes), dtype=torch.long)
         self._fit_planes(self.sums)
 

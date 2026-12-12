@@ -102,6 +102,42 @@ Each switch controls images independently. Turning off all three keeps the scala
 
 Curves and timelines include the offline readout and the optional chunked readout. Only a chunk size of one is labelled causal.
 
+### Online forecast probes
+
+Add the optional `probe.forecast` block to pretraining or adaptation to compare future staging and events on the same validation tokens. All five fields inside it are required. The W&B image is optional and defaults off.
+
+```yaml
+probe:
+  label_name: stage5
+  chunk_tokens: 1
+  events: [arousal_coarse, ah_event]
+  forecast:
+    context_tokens: 60
+    lead_tokens: [4, 20, 60]
+    attention: full
+    train_targets_per_night: 4
+    val_targets_per_night: 32
+eval_visualizations:
+  probe_forecast: {enabled: true}
+```
+
+The example uses 30 minutes of history to predict the 30-second token ending 2, 10 or 30 minutes after the cutoff. For a target at index `j` and lead `k`, the EMA encoder sees only `[j-k-59, j-k]`, inclusive. Choose `full` for attention within that history or `causal` for one-token causal attention inside it. The separate `probe.chunk_tokens` setting controls current-state recognition. The forecast path shares only token-local features with the whole-night pass.
+
+Each epoch fits separate linear ridge heads on training nights using the target label at `j`. Each head receives only the features in its row.
+
+| Readout | Features |
+| --- | --- |
+| Offline (`offline_matched`) | Full-night EMA state at `j`. This reference can see future signals. |
+| Copy (`copy_lead{k}`) | Last history state at `j-k`. Each lead has its own head. |
+| Forecast (`forecast_lead{k}`) | Last of exactly `k` future slots from the EMA predictor. Each lead has its own head. |
+
+Targets are sampled without replacement before reading labels. All leads share the same targets, so a night needs room for the context plus the longest lead. Training draws up to the configured count per night using the training seed, epoch and night ID. Validation uses `data.views.val_seed` and night ID, keeping targets fixed across epochs. Each task excludes its own missing labels across all methods. The heads are discarded after use and supply no model gradients.
+
+- Staging reports macro-F1, accuracy, kappa, class recall and predicted class fractions. `changed` and `unchanged` compare the scored stages at the cutoff and target. A stage can change and return in between.
+- Event targets require all 30 seconds scored and at least one positive second for a positive token. `night_auroc` and `night_auprc` average ROC AUC and average precision over nights with both classes. The logs include eligible nights, token counts, prevalence and pooled scores. `onset` restricts the comparison to cutoffs preceded by five fully scored event-free minutes, including the last history token. These are 30-second endpoints. The current-state event probes score individual seconds.
+- For example, compare `val_probe_stage5_forecast_lead4_macro_f1` with `val_probe_stage5_offline_matched_macro_f1` and `val_probe_stage5_copy_lead4_macro_f1`. The `forecast_minus_copy` columns report differences in score units. The W&B image `val_probe_forecast` displays these differences in percentage points. Its last row illustrates one longest-lead block using the same offline staging head on all three paths. Colors show uncalibrated ridge scores and red dots mark scored stages.
+- `val_forecast_lead{k}_variance_ratio` and `regression_slope` use embeddings centered within each night over the sampled targets. They report predicted variance divided by offline variance and the slope of offline features on predicted features, pooling coordinates and targets. Use multiple validation targets per night. With just one, both diagnostics and within-night ranking are undefined. `val_teacher_lag{k}_distance` measures mean squared change across all valid pairs at lags 1, 4, 20 and 60, after scaling each feature by its floored within-night standard deviation.
+
 ## Adapt channels to a trained model
 
 `python -m sleep2world.adapt` uses the pretraining YAML with one additional required block, `adapt.new_channels`. List the channels whose tokenizers and fusion ID rows should train. A listed channel already in the base checkpoint continues from its EMA tokenizer and ID row. A listed channel absent from the checkpoint starts fresh. Keep every base channel and its configuration, and keep the backbone, projection, and predictor configurations identical to the base. At least one unlisted (legacy) channel must remain.

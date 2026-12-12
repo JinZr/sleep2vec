@@ -11,13 +11,23 @@
 #   With probe and backbone.chunk_attention omitted, there is no staging probe and the encoder uses full
 #   attention. In eval_visualizations, the contrastive heatmap defaults off. Probe feature planes default on
 #   but require a probe.
-#   To monitor staging and both 1 Hz events with full and causal attention, add this top-level block.
-#   probe: {label_name: stage5, chunk_tokens: 1, events: [arousal_coarse, ah_event]}
-#   The optional event curves and timeline default off. To log all probe images to W&B, add
+#   To monitor current states and future endpoints, add the following top-level blocks. Omit forecast and
+#   probe_forecast to monitor current states alone. Forecast sampling reuses the training and validation seeds.
+#   probe:
+#     label_name: stage5
+#     chunk_tokens: 1
+#     events: [arousal_coarse, ah_event]
+#     forecast:
+#       context_tokens: 60
+#       lead_tokens: [4, 20, 60]
+#       attention: full
+#       train_targets_per_night: 4
+#       val_targets_per_night: 32
 #   eval_visualizations:
 #     probe_feature_planes: {enabled: true}
 #     probe_event_curves: {enabled: true}
 #     probe_event_timeline: {enabled: true}
+#     probe_forecast: {enabled: true}
 # Example starting values:
 #   These are experiment choices, not recommendations. Whole-night views target a hidden fraction of 0.5 to 0.75
 #   and draw blocks of 10 to 40 tokens. Crops draw 60 to 240 tokens and future blocks draw 4, 20 or 60 tokens,

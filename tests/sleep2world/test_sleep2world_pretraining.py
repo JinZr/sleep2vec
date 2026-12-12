@@ -26,6 +26,7 @@ from sleep2world.config import (
     EvalVisualizationPlotConfig,
     EvalVisualizationsConfig,
     FinetuneModelConfig,
+    ForecastProbeConfig,
     HeadConfig,
     ModelAveragingConfig,
     ProbeConfig,
@@ -37,6 +38,7 @@ from sleep2world.config import (
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
+from sleep2world.forecast_probe import ForecastProbe, sample_targets
 from sleep2world.losses import (
     ContrastiveSample,
     latent_prediction_loss,
@@ -962,7 +964,8 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         if model.chunk_probe is None:
             assert [call.kwargs for call in calls.call_args_list] == [{}, {}]
         else:
-            assert [call.kwargs for call in calls.call_args_list] == [{}, {"chunk_tokens": 2}] * 2
+            expected_calls = [] if model.forecast_probe else [{}, {"chunk_tokens": 2}] * 2
+            assert [call.kwargs for call in calls.call_args_list] == expected_calls
             expected = StageProbe("stage3", feature_planes=False)
             expected.reset("cpu", config.model.backbone.hidden_size)
             with torch.no_grad():
@@ -1001,6 +1004,16 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             )
             no_planes = EvalVisualizationsConfig(probe_feature_planes=EvalVisualizationPlotConfig(enabled=False))
             events_scalar_only = run(replace(events_config, eval_visualizations=no_planes))
+            forecast = replace(events_probe, forecast=ForecastProbeConfig(3, [1, 2], "full", 3, 6))
+            forecast_config = replace(bundle, probe=forecast, eval_visualizations=no_planes)
+            matched = run(forecast_config)
+            plotted = run(
+                replace(
+                    forecast_config,
+                    eval_visualizations=replace(no_planes, probe_forecast=EvalVisualizationPlotConfig(enabled=True)),
+                ),
+                ["val_probe_forecast"],
+            )
             curves = run(
                 replace(
                     events_config,
@@ -1032,12 +1045,23 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         "val_probe_stage3_chunk2_accuracy",
         "train_teacher_chunk2_effective_rank",
     }
-    for result in (chunked, events_scalar_only, with_events, curves, timeline):
+    for result in (chunked, events_scalar_only, with_events, curves, timeline, matched, plotted):
         assert torch.equal(result[0], loss) and torch.equal(result[4], rng)
         assert result[3] == keys and result[2].keys() == gradients.keys()
         assert all(torch.equal(result[2][name], grad) for name, grad in gradients.items())
     for result in (with_events, curves, timeline):
         torch.testing.assert_close(result[1], events_scalar_only[1], rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(matched[1], plotted[1], rtol=0, atol=0, equal_nan=True)
+    for name, value in events_scalar_only[1].items():
+        torch.testing.assert_close(matched[1][name], value, rtol=0, atol=0, equal_nan=True)
+    for key in (
+        "stage3_forecast_lead1_macro_f1",
+        "ah_event_copy_lead2_night_auroc",
+        "arousal_coarse_offline_matched_night_auprc",
+    ):
+        assert np.isfinite(matched[1][f"val_probe_{key}"])
+    assert matched[1]["val_probe_ah_event_lead2_onset_tokens"] == 0
+    assert np.isnan(matched[1]["val_probe_ah_event_forecast_lead2_onset_night_auroc"])
     for name, value in chunked[1].items():
         torch.testing.assert_close(with_events[1][name], value, rtol=0, atol=0, equal_nan=True)
     for name in logged:
@@ -1929,3 +1953,152 @@ def test_event_timeline_preserves_unscored_time_and_matches_pooled_scores():
     images = [render_event_timeline(1, i, ["W", "N1", "N2", "N3", "REM"], *t) for i, t in timelines.items()]
     assert images[0].shape == images[1].shape  # W&B combines a night's panels into a fixed-size image list.
     assert not np.array_equal(images[0], images[1])
+
+
+def test_forecast_sampling_is_paired_stable_and_independent_of_loader_rng():
+    config = ForecastProbeConfig(60, [4, 20, 60], "full", 4, 32)
+    ids = ["long", "short", "exact"]
+    lengths = torch.tensor([950, 119, 120])
+    rng = torch.get_rng_state()
+
+    def draw(epoch, seed=8):
+        return sample_targets(ids, lengths, config, val_seed=seed, train_epoch=epoch)
+
+    val, short, exact = draw(None)
+    assert not len(short) and exact.tolist() == [119]
+    assert len(val.unique()) == 32 and val.min() >= 119 and val.max() < 950
+    assert torch.equal(val, sample_targets(ids[:1], lengths[:1], config, val_seed=8, train_epoch=None)[0])
+    assert not torch.equal(val, draw(None, seed=9)[0])
+    train = draw(2)[0]
+    assert len(train.unique()) == 4 and torch.equal(train, draw(2, seed=9)[0])
+    assert not torch.equal(train, draw(3)[0])
+    assert torch.equal(torch.get_rng_state(), rng)
+
+
+def test_forecast_probe_fits_matching_targets_excludes_missing_and_padding(bundle):
+    config = ProbeConfig("stage3", events=["ah_event"], forecast=ForecastProbeConfig(10, [1, 3], "full", 12, 12))
+    samples = _samples(bundle, lengths=[19, 19, 19])
+    for sample in samples:
+        sample["probe_labels"] = torch.arange(19) % 3
+        sample["probe_events"] = {"ah_event": torch.zeros(19, 30, dtype=torch.int8)}
+    samples[0]["probe_events"]["ah_event"][13, 8] = 1
+    samples[0]["probe_events"]["ah_event"][15, 4] = -1
+    samples[0]["probe_labels"][14] = -1
+    samples[1]["probe_events"]["ah_event"][:] = -1
+    samples[2]["probe_events"]["ah_event"][:] = 1
+    batch = _batch(bundle, samples)
+    teacher = Sleep2worldPretrainModel(bundle.model).eval()
+    probe = ForecastProbe(config, 19, plot=True)
+    probe.reset("cpu", bundle.model.backbone.hidden_size)
+    inputs, positions, mask = teacher.night_inputs(batch)
+    full = teacher.encode_inputs(inputs, positions, mask)
+    sigma = teacher_sigma(full, batch["length"])
+    args = (teacher, inputs, full, batch, 2, sigma)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        probe.update(*args, train_epoch=0)
+    # Targets 12..18 on two real nights. Missing labels differ between tasks.
+    for method in probe.methods:
+        assert probe.stats["stage3", method][0][-1, -1] == 13
+        gram, sums = probe.stats["ah_event", method]
+        assert gram[-1, -1] == 6 and sums[0, -1] == 1
+    probe.fit()
+    assert all(not w.requires_grad for w in probe.weights.values())
+    x = full[0, [12, 13, 14, 16, 17, 18]].detach().double()
+    z = F.pad(x, (0, 1), value=1)
+    ridge = torch.eye(z.size(1), dtype=torch.float64) * (1e-4 * x.square().sum() / x.size(1))
+    ridge[-1, -1] = 0
+    expected = torch.linalg.solve(z.T @ z + ridge, z[1])
+    torch.testing.assert_close(probe.weights["ah_event", "offline_matched"][:, 0], expected)
+    frozen = {k: v.clone() for k, v in probe.weights.items()}
+    batch["probe_labels"][0, 13] = 2
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        probe.update(*args, train_epoch=None)
+    assert all(torch.equal(frozen[k], w) for k, w in probe.weights.items())
+    # The longest block ends at the first shared target (12). All three paths use the offline head here.
+    scores, truth = probe.example
+    assert truth.tolist() == [1, 2, 0]
+    weights = frozen["stage3", "offline_matched"]
+    offline = full[0, 10:13].detach().double() @ weights[:-1] + weights[-1]
+    np.testing.assert_allclose(scores[0], offline.numpy())
+    assert np.array_equal(scores[1, 0], scores[1, -1])
+    assert len(probe.records) == 2
+    first = probe.records[0]
+    assert first["stage3"].tolist() == [0, 2, -1, 0, 1, 2, 0]
+    assert first["ah_event"].tolist() == [0, 1, 0, -1, 0, 0, 0]
+    # At lead 1 the event at 13 is first in history for target 14. At lead 3 this happens at 16.
+    assert first["ah_event", 1].tolist() == [True, True, False, False, False, False, False]
+    assert first["ah_event", 3].tolist() == [True, True, True, True, False, False, False]
+    assert not probe.records[1]["ah_event", 1].any()
+    metrics = probe.metrics()
+    assert metrics["val_probe_ah_event_matched_tokens"] == 6
+    assert metrics["val_probe_ah_event_lead3_onset_tokens"] == 3
+    assert metrics["val_probe_ah_event_lead3_onset_positive_fraction"] == pytest.approx(1 / 3)
+    # Changing stage 13 affects both 13 and 16. Missing stage 14 excludes both 14 and 17.
+    assert metrics["val_probe_stage3_lead3_unchanged_tokens"] == 10
+    assert metrics["val_probe_stage3_lead3_changed_tokens"] == 2
+
+
+def test_forecast_metrics_pool_nights_and_reduce_empty_rank(monkeypatch):
+    probe = ForecastProbe(
+        ProbeConfig("stage3", events=["ah_event"], forecast=ForecastProbeConfig(2, [1], "full", 4, 4)), 0
+    )
+    probe.reset("cpu", 1)
+    for gram, _ in probe.stats.values():
+        gram.copy_(torch.eye(2))
+    probe.fit()
+    nights = []
+    for y, score in [([0, 1], [0.0, 0.8]), ([0, 1, 1], [0.6, 0.4, 0.3]), ([0], [0.9])]:
+        y = np.array(y)
+        row = {"stage3": y, "ah_event": y, ("stage3", 1): 1 - y, ("ah_event", 1): np.ones_like(y, dtype=bool)}
+        for method in probe.methods:
+            row["stage3", method] = 1 - y if method == "copy_lead1" else y
+            row["ah_event", method] = np.array(score) if method == "forecast_lead1" else y
+        nights.append(row)
+
+    def gather(records, gathered, dst):
+        assert len(records) == 0
+        gathered[:] = [records, nights]
+
+    monkeypatch.setattr("sleep2world.forecast_probe.get_rank_world_size", lambda: (0, 2))
+    monkeypatch.setattr(torch.distributed, "gather_object", gather)
+    broadcast = Mock()
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor: tensor.add_(1))
+    metrics = probe.metrics()
+    broadcast.assert_called_once()
+    assert metrics["val_probe_ah_event_matched_eligible_nights"] == 2
+    assert metrics["val_probe_ah_event_forecast_lead1_night_auroc"] == 0.5
+    assert metrics["val_probe_ah_event_forecast_lead1_pooled_auroc"] == pytest.approx(4 / 9)
+    assert metrics["val_probe_ah_event_forecast_minus_copy_lead1_onset_night_auroc"] == -0.5
+    assert metrics["val_probe_stage3_forecast_minus_copy_lead1_macro_f1"] == 1
+    assert metrics["val_probe_stage3_forecast_lead1_kappa"] == 1
+    assert metrics["val_probe_stage3_forecast_lead1_recall_NREM"] == 1
+    assert metrics["val_probe_stage3_forecast_lead1_predicted_fraction_NREM"] == 0.5
+    assert metrics["val_forecast_lead1_variance_ratio"] == 1
+
+
+def test_forecast_diagnostics_center_per_night_and_ignore_padding():
+    probe = ForecastProbe(ProbeConfig("stage3", forecast=ForecastProbeConfig(2, [1], "full", 2, 2)), 0)
+    probe.reset("cpu", 1)
+    for gram, _ in probe.stats.values():
+        gram.copy_(torch.eye(2))
+    probe.fit()
+    full = torch.tensor([[[1.0], [3.0], [5.0]], [[21.0], [25.0], [-1000.0]]])
+    features = {
+        "offline_matched": torch.tensor([[1.0], [5.0], [21.0], [25.0]]),
+        "forecast_lead1": torch.tensor([[8.0], [10.0], [-10.0], [-8.0]]),
+    }
+    probe._teacher_distances(full, torch.tensor([3, 2]), torch.tensor([[1.0], [2.0]]))
+    probe._forecast_moments(features, [2, 2])
+    pred, target, cov = probe.moments[0]
+    assert pred / target == 0.25 and cov / pred == 2
+    assert probe.distances[0].tolist() == [12, 3]
+    together = probe.distances.clone()
+    probe.distances.zero_()
+    probe._teacher_distances(full[:1], torch.tensor([3]), torch.tensor([[1.0]]))
+    # The second night has no complete forecast window on its own. Its valid lag still contributes.
+    short = {"length": torch.tensor([2]), "id": ["short"]}
+    probe.update(None, None, full[1:, :2], short, 1, torch.tensor([[2.0]]), train_epoch=None)
+    assert torch.equal(probe.distances, together)
+    with pytest.raises(ValueError, match="no validation night"):
+        probe.metrics()
