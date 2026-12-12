@@ -29,9 +29,11 @@ preset or index and use a fresh output directory.
 For predictor training with a frozen sleep2world encoder, run `doctor` and
 `plan` on a [`train_predictor` recipe](../../doc/agent_contracts/task_recipe.md#sleep2world-predictor-training).
 Confirm the teacher checkpoint, train and val nights, history and prediction
-lengths, objective and probe settings. Include the fitted codebook file only
-when predicting state codes. Each authorized run uses a fresh output directory
-and one allocated GPU.
+lengths, objective and probe settings. Check the explicit `model.generation.mode`
+in the YAML summary. Use `nar` for parallel forecasts or `ar` for autoregressive
+state codes. Only `ar` requires a positive integer `model.generation.num_samples`
+for probe trajectories. Include the fitted codebook file only when predicting
+state codes. Each authorized run uses a fresh output directory and one allocated GPU.
 
 ## Expected artifacts
 `log-pretrain/<run>/checkpoints/`, copied `config.yaml`, `cli_args.yaml`, and W&B logs if enabled. Predictor training writes `metrics.csv`, enabled probe images and per-epoch checkpoints under `runtime.output_dir`. Check `success.json` for successful completion.

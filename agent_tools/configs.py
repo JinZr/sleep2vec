@@ -52,17 +52,36 @@ def _codebook_summary(path: Path, data: dict[str, JsonValue]) -> CodebookConfigS
     }
 
 
-def _predictor_summary(path: Path, data: dict[str, JsonValue], loss: JsonValue) -> PredictorConfigSummary:
+def _predictor_summary(path: Path, config: dict[str, JsonValue], data: dict[str, JsonValue]) -> PredictorConfigSummary:
     issues = []
     if not isinstance(data.get("context_tokens"), list) or type(data.get("future_tokens")) is not int:
         issues.append("Predictor training requires data.context_tokens as a list and data.future_tokens as an integer.")
+    loss = config.get("loss")
     objective = loss if isinstance(loss, dict) else {}
     if objective.get("name") not in ("smooth_l1", "codebook"):
         issues.append("Predictor loss.name must be smooth_l1 or codebook.")
+    raw_model = config.get("model")
+    model = raw_model if isinstance(raw_model, dict) else {}
+    raw_generation = model.get("generation")
+    generation = raw_generation if isinstance(raw_generation, dict) else {}
+    if generation.get("mode") not in ("nar", "ar"):
+        issues.append("Predictor model.generation.mode must be explicitly set to nar or ar.")
+    elif generation["mode"] == "ar":
+        if objective.get("name") != "codebook":
+            issues.append("model.generation.mode=ar requires loss.name=codebook.")
+        samples = generation.get("num_samples")
+        if type(samples) is not int or samples < 1:
+            issues.append("model.generation.num_samples must be a positive integer for ar.")
+    elif "num_samples" in generation:
+        issues.append("model.generation.num_samples is only valid for ar.")
+    for key in generation:
+        if key not in ("mode", "num_samples"):
+            issues.append(f"Unknown predictor key model.generation.{key}.")
     return {
         "config_path": repo_relative(path),
         "authoritative_variant": "sleep2world",
         "data_backend": None,
+        "model": model,
         "loss": objective,
         "data": data,
         "warnings": [],
@@ -107,7 +126,7 @@ def config_summary(
             return _codebook_summary(resolved, data)
         data_block = data.get("data")
         if isinstance(data_block, dict) and "context_tokens" in data_block and "future_tokens" in data_block:
-            return _predictor_summary(resolved, data_block, data.get("loss"))
+            return _predictor_summary(resolved, data, data_block)
         structural_match = looks_like_sex_age_baseline_config_data(data)
         whole_night_config = (
             isinstance(data.get("finetune"), dict) and isinstance(data_block, dict) and "input_channels" in data_block

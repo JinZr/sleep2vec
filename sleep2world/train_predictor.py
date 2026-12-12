@@ -19,7 +19,7 @@ from sleep2world.config import load_predictor_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.loaders import _seed_worker, build_teacher_datasets
 from sleep2world.losses import latent_prediction_loss, teacher_sigma
-from sleep2world.modules.predictor import LatentPredictor
+from sleep2world.modules.predictor import AutoregressivePredictor, LatentPredictor
 from sleep2world.predictor_probe import PredictorProbe
 from sleep2world.schedulers import build_warmup_cosine_scheduler
 
@@ -64,26 +64,48 @@ def sample_windows(batch, cfg, *, seed, epoch):
     return tuple(batch["length"].new_tensor(v) for v in (night, start, width))
 
 
-def predict_windows(encoder, predictor, batch, night, start, width, future_tokens, *, mixed=False):
-    with torch.no_grad():
-        # Only token-local features are shared. Full-night states never enter the predictor.
-        inputs, positions, valid = encoder.night_inputs(batch)
-        full = encoder.encode_inputs(inputs, positions, valid)
-        slots = torch.arange(int(width.max()), device=start.device)
-        mask = slots < width[:, None]
-        history = (start[:, None] - width[:, None] + slots).masked_fill(~mask, 0)
-        hidden = encoder.encode_inputs(inputs[night[:, None], history], history, mask)
-        last = hidden[torch.arange(len(night), device=start.device), width - 1]
-        future = start[:, None] + torch.arange(future_tokens, device=start.device)
-    with torch.autocast(start.device.type, dtype=torch.bfloat16, enabled=mixed):
-        prediction = predictor(hidden, history, width, future, torch.full_like(start, future_tokens))
-    return full, future, last, prediction.float()
+@torch.no_grad()
+def encode_windows(encoder, batch, night, start, width, future_tokens):
+    # Only token-local features are shared. Full-night states never enter the predictor.
+    inputs, positions, valid = encoder.night_inputs(batch)
+    full = encoder.encode_inputs(inputs, positions, valid)
+    slots = torch.arange(int(width.max()), device=start.device)
+    mask = slots < width[:, None]
+    history = (start[:, None] - width[:, None] + slots).masked_fill(~mask, 0)
+    hidden = encoder.encode_inputs(inputs[night[:, None], history], history, mask)
+    future = start[:, None] + torch.arange(future_tokens, device=start.device)
+    return full, hidden, history, future
 
 
-def predictor_loss(prediction, full, length, night, future, loss_cfg, book):
-    target = full[night[:, None], future]
+def rollout_uniforms(ids, night, start, steps, samples, seed):
+    # Fixed across epochs and independent of loader order, padding and batch boundaries.
+    draws = []
+    for row, cutoff in zip(night.tolist(), start.tolist(), strict=True):
+        salt = zlib.crc32(f"ar/{ids[row]}/{cutoff}".encode())
+        gen = torch.Generator().manual_seed((seed + salt) % 2**64)
+        draws.append(torch.rand(steps, samples, generator=gen))
+    return torch.stack(draws)
+
+
+def predict_windows(predictor, hidden, history, width, future, *, mode, codes=None, uniforms=None):
+    if mode == "nar":
+        prediction = predictor(hidden, history, width, future, torch.full_like(width, future.size(1)))
+        return prediction.float(), {}
+    if predictor.training:
+        return predictor(hidden, history, width, future, codes[:, :-1]).float(), {}
+
+    # Both probe fitting and scoring use free-running prefixes. True codes only diagnose the NLL gap.
+    marginal, greedy, sampled = predictor.generate(hidden, history, width, future, uniforms)
+    extra = dict(greedy=greedy, sampled_codes=sampled)
+    return marginal, extra
+
+
+def predictor_loss(prediction, full, length, night, future, loss_cfg, book, *, codes=None):
     if book is not None:
-        return F.cross_entropy(prediction.flatten(0, 1), book.assign(target).flatten())
+        if codes is None:
+            codes = book.assign(full[night[:, None], future])
+        return F.cross_entropy(prediction.flatten(0, 1), codes.flatten())
+    target = full[night[:, None], future]
     sigma = teacher_sigma(full, length).clamp_min(loss_cfg.sigma_floor)
     return latent_prediction_loss(
         prediction, target, sigma[night, None], torch.ones_like(future, dtype=torch.bool), loss_cfg.beta
@@ -102,46 +124,71 @@ def _loaders(args, cfg, model):
     order = torch.randperm(len(train), generator=gen).tolist()
     fit = Subset(train, order[: cfg.probe.train_nights])
     kwargs = dict(
-        batch_size=args.batch_size,
         collate_fn=partial(collate_nights, channel_names=train.channel_names),
         num_workers=args.num_workers,
         worker_init_fn=_seed_worker,
         prefetch_factor=1 if args.num_workers else None,
     )
     return (
-        DataLoader(train, shuffle=True, generator=gen, **kwargs),
-        DataLoader(fit, **kwargs),
-        DataLoader(val, **kwargs),
+        DataLoader(train, batch_size=args.encoder_batch_size, shuffle=True, generator=gen, **kwargs),
+        DataLoader(fit, batch_size=args.batch_size, **kwargs),
+        DataLoader(val, batch_size=args.batch_size, **kwargs),
     )
+
+
+def _encoded_batches(loader, epoch, args, cfg, encoder, device):
+    for batch in loader:
+        night, start, width = sample_windows(batch, cfg, seed=args.seed, epoch=epoch)
+        if not len(night):
+            continue
+        uniforms = None
+        if not epoch and cfg.model.generation.mode == "ar":
+            seed = args.seed if epoch == 0 else cfg.data.val_seed
+            uniforms = rollout_uniforms(
+                batch["id"], night, start, cfg.data.future_tokens, cfg.model.generation.num_samples, seed
+            ).to(device)
+        # Preserve the same optimizer boundaries even when a short night supplies no windows.
+        edges = torch.arange(0, len(batch["id"]), args.batch_size)
+        offsets = torch.searchsorted(night, edges).tolist() + [len(night)]
+        max_widths = [(i, j, int(width[i:j].max())) for i, j in zip(offsets, offsets[1:]) if i < j]
+        night, start, width = night.to(device), start.to(device), width.to(device)
+        batch["tokens"] = {k: v.to(device) for k, v in batch["tokens"].items()}
+        for key in ("length", "available_channel_mask"):
+            batch[key] = batch[key].to(device)
+        full, hidden, history, future = encode_windows(encoder, batch, night, start, width, cfg.data.future_tokens)
+        del batch["tokens"]
+        for i, j, size in max_widths:
+            yield batch, full, night[i:j], hidden[i:j, :size], history[i:j, :size], width[i:j], future[i:j], uniforms
 
 
 def _epoch_pass(
     loader, epoch, args, cfg, encoder, predictor, book, *, probe=None, optimizer=None, scheduler=None, run=None
 ):
     device = next(predictor.parameters()).device
+    mode = cfg.model.generation.mode
     training = optimizer is not None
     predictor.train(training)
     total, windows = 0.0, 0
-    for batch in loader:
-        night, start, width = sample_windows(batch, cfg, seed=args.seed, epoch=epoch)
-        if not len(night):
-            continue
-        night, start, width = night.to(device), start.to(device), width.to(device)
-        batch["tokens"] = {k: v.to(device) for k, v in batch["tokens"].items()}
-        for key in ("length", "available_channel_mask"):
-            batch[key] = batch[key].to(device)
+    batches = _encoded_batches(loader, epoch, args, cfg, encoder, device)
+    for batch, full, night, hidden, history, width, future, uniforms in batches:
+        codes = None
+        if mode == "ar" and epoch != 0:
+            codes = book.assign(full[night[:, None], future])
         with torch.set_grad_enabled(training):
-            full, future, last, prediction = predict_windows(
-                encoder,
-                predictor,
-                batch,
-                night,
-                start,
-                width,
-                cfg.data.future_tokens,
-                mixed=args.precision == "bf16-mixed",
-            )
-            loss = predictor_loss(prediction, full, batch["length"], night, future, cfg.loss, book)
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=args.precision == "bf16-mixed"):
+                prediction, extra = predict_windows(
+                    predictor,
+                    hidden,
+                    history,
+                    width,
+                    future,
+                    mode=mode,
+                    codes=codes if training else None,
+                    uniforms=uniforms,
+                )
+                if codes is not None and epoch is None:
+                    extra["teacher_forced"] = predictor(hidden, history, width, future, codes[:, :-1]).float()
+            loss = predictor_loss(prediction, full, batch["length"], night, future, cfg.loss, book, codes=codes)
         value = loss.item()
         if not math.isfinite(value):
             raise FloatingPointError(f"Nonfinite predictor loss in epoch {epoch}.")
@@ -161,7 +208,10 @@ def _epoch_pass(
         else:
             batch["probe_labels"] = batch["probe_labels"].to(device)
             batch["probe_events"] = {k: v.to(device) for k, v in batch["probe_events"].items()}
-            probe.update(batch, night, future, last, full[night[:, None], future], prediction, train=epoch == 0)
+            last = hidden[torch.arange(len(night), device=device), width - 1]
+            probe.update(
+                batch, night, future, last, full[night[:, None], future], prediction, train=epoch == 0, **extra
+            )
     if not windows:
         raise ValueError("No complete history and future windows for this split.")
     return total / windows, windows
@@ -174,6 +224,10 @@ def train_predictor(args, device="cuda"):
         raise FileExistsError(f"Predictor output directory is not empty: {output}")
     if args.epochs < 1 or args.lr <= 0:
         raise ValueError("--epochs and --lr must be positive.")
+    if args.encoder_batch_size is None:
+        args.encoder_batch_size = args.batch_size
+    if args.batch_size <= 0 or args.encoder_batch_size <= 0 or args.encoder_batch_size % args.batch_size:
+        raise ValueError("--encoder-batch-size must be a positive multiple of --batch-size.")
     torch.manual_seed(args.seed)
     checkpoint_hash = file_sha256(args.pretrained_backbone_path)
     book = load_book(args.codebook_path, cfg.loss, checkpoint_hash)
@@ -181,21 +235,27 @@ def train_predictor(args, device="cuda"):
     backbone = model.backbone
     if cfg.data.max_tokens > encoder.encoder.config.max_position_embeddings:
         raise ValueError("data.max_tokens exceeds the frozen encoder's position table.")
-    predictor = LatentPredictor(
+    dimensions = (
         backbone.hidden_size,
         cfg.model.predictor,
         backbone.attention_backend,
         encoder.encoder.config.max_position_embeddings,
     )
     # Initialize the same transformer and mask token for every output vocabulary.
-    if book is not None:
-        predictor.out_proj = torch.nn.Linear(cfg.model.predictor.hidden_size, len(book.centers))
+    if cfg.model.generation.mode == "ar":
+        predictor = AutoregressivePredictor(*dimensions, num_codes=len(book.centers))
+    else:
+        predictor = LatentPredictor(*dimensions)
+        if book is not None:
+            predictor.out_proj = torch.nn.Linear(cfg.model.predictor.hidden_size, len(book.centers))
     predictor.to(device)
     encoder.to(device)
     train, fit, val = _loaders(args, cfg, model)
     optimizer = torch.optim.AdamW(predictor.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = build_warmup_cosine_scheduler(
-        optimizer, total_steps=args.epochs * len(train), warmup_steps=args.warmup_steps
+        optimizer,
+        total_steps=args.epochs * math.ceil(len(train.dataset) / args.batch_size),
+        warmup_steps=args.warmup_steps,
     )
     metadata = dict(
         config=asdict(cfg),
@@ -207,6 +267,7 @@ def train_predictor(args, device="cuda"):
         lr=args.lr,
         warmup_steps=args.warmup_steps,
         batch_size=args.batch_size,
+        encoder_batch_size=args.encoder_batch_size,
         weight_decay=args.weight_decay,
         precision=args.precision,
         train_nights=len(train.dataset),
@@ -227,7 +288,12 @@ def train_predictor(args, device="cuda"):
         run.define_metric("*", step_metric="global_step")
         for epoch in range(1, args.epochs + 1):
             passes = partial(_epoch_pass, args=args, cfg=cfg, encoder=encoder, predictor=predictor, book=book)
+            if torch.device(device).type == "cuda":
+                torch.cuda.reset_peak_memory_stats()
             loss, count = passes(train, epoch, optimizer=optimizer, scheduler=scheduler, run=run)
+            if torch.device(device).type == "cuda":
+                print(f"Epoch {epoch} training peak {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB", flush=True)
+                torch.cuda.reset_peak_memory_stats()
             step = scheduler.last_epoch
             print(f"Epoch {epoch} training complete, fitting frozen probes", flush=True)
             probe = PredictorProbe(cfg, book)
@@ -235,6 +301,8 @@ def train_predictor(args, device="cuda"):
             probe.fit()
             val_loss, val_count = passes(val, None, probe=probe)
             scores, images = probe.compute(epoch)
+            if torch.device(device).type == "cuda":
+                print(f"Epoch {epoch} probe peak {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB", flush=True)
             record = dict(
                 epoch=epoch,
                 global_step=step,
@@ -284,7 +352,12 @@ def build_parser():
     parser.add_argument("--lr", type=float, required=True, help="Peak AdamW learning rate.")
     parser.add_argument("--warmup-steps", type=int, help="Linear warmup steps (default 3%% of training steps).")
     parser.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay.")
-    parser.add_argument("--batch-size", type=int, required=True, help="Nights per batch on the single device.")
+    parser.add_argument("--batch-size", type=int, required=True, help="Nights per optimizer update and probe batch.")
+    parser.add_argument(
+        "--encoder-batch-size",
+        type=int,
+        help="Training nights per frozen encoder pass. Defaults to --batch-size and must be a positive multiple of it.",
+    )
     parser.add_argument("--num-workers", type=int, default=0, help="Data loader worker count.")
     parser.add_argument(
         "--precision",

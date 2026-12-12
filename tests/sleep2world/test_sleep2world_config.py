@@ -19,6 +19,7 @@ from utils.check_configs import check_config_file
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 CODEBOOK_PATH = CONFIG_PATH.with_name("sleep2world_large_codebook.yaml")
 PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_continuous.yaml")
+AR_PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_ar_k256.yaml")
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
 FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
 INFILL_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_infill_age_ppg.yaml")
@@ -101,6 +102,7 @@ def test_codebook_requires_explicit_sampling_and_takes_model_from_checkpoint(tmp
 def test_predictor_examples_share_encoder_contexts_and_probe_settings():
     continuous = load_predictor_config(PREDICTOR_PATH)
     check_config_file(PREDICTOR_PATH)
+    assert vars(continuous.model.generation) == {"mode": "nar"}
     assert continuous.model.predictor == load_pretrain_config(CONFIG_PATH).model.predictor
     assert continuous.data.context_tokens == [60, 240]
     assert continuous.data.future_tokens == 60
@@ -118,12 +120,44 @@ def test_predictor_examples_share_encoder_contexts_and_probe_settings():
         assert vars(config.loss) == {"name": "codebook", "num_codes": k, "normalization": "l2"}
         assert all(plot.enabled for plot in vars(config.eval_visualizations).values())
 
+        ar_path = CONFIG_PATH.with_name(f"sleep2world_predictor_ar_k{k}.yaml")
+        check_config_file(ar_path)
+        ar = load_predictor_config(ar_path)
+        assert ar.model.generation.mode == "ar"
+        assert ar.model.generation.num_samples == 8
+        assert ar.model.predictor == config.model.predictor
+        assert (ar.loss, ar.data, ar.probe) == (config.loss, config.data, config.probe)
+        assert ar.eval_visualizations.probe_ar_trajectories.enabled
+        assert ar.eval_visualizations.probe_ar_error_accumulation.enabled
+        assert ar.eval_visualizations.probe_ar_dynamics.enabled
+
+
+def _check_invalid_predictor_setting(tmp_path, config, setting, value):
+    raw = yaml.safe_load(config.read_text())
+    *parents, field = setting.split(".")
+    node = raw
+    for key in parents:
+        node = node[key]
+    if value is None:
+        del node[field]
+    else:
+        node[field] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=setting):
+        load_predictor_config(path)
+
 
 @pytest.mark.parametrize(
     ("setting", "value"),
     [
         ("model.channels", []),
         ("model.predictor.num_hidden_layers", None),
+        ("model.generation", None),
+        ("model.generation.mode", None),
+        ("model.generation.mode", "automatic"),
+        ("model.generation.num_samples", 8),
+        ("model.generation", {"mode": "ar", "num_samples": 8}),
         ("data.context_tokens", [30, 12]),
         ("data.context_tokens", [0, 60]),
         ("data.future_tokens", [4, 20, 60]),
@@ -145,22 +179,28 @@ def test_predictor_examples_share_encoder_contexts_and_probe_settings():
         ("eval_visualizations.probe_forecast_timeline.enabled", None),
         ("eval_visualizations.probe_codebook_distribution.enabled", True),
         ("eval_visualizations.probe_codebook_uncertainty.enabled", True),
+        ("eval_visualizations.probe_ar_trajectories", {"enabled": False}),
     ],
 )
 def test_predictor_requires_explicit_compatible_choices(tmp_path, setting, value):
-    raw = yaml.safe_load(PREDICTOR_PATH.read_text())
-    *parents, field = setting.split(".")
-    node = raw
-    for key in parents:
-        node = node[key]
-    if value is None:
-        del node[field]
-    else:
-        node[field] = value
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match=setting):
-        load_predictor_config(path)
+    _check_invalid_predictor_setting(tmp_path, PREDICTOR_PATH, setting, value)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("model.generation.mode", None),
+        ("model.generation.num_samples", None),
+        ("model.generation.num_samples", 0),
+        ("model.generation.num_samples", True),
+        ("eval_visualizations.probe_ar_trajectories", None),
+        ("eval_visualizations.probe_ar_error_accumulation", None),
+        ("eval_visualizations.probe_ar_dynamics", None),
+        ("eval_visualizations.probe_ar_dynamics", {"enabled": "false"}),
+    ],
+)
+def test_ar_requires_explicit_sampling_and_visualizations(tmp_path, setting, value):
+    _check_invalid_predictor_setting(tmp_path, AR_PREDICTOR_PATH, setting, value)
 
 
 @pytest.mark.parametrize("field,value", [("num_codes", 1), ("normalization", None), ("beta", 1.0)])

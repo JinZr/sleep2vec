@@ -174,6 +174,7 @@ class TrainPredictorAdapter(_FrozenTeacherAdapter):
         "warmup_steps",
         "weight_decay",
         "batch_size",
+        "encoder_batch_size",
         "num_workers",
         "precision",
         "wandb_project",
@@ -208,6 +209,17 @@ class TrainPredictorAdapter(_FrozenTeacherAdapter):
         for key in ("epochs", "lr", "batch_size"):
             if runtime.get(key) in (None, "", "ASK_USER"):
                 issues.append(DecisionIssue(DecisionStatus.FAIL, f"runtime.{key}", f"runtime.{key} is required."))
+        batch = runtime.get("batch_size")
+        if "encoder_batch_size" in runtime and type(batch) is int and batch > 0:
+            size = runtime["encoder_batch_size"]
+            if type(size) is not int or size <= 0 or size % batch:
+                issues.append(
+                    DecisionIssue(
+                        DecisionStatus.FAIL,
+                        "runtime.encoder_batch_size",
+                        "runtime.encoder_batch_size must be a positive integer multiple of runtime.batch_size.",
+                    )
+                )
         return issues
 
 

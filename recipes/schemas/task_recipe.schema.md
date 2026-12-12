@@ -74,6 +74,7 @@ The closed section fields are:
   - `build_codebook` requires `config`, a non-null `pretrained_backbone_path`, and exactly one of `pretrain_preset_path`, `pretrain_data_index` or `features_dir`. The last points to a completed feature directory containing `manifest.json`.
     With the original preset or index, optional `reuse_parts_from` points to a previous features directory containing `progress.json`. It cannot accompany `features_dir`.
   - `train_predictor` requires `config`, a non-null `pretrained_backbone_path` and exactly one of `pretrain_preset_path` or `pretrain_data_index`. Supply `codebook_path` for `loss.name: codebook` and omit it for `smooth_l1`.
+    The predictor YAML requires explicit `model.generation.mode` (`nar` or `ar`). Only `ar` uses and requires `model.generation.num_samples` (positive integer) and it requires the codebook loss.
   - `preset_prepare`: `config`, `dataset_name`, `index`.
   - `finetune`: `ckpt_path`, `config`, `data_backend`, `label_name`, `pretrained_backbone_path`, `init_checkpoint_path`.
   - `infer`: `ckpt_path`, `config`, `data_backend`, `eval_split`, `inference_preset_path`, `label_name`, `override_dataset_names`, `pretrained_backbone_path`.
@@ -81,7 +82,7 @@ The closed section fields are:
   - `sleep2stat`: `config`, `split`.
 - `runtime`:
   - `build_codebook` requires `output_dir` (fresh) and `seed` (integer). Optional fields are `device`, `devices` (positive integer count, default 1), `batch_size` and `num_workers`. A fit from `features_dir` requires a device count of 1.
-  - `train_predictor` requires `output_dir` (fresh), `seed` (integer), `epochs`, `lr` and `batch_size`. Optional fields are `warmup_steps`, `weight_decay`, `num_workers`, `precision` (`32-true` or `bf16-mixed`), `wandb_project` and `wandb_mode` (`online`, `offline` or `disabled`). Each run uses one GPU.
+  - `train_predictor` requires `output_dir` (fresh), `seed` (integer), `epochs`, `lr` and `batch_size`. Optional fields are `encoder_batch_size` (positive integer multiple of `batch_size` for frozen training encodes), `warmup_steps`, `weight_decay`, `num_workers`, `precision` (`32-true` or `bf16-mixed`), `wandb_project` and `wandb_mode` (`online`, `offline` or `disabled`). Each run uses one GPU.
   - `finetune`: `accumulate_grad_batches`, `batch_size`, `check_val_every_n_epoch`, `ckpt_every_n_epochs`, `device`, `devices`, `epochs`, `gradient_clip_val`, `lr`, `lr_scheduler`, `lr_decay_floor`, `lr_decay_shape`, `lr_decay_ratio`, `lr_plateau_factor`, `lr_plateau_patience`, `num_workers`, `patience`, `precision`, `warmup_steps`, `wandb_mode`, `weight_decay`.
   - `infer`: `accelerator`, `avg_ckpt_dir`, `avg_ckpts`, `batch_size`, `device`, `devices`, `lr`, `num_workers`, `precision`, `results_root`, `seed`, `wandb_mode`, `weight_decay`. Sleep2world also accepts the optional boolean `offline_head`.
   - `hparam_tune`: the union of finetune and inference runtime fields, excluding the standalone sleep2world inference option `offline_head`.

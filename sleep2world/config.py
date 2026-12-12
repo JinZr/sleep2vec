@@ -497,8 +497,22 @@ def load_codebook_config(path: str | Path) -> CodebookConfigBundle:
 
 
 @dataclass
+class PredictorGenerationConfig:
+    mode: str
+
+
+@dataclass
+class ARPredictorGenerationConfig(PredictorGenerationConfig):
+    num_samples: int
+
+    def __post_init__(self):
+        _positive_int(self.num_samples, "model.generation.num_samples")
+
+
+@dataclass
 class PredictorModelConfig:
     predictor: PredictorConfig
+    generation: PredictorGenerationConfig
 
 
 @dataclass
@@ -568,6 +582,13 @@ class PredictorVisualizationsConfig:
 
 
 @dataclass
+class ARPredictorVisualizationsConfig(PredictorVisualizationsConfig):
+    probe_ar_trajectories: EvalVisualizationPlotConfig
+    probe_ar_error_accumulation: EvalVisualizationPlotConfig
+    probe_ar_dynamics: EvalVisualizationPlotConfig
+
+
+@dataclass
 class PredictorConfigBundle:
     model: PredictorModelConfig
     data: PredictorDataConfig
@@ -580,8 +601,14 @@ def load_predictor_config(path: str | Path) -> PredictorConfigBundle:
     root = _keys(
         yaml.safe_load(Path(path).read_text()), "config", ("model", "data", "loss", "probe", "eval_visualizations")
     )
-    model = _keys(root["model"], "model", ("predictor",))
+    model = _keys(root["model"], "model", ("predictor", "generation"))
     predictor = _construct(PredictorConfig, model["predictor"], "model.predictor")
+    raw_generation = model["generation"]
+    mode = raw_generation.get("mode") if isinstance(raw_generation, dict) else None
+    if mode not in ("nar", "ar"):
+        raise ValueError("model.generation.mode must be nar or ar.")
+    generation_type = ARPredictorGenerationConfig if mode == "ar" else PredictorGenerationConfig
+    generation = _construct(generation_type, raw_generation, "model.generation")
     data = _construct(PredictorDataConfig, root["data"], "data")
     raw = root["loss"]
     if not isinstance(raw, dict) or "name" not in raw:
@@ -592,6 +619,8 @@ def load_predictor_config(path: str | Path) -> PredictorConfigBundle:
         loss = _construct(CodebookLossConfig, raw, "loss")
     else:
         raise ValueError("loss.name must be smooth_l1 or codebook.")
+    if mode == "ar" and loss.name != "codebook":
+        raise ValueError("model.generation.mode=ar requires loss.name=codebook.")
 
     probe = _construct(PredictorProbeConfig, root["probe"], "probe")
     probe.forecast = _construct(ForecastProbeConfig, root["probe"]["forecast"], "probe.forecast")
@@ -602,7 +631,8 @@ def load_predictor_config(path: str | Path) -> PredictorConfigBundle:
     if max(probe.forecast.lead_tokens) > data.future_tokens:
         raise ValueError("probe.forecast.lead_tokens must not exceed data.future_tokens.")
 
-    plots = _construct(PredictorVisualizationsConfig, root["eval_visualizations"], "eval_visualizations")
+    plot_type = ARPredictorVisualizationsConfig if mode == "ar" else PredictorVisualizationsConfig
+    plots = _construct(plot_type, root["eval_visualizations"], "eval_visualizations")
     for name, options in vars(plots).items():
         key = f"eval_visualizations.{name}"
         enabled = _keys(options, key, ("enabled",))["enabled"]
@@ -611,7 +641,7 @@ def load_predictor_config(path: str | Path) -> PredictorConfigBundle:
         if enabled and name.startswith("probe_codebook_") and loss.name != "codebook":
             raise ValueError(f"{key}.enabled requires loss.name=codebook.")
         setattr(plots, name, EvalVisualizationPlotConfig(enabled))
-    return PredictorConfigBundle(PredictorModelConfig(predictor), data, loss, probe, plots)
+    return PredictorConfigBundle(PredictorModelConfig(predictor, generation), data, loss, probe, plots)
 
 
 @dataclass

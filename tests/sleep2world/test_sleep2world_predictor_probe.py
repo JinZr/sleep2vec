@@ -8,12 +8,14 @@ import torch.nn.functional as F
 
 from sleep2world.codebook import Codebook
 from sleep2world.config import load_predictor_config
-from sleep2world.predictor_probe import PredictorProbe, _night_ranking
+from sleep2world.predictor_probe import PredictorProbe, _dynamics, _night_ranking
 
 
-def _probe(codes=False, plots=False):
+def _probe(codes=False, plots=False, ar=False):
     root = Path(__file__).resolve().parents[2] / "configs/sleep2world"
     name = "k256" if codes else "continuous"
+    if ar:
+        name = "ar_k256"
     cfg = load_predictor_config(root / f"sleep2world_predictor_{name}.yaml")
     cfg.data.future_tokens = 5
     cfg.probe.forecast.lead_tokens = [1, 3, 5]
@@ -123,3 +125,79 @@ def test_codebook_probe_uses_full_distribution_and_prior_predictions_and_generat
         flag.enabled = False
     same_scores, hidden = probe.compute(2)
     assert scores == same_scores and not hidden
+
+
+def test_ar_dynamics_never_bridge_unscored_tokens_or_paths():
+    paths = np.array([[0, 0, -1, 1, 1], [0, 1, 1, 1, 2]])
+    result = _dynamics(paths, 3)
+    assert result["runs"].tolist() == [2, 2, 1, 3, 1]
+    assert result["switches"].tolist() == [2]
+    assert result["switch_rate"] == pytest.approx(2 / 6)
+    assert result["agreement"] == pytest.approx([4 / 6, 1 / 3, 0, 0])
+    np.testing.assert_allclose(result["transitions"], [[0.5, 0.5, 0], [0, 0.75, 0.25], [np.nan] * 3])
+
+
+def test_ar_probe_decodes_sampled_and_greedy_paths_and_keeps_teacher_forcing_separate():
+    data = _windows()
+    probe = _probe(codes=True, ar=True, plots=True)
+    labels = data[-1].argmax(-1)
+    forecast = (data[-1] * 3).log_softmax(-1)
+    greedy = torch.zeros_like(forecast).log_softmax(-1)
+    codes = torch.zeros((len(labels), 8, 5), dtype=torch.long)
+    codes[:, 4:] = 1
+    probe.update(*data, forecast, train=True, greedy=greedy)
+    probe.fit()
+    # A wrong-code teacher-forced prediction must affect only conditional NLL and its gap.
+    forced = data[-1].roll(1, dims=-1) * 7
+    probe.update(*data, forecast, train=False, greedy=greedy, sampled_codes=codes, teacher_forced=forced)
+    scores, images = probe.compute(3)
+    assert scores["val_probe_stage5_forecast_macro_f1"] == 1
+    assert scores["val_probe_stage5_greedy_macro_f1"] < 0.2
+    assert scores["val_probe_arousal_coarse_greedy_night_auroc"] == 0.5
+    assert scores["val_codebook_nll"] == pytest.approx(-forecast[0, 0, 0].item())
+    assert scores["val_codebook_greedy_nll"] == pytest.approx(np.log(20))
+    assert scores["val_codebook_lead3_teacher_forced_nll"] == pytest.approx(
+        F.cross_entropy(forced[:, 2], labels[:, 2]).item()
+    )
+    assert scores["val_codebook_nll_gap"] == pytest.approx(
+        scores["val_codebook_nll"] - scores["val_codebook_teacher_forced_nll"]
+    )
+    assert scores["val_ar_teacher_stage_switch_rate"] == scores["val_ar_annotated_stage_switch_rate"] == 1
+    assert scores["val_ar_sampled_stage_switch_rate"] == scores["val_ar_greedy_stage_switch_rate"] == 0
+    assert scores["val_ar_sample_stage_disagreement"] == pytest.approx(4 / 7)
+    assert {k for k in images if k.startswith("val_probe_ar_")} == {
+        "val_probe_ar_trajectories",
+        "val_probe_ar_error_accumulation",
+        "val_probe_ar_dynamics",
+    }
+    assert len(images) == 8 and all(i.std() > 1 for i in images.values())
+    for flag in vars(probe.cfg.eval_visualizations).values():
+        flag.enabled = False
+    other, hidden = probe.compute(3)
+    assert scores == other and not hidden
+
+
+def test_ar_code_stage_mapping_uses_only_scored_training_tokens():
+    batch, night, future, last, offline = _windows()
+    probe = _probe(codes=True, ar=True)
+    forecast = offline.log_softmax(-1)
+    stages = batch["probe_labels"]
+    stages[stages == 0] = -1
+    stages[stages == 3] = 4
+    probe.update(batch, night, future, last, offline, forecast, train=True, greedy=forecast)
+    probe.fit()
+    stages[night[:, None], future] = offline.argmax(-1)
+    codes = offline.argmax(-1)[:, None].expand(-1, 8, -1)
+    probe.update(
+        batch,
+        night,
+        future,
+        last,
+        offline,
+        forecast,
+        train=False,
+        greedy=forecast,
+        sampled_codes=codes,
+        teacher_forced=offline,
+    )
+    assert probe.records[0]["paths"][0].tolist() == [[-1, 1, 2, 4, 4]] * 10

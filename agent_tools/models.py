@@ -317,6 +317,7 @@ class CodebookConfigSummary(ConfigDiagnostics):
 
 
 class PredictorConfigSummary(ConfigDiagnostics):
+    model: dict[str, JsonValue]
     loss: dict[str, JsonValue]
     data: dict[str, JsonValue]
 

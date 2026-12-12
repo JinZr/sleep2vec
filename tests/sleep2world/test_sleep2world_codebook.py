@@ -405,13 +405,16 @@ def test_reuse_verified_parts_after_interruption(args, monkeypatch):
     assert not (args.output_dir / "success.json").exists()
 
 
-@pytest.mark.parametrize("discrete", [False, True])
-def test_frozen_predictor_run_saves_reloadable_weights_and_logs_matched_probes(args, monkeypatch, discrete):
+@pytest.mark.parametrize("variant", ["continuous", "k256", "ar_k256"])
+def test_frozen_predictor_run_saves_reloadable_weights_and_logs_matched_probes(args, monkeypatch, variant):
     from sleep2world import train_predictor
-    from sleep2world.modules.predictor import LatentPredictor
+    from sleep2world.modules.predictor import AutoregressivePredictor, LatentPredictor
+
+    ar = variant == "ar_k256"
+    discrete = variant != "continuous"
 
     root = Path(__file__).resolve().parents[2] / "configs/sleep2world"
-    cfg = yaml.safe_load((root / f"sleep2world_predictor_{'k256' if discrete else 'continuous'}.yaml").read_text())
+    cfg = yaml.safe_load((root / f"sleep2world_predictor_{variant}.yaml").read_text())
     cfg["model"]["predictor"].update(hidden_size=8, num_attention_heads=2, num_hidden_layers=1, intermediate_size=16)
     cfg["data"].update(max_tokens=16, context_tokens=[2, 4], future_tokens=2)
     cfg["probe"]["forecast"].update(context_tokens=2, lead_tokens=[1, 2])
@@ -426,6 +429,7 @@ def test_frozen_predictor_run_saves_reloadable_weights_and_logs_matched_probes(a
     args.config.write_text(yaml.safe_dump(cfg))
     vars(args).update(
         epochs=1,
+        encoder_batch_size=4 if ar else None,
         lr=0.001,
         warmup_steps=0,
         weight_decay=0.01,
@@ -441,9 +445,13 @@ def test_frozen_predictor_run_saves_reloadable_weights_and_logs_matched_probes(a
     assert result["encoder_checkpoint_sha256"] == teacher_hash
     ckpt = torch.load(args.output_dir / "checkpoints/epoch=01-step=2.ckpt", weights_only=True)
     model = train_predictor.load_predictor_config(args.config).model
-    predictor = LatentPredictor(8, model.predictor, "eager", 16)
-    if discrete:
-        predictor.out_proj = torch.nn.Linear(8, 3)
+    if ar:
+        predictor = AutoregressivePredictor(8, model.predictor, "eager", 16, 3)
+    else:
+        predictor = LatentPredictor(8, model.predictor, "eager", 16)
+        if discrete:
+            predictor.out_proj = torch.nn.Linear(8, 3)
+    assert ckpt["config"]["model"]["generation"] == cfg["model"]["generation"]
     predictor.load_state_dict(ckpt["predictor"], strict=True)
     row = pd.read_csv(args.output_dir / "metrics.csv").iloc[0]
     assert row.val_windows == 7 and np.isfinite(row.val_loss)
@@ -451,6 +459,11 @@ def test_frozen_predictor_run_saves_reloadable_weights_and_logs_matched_probes(a
     metrics = wb.init.return_value.__enter__.return_value.log.call_args.args[0]
     assert metrics["val_loss"] == pytest.approx(row.val_loss)
     assert metrics["val_probe_stage5_forecast_macro_f1"] == pytest.approx(row.val_probe_stage5_forecast_macro_f1)
-    assert len(list(args.output_dir.glob("*.png"))) == wb.Image.call_count == (5 if discrete else 3)
+    assert len(list(args.output_dir.glob("*.png"))) == wb.Image.call_count == (8 if ar else 5 if discrete else 3)
+    if ar:
+        assert row.val_loss == pytest.approx(row.val_codebook_nll)
+        assert row.val_codebook_lead1_nll == pytest.approx(row.val_codebook_lead1_teacher_forced_nll)
+        assert row.val_codebook_nll != pytest.approx(row.val_codebook_teacher_forced_nll)
+        assert "val_probe_stage5_greedy_macro_f1" in metrics
     with pytest.raises(FileExistsError):
         train_predictor.train_predictor(args, device="cpu")

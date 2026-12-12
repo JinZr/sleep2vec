@@ -72,12 +72,20 @@ def _predictor_recipe(codebook, objective, tmp_path):
         ("pretrain_data_index", False, "continuous"),
         ("pretrain_preset_path", False, "k256"),
         ("pretrain_preset_path", False, "k1024"),
+        ("pretrain_preset_path", False, "ar_k256"),
+        ("pretrain_preset_path", False, "ar_k1024"),
     ],
 )
 def test_doctor_and_plan_freeze_teacher_inputs_and_command(tmp_path, codebook, source, reuse_parts, objective):
+    inputs = codebook["inputs"]
     if objective:
         _predictor_recipe(codebook, objective, tmp_path)
-    inputs = codebook["inputs"]
+        summary = run_cli("config-summary", "--config", inputs["config"], "--json")
+        assert summary.returncode == 0, summary.stdout + summary.stderr
+        generation = {"mode": "ar", "num_samples": 8} if objective.startswith("ar_") else {"mode": "nar"}
+        assert json.loads(summary.stdout)["model"]["generation"] == generation
+        if objective in ("k256", "ar_k256"):
+            codebook["runtime"]["encoder_batch_size"] = 32
     source_file = Path(inputs.pop("pretrain_preset_path"))
     if source == "pretrain_data_index":
         source_file = tmp_path / "index.csv"
@@ -119,6 +127,50 @@ def test_doctor_and_plan_freeze_teacher_inputs_and_command(tmp_path, codebook, s
         f"inputs.{key}": (str(path), hashlib.sha256(path.read_bytes()).hexdigest()) for key, path in frozen.items()
     }
     assert not Path(codebook["runtime"]["output_dir"]).exists()
+
+
+def _assert_predictor_blocked(tmp_path, payload, field):
+    recipe = write_yaml(tmp_path / "recipe.yaml", payload)
+    plan_dir = tmp_path / "plan"
+    for command in [("doctor",), ("plan", "--output-dir", str(plan_dir))]:
+        result = run_cli(*command, "--recipe", str(recipe))
+        assert result.returncode != 0
+        assert field in result.stdout, result.stdout + result.stderr
+    assert not (plan_dir / "run.sh").exists()
+    assert not (plan_dir / "plan.json").exists()
+
+
+@pytest.mark.parametrize("size", [0, -8, 12, 8.0, True])
+def test_predictor_rejects_invalid_frozen_encoder_batch(tmp_path, codebook, size):
+    _predictor_recipe(codebook, "ar_k256", tmp_path)
+    codebook["runtime"]["encoder_batch_size"] = size
+    _assert_predictor_blocked(tmp_path, codebook, "runtime.encoder_batch_size")
+
+
+@pytest.mark.parametrize(
+    ("objective", "generation", "field"),
+    [
+        ("continuous", None, "model.generation.mode"),
+        ("k256", {}, "model.generation.mode"),
+        ("k256", {"mode": "auto"}, "model.generation.mode"),
+        ("k256", {"mode": "nar", "num_samples": 8}, "model.generation.num_samples"),
+        ("k256", {"mode": "ar"}, "model.generation.num_samples"),
+        ("k256", {"mode": "ar", "num_samples": 0}, "model.generation.num_samples"),
+        ("k256", {"mode": "ar", "num_samples": True}, "model.generation.num_samples"),
+        ("continuous", {"mode": "ar", "num_samples": 8}, "loss.name=codebook"),
+        ("k256", {"mode": "ar", "num_samples": 8, "samples": 2}, "model.generation.samples"),
+    ],
+)
+def test_predictor_consultation_requires_explicit_generation(tmp_path, codebook, objective, generation, field):
+    _predictor_recipe(codebook, objective, tmp_path)
+    config = yaml.safe_load(Path(codebook["inputs"]["config"]).read_text())
+    if generation is None:
+        config["model"].pop("generation")
+    else:
+        config["model"]["generation"] = generation
+    path = write_yaml(tmp_path / "bad_generation.yaml", config)
+    codebook["inputs"]["config"] = codebook["decisions"]["config"]["value"] = str(path)
+    _assert_predictor_blocked(tmp_path, codebook, field)
 
 
 @pytest.mark.parametrize(
@@ -242,10 +294,4 @@ def test_predictor_plan_fails_before_publication(tmp_path, codebook, invalid, fi
     else:
         codebook["runtime"].pop(invalid.removeprefix("missing_"))
 
-    recipe = write_yaml(tmp_path / "recipe.yaml", codebook)
-    plan_dir = tmp_path / "plan"
-    result = run_cli("plan", "--recipe", str(recipe), "--output-dir", str(plan_dir))
-    assert result.returncode != 0
-    assert field in result.stdout, result.stdout + result.stderr
-    assert not (plan_dir / "run.sh").exists()
-    assert not (plan_dir / "plan.json").exists()
+    _assert_predictor_blocked(tmp_path, codebook, field)

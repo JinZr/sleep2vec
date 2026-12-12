@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from .configuration import RoFormerConfig
-from .modeling_roformer import RoFormerEmbeddings, RoFormerEncoder
+from .modeling_roformer import LayerKVCache, RoFormerEmbeddings, RoFormerEncoder
 
 
 class RoFormerEncoderModel(nn.Module):
@@ -69,6 +69,7 @@ class RoFormerEncoderModel(nn.Module):
         input_ids: torch.LongTensor | None = None,
         token_type_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
+        kv_cache: list[LayerKVCache] | None = None,
     ):
         # PEFT forwards None explicitly; keep the default structured output.
         if return_dict is None:
@@ -100,4 +101,5 @@ class RoFormerEncoderModel(nn.Module):
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
             position_ids=position_ids,
+            kv_cache=kv_cache,
         )

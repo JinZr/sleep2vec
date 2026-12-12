@@ -6,8 +6,20 @@ from scipy.special import softmax
 from sleep2world.visualization import theme
 from sleep2world.visualization.events import _TEAL, _TITLES, _rgb
 
-_COLORS = {"offline": theme._PRIMARY_DARK, "copy": "#878B9F", "forecast": _TEAL, "expected_center": "#C47318"}
-_NAMES = {"offline": "Offline", "copy": "Copy", "forecast": "Forecast", "expected_center": "Expected center"}
+_COLORS = {
+    "offline": theme._PRIMARY_DARK,
+    "copy": "#878B9F",
+    "forecast": _TEAL,
+    "expected_center": "#C47318",
+    "greedy": "#9752AF",
+}
+_NAMES = {
+    "offline": "Offline",
+    "copy": "Copy",
+    "forecast": "Forecast",
+    "expected_center": "Expected center",
+    "greedy": "Greedy path",
+}
 _TRUE = "#D85957"
 
 
@@ -191,6 +203,106 @@ def _uncertainty(title, curves, minutes):
     return _rgb(fig)
 
 
+def _ar_trajectories(title, probe, examples):
+    fig, axes = _figure(title + "   ·   Sampled future trajectories", len(examples), 1, grid=False)
+    colors = ["#f2a600", "#00b894", theme._PRIMARY_DARK, "#008a17", "#ec4647"]
+    cmap = mpl.colors.ListedColormap(colors).with_extremes(under=theme._ROUTING_MASK)
+    for i, (ax, e) in enumerate(zip(axes.flat, examples, strict=True)):
+        stages = np.vstack((e[probe.stage], e["paths"]))
+        labels = ["Annotated", "Teacher code", "Greedy"] + [f"Sample {j + 1}" for j in range(len(stages) - 3)]
+        ax.imshow(
+            stages,
+            cmap=cmap,
+            interpolation="nearest",
+            aspect="auto",
+            extent=(0, stages.shape[1] / 2, len(stages) - 0.5, -0.5),
+            vmin=-0.5,
+            vmax=len(colors) - 0.5,
+        )
+        ax.hlines(np.arange(0.5, len(stages) - 1), 0, stages.shape[1] / 2, lw=0.7, color="white")
+        ax.set_yticks(range(len(stages)), labels, fontsize=8)
+        ax.set_title(f"Window {i + 1}", fontsize=10)
+    handles = [mpl.patches.Patch(color=color, label=name) for color, name in zip(colors, probe.names, strict=True)]
+    handles.append(mpl.patches.Patch(color=theme._ROUTING_MASK, label="Unknown"))
+    fig.legend(handles=handles, loc="outside lower center", ncols=len(handles), fontsize=10)
+    axes[-1, 0].set_xlabel(
+        "Minutes from cutoff   ·   Code colors use the most frequent training stage per code", fontsize=10
+    )
+    return _rgb(fig)
+
+
+def _ar_errors(title, curves, minutes):
+    fig, axes = _figure(title + "   ·   State code forecasting", 1, 2)
+    loss, gap = axes[0]
+    for key, name, color in (
+        ("nll", "Sampled marginal", _TEAL),
+        ("greedy_nll", "Greedy path", _COLORS["greedy"]),
+        ("teacher_forced_nll", "Teacher forced", theme._PRIMARY_DARK),
+    ):
+        loss.plot(minutes, curves[key], label=name, color=color, lw=1.8)
+    loss.set_title("Negative log likelihood (nats)", fontsize=11)
+    handles, names = loss.get_legend_handles_labels()
+    fig.legend(handles, names, loc="outside lower center", ncols=3, fontsize=10)
+    gap.plot(minutes, curves["nll_gap"], lw=1.8, color=_TEAL)
+    gap.axhline(0, color=theme._ROUTING_MASK, lw=1, ls="--")
+    gap.set_title("Marginal minus teacher-forced NLL (nats)", fontsize=11)
+    loss.set_xlabel("Minutes from cutoff", fontsize=10)
+    gap.set_xlabel("Minutes from cutoff   ·   Teacher forcing uses true prior codes", fontsize=9)
+    return _rgb(fig)
+
+
+def _ar_dynamics(title, probe, curves, minutes):
+    fig, axes = _figure(title + "   ·   Stage dynamics", 2, 4, grid=False)
+    duration, switches, agreement, diversity = axes[1]
+    methods = (
+        ("annotated", "Annotated", _TRUE),
+        ("teacher", "Teacher code", theme._PRIMARY_DARK),
+        ("greedy", "Greedy", _COLORS["greedy"]),
+        ("sampled", "Sampled", _TEAL),
+    )
+    for i, (key, label, color) in enumerate(methods):
+        stats = curves["dynamics", key]
+        ax = axes[0, i]
+        im = ax.imshow(
+            stats["transitions"],
+            cmap=theme._OPENAI_BLUE_CMAP.with_extremes(bad=theme._ROUTING_MASK),
+            vmin=0,
+            vmax=1,
+            interpolation="nearest",
+        )
+        ax.set_title(label, color=color, fontsize=11)
+        ax.set_yticks(range(len(probe.names)), probe.names)
+        ax.set_xticks(range(len(probe.names)), probe.names)
+        if not i:
+            ax.set_ylabel("From stage", fontsize=10)
+        ax.set_xlabel("Next stage", fontsize=10)
+        for panel, x, data, start in (
+            (duration, minutes, stats["runs"], 1),
+            (switches, np.arange(len(minutes)), stats["switches"], 0),
+        ):
+            if len(data):
+                counts = np.bincount(data, minlength=len(x) + start)[start:]
+                panel.step(x, counts[::-1].cumsum()[::-1] / len(data), where="pre", lw=1.5, color=color)
+        agreement.plot(minutes[:-1], stats["agreement"], color=color, label=label, lw=1.5)
+    fig.colorbar(im, ax=axes[0], shrink=0.8, format=mpl.ticker.PercentFormatter(1))
+    diversity.plot(minutes, curves["sample_disagreement"], color=_TEAL, lw=1.5)
+    for panel, heading, xlabel in (
+        (duration, "Run length ≥ x", "Minutes in window"),
+        (switches, "Switches ≥ x", "Count per complete window"),
+        (agreement, "Same stage at lag", "Lag (min)"),
+        (diversity, "Sample pairs disagree", "Minutes from cutoff"),
+    ):
+        panel.set_title(heading, fontsize=10)
+        panel.set_xlabel(xlabel, fontsize=9)
+        panel.set_ylim(0, 1.02)
+        panel.yaxis.set_major_formatter(mpl.ticker.PercentFormatter(1))
+    fig.supxlabel(
+        "Colors match the panel titles above   ·   Stage proxy uses training modes per code   ·   Gaps split runs",
+        fontsize=9,
+    )
+    return _rgb(fig)
+
+
 def render_predictor(epoch, probe, curves):
     flags = probe.cfg.eval_visualizations
     title = f"Epoch {epoch}   ·   {probe.cfg.probe.forecast.context_tokens/2:g} min history"
@@ -209,4 +321,11 @@ def render_predictor(epoch, probe, curves):
             images["val_probe_codebook_distribution"] = _distribution(title, examples)
         if flags.probe_codebook_uncertainty.enabled:
             images["val_probe_codebook_uncertainty"] = _uncertainty(title, curves, minutes)
+        if probe.ar:
+            if flags.probe_ar_trajectories.enabled:
+                images["val_probe_ar_trajectories"] = _ar_trajectories(title, probe, examples)
+            if flags.probe_ar_error_accumulation.enabled:
+                images["val_probe_ar_error_accumulation"] = _ar_errors(title, curves, minutes)
+            if flags.probe_ar_dynamics.enabled:
+                images["val_probe_ar_dynamics"] = _ar_dynamics(title, probe, curves, minutes)
     return images

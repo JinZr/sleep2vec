@@ -140,15 +140,33 @@ Targets are sampled without replacement before reading labels. All leads share t
 
 ## Train a predictor with a frozen encoder
 
-Use `sleep2world.train_predictor` with the [continuous](../configs/sleep2world/sleep2world_predictor_continuous.yaml), [256-code](../configs/sleep2world/sleep2world_predictor_k256.yaml) or [1,024-code](../configs/sleep2world/sleep2world_predictor_k1024.yaml) YAML. The `train_predictor` recipe accepts a whole-night preset or index, the original EMA checkpoint, a fresh output directory, seed, epochs, learning rate and batch size. The discrete runs also require the matching frozen `codebook.pt`. The encoder and codebook stay fixed. Only a newly initialized predictor receives gradients.
+Use `sleep2world.train_predictor` with a whole-night preset or index, the original EMA checkpoint, a fresh output directory, a seed, epochs, learning rate and batch size. The encoder and codebook stay fixed. Only a newly initialized predictor receives gradients. The `train_predictor` recipe accepts the same inputs.
 
-Each training night supplies four windows using all available channels. The encoder attends freely inside the sampled 30–120 minutes of history. A separate full-night pass supplies the next 60 teacher targets. The continuous loss scales residuals by each night's per-feature standard deviation. The discrete loss uses cross-entropy against the nearest fitted center after L2 normalization. Compare downstream probe scores across objectives since the raw losses have different units.
+Every standalone predictor YAML must set `model.generation.mode`. The pretraining predictor is unaffected.
 
-After every epoch, the probes fit independent ridge readouts on fixed training windows, one per task and representation shared across leads. They compare forecasts, the last history state repeated, and offline teacher states on identical validation windows. Discrete forecasts use the entire probability vector, with the expected center as an additional readout. The supplied configs use 120 minutes of history, up to four starts per sampled training night and 32 per validation night. Windows may overlap. Metrics count window and lead pairs, with separate scores at 2, 10 and 30 minutes from each cutoff.
+| Mode | Target | Example configurations |
+| --- | --- | --- |
+| `nar` | Parallel prediction of continuous teacher embeddings with per-night, per-feature sigma scaling | [Smooth L1](../configs/sleep2world/sleep2world_predictor_continuous.yaml) |
+| `nar` | Parallel code classification | [K256](../configs/sleep2world/sleep2world_predictor_k256.yaml), [K1024](../configs/sleep2world/sleep2world_predictor_k1024.yaml) |
+| `ar` | Autoregressive code classification with a required `model.generation.num_samples` | [AR K256](../configs/sleep2world/sleep2world_predictor_ar_k256.yaml), [AR K1024](../configs/sleep2world/sleep2world_predictor_ar_k1024.yaml) |
+
+Each training night supplies four windows using all available channels. The frozen encoder attends freely inside the sampled 30–120 minutes of history. A separate full-night pass supplies the next 60 teacher targets. Both code classifiers require the matching `codebook.pt` and use cross-entropy against the nearest fitted center after the configured normalization. Compare downstream probe scores across objectives since the raw losses have different units.
+
+`--batch-size` counts nights per optimizer update and per probe batch. To process more nights together during frozen encoding, set `--encoder-batch-size` to a multiple of that value. It defaults to the update size. For example, 32 and 8 encode 32 training nights together, then update the predictor on four successive groups of eight. Sampling and the learning rate schedule use the same nights and update boundaries.
+
+### Autoregressive generation
+
+Training shifts the true target codes right by one position and places a learned start token first. Each future query sees all valid history and only earlier codes. History queries see no codes. Probe fitting and scoring both generate from history alone. A per-layer key and value cache shares the initial history computation across paths. The main forecast averages conditional probabilities over sampled prefixes (eight in the supplied configs). The greedy path feeds back the most likely code and has its own readout. Random draws use the existing split seed, night and cutoff.
+
+AR training loss uses teacher forcing. Validation loss and `val_codebook_nll` score the sampled marginal probabilities. `val_codebook_teacher_forced_nll` conditions on true preceding teacher codes that may themselves encode future context. Its difference from the marginal score is diagnostic and includes the value of that extra information. It cannot isolate error accumulation.
+
+### Online probes
+
+After each epoch, independent ridge readouts fit fixed training windows, one per task and representation shared across leads. They compare forecasts, the last history state repeated, and offline teacher states on identical validation windows. Discrete forecasts use the entire probability vector, with the expected center as an additional readout. The supplied configs use 120 minutes of history, up to four starts per sampled training night and 32 per validation night. Windows may overlap. Metrics count window and lead pairs, with separate scores at 2, 10 and 30 minutes from each cutoff.
 
 Stage5 uses scored tokens. Each event target is positive if any second is positive and is excluded if any second is unscored. AUROC and average precision are averaged over nights with both classes. Onset analyses require five fully scored event-free minutes before the cutoff. These readouts are diagnostic and do not select checkpoints.
 
-Each epoch saves predictor weights with the encoder and codebook hashes, a metrics row and the enabled PNGs. W&B receives the same scores, lead curves, staging and event timelines, plus code distributions and uncertainty plots for discrete runs. A completed run writes `success.json`.
+Each epoch saves predictor weights with the encoder and codebook hashes, a metrics row and the enabled PNGs. W&B receives the same scores, lead curves, staging and event timelines, plus code distributions and uncertainty plots for discrete runs. The three AR plots show sampled trajectories, NLL by lead, and stage dynamics. Their stage proxy assigns the most common scored training stage to each teacher code, leaving unseen codes unknown. This proxy is distinct from the linear staging probe. A completed run writes `success.json`.
 
 ## Build a frozen teacher codebook
 

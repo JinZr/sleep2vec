@@ -1,5 +1,5 @@
 # Purpose:
-#   Train a new predictor to forecast the frozen EMA teacher's state codes.
+#   Train a non-autoregressive predictor to forecast the frozen EMA teacher's state codes.
 # Run with:
 #   Supply this file to sleep2world.train_predictor with --config, --pretrained-backbone-path, --output-dir,
 #   --seed, --batch-size, --epochs, --lr and one of --pretrain-preset-path or --pretrain-data-index.
@@ -12,6 +12,8 @@
 # Resulting checkpoint:
 #   The trained predictor uses the original frozen EMA encoder and this fixed codebook.
 model:
+  generation:
+    mode: nar
   predictor:
     hidden_size: 384
     num_hidden_layers: 4

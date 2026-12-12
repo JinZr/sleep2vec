@@ -96,6 +96,34 @@ class RoFormerEmbeddings(nn.Module):
         return self.dropout(embeddings)
 
 
+class LayerKVCache:
+    """Rotated keys and values for a single generation call, one cache per layer."""
+
+    def __init__(self, capacity: int, paths: int):
+        self.capacity = capacity
+        self.paths = paths
+        self.length = 0
+
+    def _expand_prefix(self, x):
+        batch, heads, length, dim = x.shape
+        storage = x.new_empty(batch, self.paths, heads, self.capacity, dim)
+        storage[:, :, :, :length].copy_(x[:, None])
+        return storage.flatten(0, 1)
+
+    def append(self, key, value):
+        if self.length == 0:
+            # Evaluate the shared prefix once before branching into independent trajectories.
+            self.key = self._expand_prefix(key)
+            self.value = self._expand_prefix(value)
+            self.length = key.size(2)
+            return key, value
+        end = self.length + key.size(2)
+        self.key[:, :, self.length : end] = key
+        self.value[:, :, self.length : end] = value
+        self.length = end
+        return self.key[:, :, :end], self.value[:, :, :end]
+
+
 class RoFormerSelfAttention(nn.Module):
     """Multi-head self-attention with rotary position embedding."""
 
@@ -118,6 +146,7 @@ class RoFormerSelfAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         rotary_components: tuple[torch.Tensor, torch.Tensor] | None = None,
         output_attentions: bool = False,
+        kv_cache: LayerKVCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         batch_size = hidden_states.size(0)
 
@@ -146,6 +175,9 @@ class RoFormerSelfAttention(nn.Module):
                 query_layer, key_layer = self.apply_rotary_position_embeddings(
                     rotary_components, query_layer, key_layer
                 )
+
+        if kv_cache is not None:
+            key_layer, value_layer = kv_cache.append(key_layer, value_layer)
 
         if self.attention_backend == "sdpa" and not output_attentions:
             context_layer = F.scaled_dot_product_attention(
@@ -238,12 +270,14 @@ class RoFormerAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         rotary_components: tuple[torch.Tensor, torch.Tensor] | None = None,
         output_attentions: bool = False,
+        kv_cache: LayerKVCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         self_output, attention_probs = self.self_attention(
             hidden_states,
             attention_mask=attention_mask,
             rotary_components=rotary_components,
             output_attentions=output_attentions,
+            kv_cache=kv_cache,
         )
         attention_output = self.output(self_output, hidden_states)
         return attention_output, attention_probs
@@ -291,12 +325,14 @@ class RoFormerLayer(nn.Module):
         attention_mask: torch.Tensor | None = None,
         rotary_components: tuple[torch.Tensor, torch.Tensor] | None = None,
         output_attentions: bool = False,
+        kv_cache: LayerKVCache | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         attention_output, attention_probs = self.attention(
             hidden_states,
             attention_mask=attention_mask,
             rotary_components=rotary_components,
             output_attentions=output_attentions,
+            kv_cache=kv_cache,
         )
         intermediate_output = self.intermediate(attention_output)
         layer_output = self.output(intermediate_output, attention_output)
@@ -321,6 +357,7 @@ class RoFormerEncoder(nn.Module):
         output_hidden_states: bool = False,
         return_dict: bool = True,
         position_ids: torch.LongTensor | None = None,
+        kv_cache: list[LayerKVCache] | None = None,
     ):
         all_hidden_states = () if output_hidden_states else None
         all_attentions = () if output_attentions else None
@@ -336,7 +373,7 @@ class RoFormerEncoder(nn.Module):
             sinusoidal_pos = sinusoidal_pos[:, None, :, :]
         rotary_components = RoFormerSelfAttention.build_rotary_components(sinusoidal_pos)
 
-        for layer_module in self.layer:
+        for i, layer_module in enumerate(self.layer):
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_states,)
 
@@ -345,6 +382,7 @@ class RoFormerEncoder(nn.Module):
                 attention_mask=attention_mask,
                 rotary_components=rotary_components,
                 output_attentions=output_attentions,
+                kv_cache=kv_cache[i] if kv_cache is not None else None,
             )
 
             if output_attentions:

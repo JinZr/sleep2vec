@@ -235,7 +235,17 @@ with whole nights split into train and val. For a [codebook objective](../../con
 set `inputs.codebook_path` to the matching fitted codebook file. Omit this
 field for [continuous prediction](../../configs/sleep2world/sleep2world_predictor_continuous.yaml).
 
+Every predictor YAML must specify `model.generation.mode`. Use `nar` for
+parallel prediction of continuous features or state codes. For
+[autoregressive prediction](../../configs/sleep2world/sleep2world_predictor_ar_k256.yaml),
+use `ar` with `loss.name: codebook` and set `model.generation.num_samples`
+to a positive integer. This is the number of sampled trajectories per probe
+window. Omit it for `nar`. Check the mode in `config-summary` before publication.
+
 Supply a fresh `runtime.output_dir`, `seed`, `epochs`, `lr` and `batch_size`.
+The optional `runtime.encoder_batch_size` groups training nights for the
+frozen encoder. It must be a positive integer multiple of `runtime.batch_size`,
+which still controls the predictor optimizer and probe batches.
 The plan freezes the configuration, checkpoint, data source and any codebook
 by SHA-256. Launch each authorized plan's `run.sh` once on one allocated GPU.
 

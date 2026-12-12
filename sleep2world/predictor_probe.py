@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from sleep2world.codebook_evaluation import code_profiles
 from sleep2world.common import get_probe_stage_names
 from sleep2world.forecast_probe import _stage_metrics
 from sleep2world.probe import fit_ridge
@@ -39,6 +40,35 @@ def _event_scores(records, task, methods, *, onset):
         return np.nansum(nights, axis=0) / eligible[:, None], eligible
 
 
+def _dynamics(stages, classes):
+    """Count only contiguous scored stretches within a single window and trajectory."""
+    length = stages.shape[-1]
+    x = stages.reshape(-1, length)
+    valid = x >= 0
+    adjacent = valid[:, :-1] & valid[:, 1:]
+    pairs = x[:, :-1][adjacent] * classes + x[:, 1:][adjacent]
+    counts = np.bincount(pairs, minlength=classes**2).reshape(classes, classes)
+    switches = ((x[:, :-1] != x[:, 1:]) & adjacent).sum(1)
+    first = np.flatnonzero(np.column_stack((np.ones(len(x), dtype=bool), x[:, :-1] != x[:, 1:])))
+    runs = np.diff(first, append=x.size)[valid.ravel()[first]]
+    missing = np.cumsum(~valid, axis=1)
+    agreement = []
+    for lag in range(1, length):
+        scored = valid[:, :-lag] & (missing[:, :-lag] == missing[:, lag:])
+        same = (x[:, :-lag] == x[:, lag:]) & scored
+        agreement.append(same.sum() / scored.sum() if scored.any() else np.nan)
+    with np.errstate(invalid="ignore"):
+        transitions = counts / counts.sum(1, keepdims=True)
+        switch_rate = switches.sum() / adjacent.sum()
+    return dict(
+        transitions=transitions,
+        switches=switches[valid.all(1)],
+        runs=runs,
+        agreement=agreement,
+        switch_rate=switch_rate,
+    )
+
+
 class PredictorProbe:
     """Shared-across-leads readouts fitted after each epoch, with no predictor gradients."""
 
@@ -51,6 +81,10 @@ class PredictorProbe:
         self.methods = ["offline", "copy", "forecast"]
         if book is not None:
             self.methods.append("expected_center")
+        self.ar = cfg.model.generation.mode == "ar"
+        if self.ar:
+            self.methods.append("greedy")
+            self.stage_counts = torch.zeros(len(book.centers), len(self.names), dtype=torch.long)
         self.stats = {}
         self.records = []
         self.examples = []
@@ -74,9 +108,13 @@ class PredictorProbe:
         if not self.stats:
             raise ValueError("No complete training windows for predictor probes.")
         self.weights = {key: fit_ridge(*pair, f"predictor probe {key}") for key, pair in self.stats.items()}
+        if self.ar:
+            # Each code is drawn as its most frequent stage on scored training windows only.
+            counts = self.stage_counts
+            self.code_stages = counts.argmax(1).masked_fill(counts.sum(1) == 0, -1).to(torch.int8).numpy()
         self.stats.clear()
 
-    def _record_codes(self, logits, probs, target):
+    def _record_codes(self, logits, probs, target, greedy, teacher_forced):
         counts = self.book.cluster_counts.to(logits.device).double()
         prior = counts / counts.sum()
         entropy = torch.special.entr(probs).sum(-1)
@@ -89,6 +127,10 @@ class PredictorProbe:
             "effective_codes": entropy.exp(),
             "confidence": probs.amax(-1),
         }
+        if self.ar:
+            for name, scores in (("greedy", greedy), ("teacher_forced", teacher_forced)):
+                stats[name + "_nll"] = -scores.float().log_softmax(-1).gather(-1, target[..., None]).squeeze(-1)
+            stats["nll_gap"] = stats["nll"] - stats["teacher_forced_nll"]
         for k in (1, 5, 20):
             if k <= len(prior):
                 stats[f"top{k}_accuracy"] = (best[..., :k] == target[..., None]).any(-1)
@@ -96,7 +138,20 @@ class PredictorProbe:
         self.code_stats.append({name: value.cpu().numpy() for name, value in stats.items()})
 
     @torch.inference_mode()
-    def update(self, batch, night, future, last, offline, prediction, *, train):
+    def update(
+        self,
+        batch,
+        night,
+        future,
+        last,
+        offline,
+        prediction,
+        *,
+        train,
+        greedy=None,
+        sampled_codes=None,
+        teacher_forced=None,
+    ):
         if not len(night):
             return
         labels = {self.stage: batch["probe_labels"][night[:, None], future]}
@@ -109,10 +164,16 @@ class PredictorProbe:
                 probs = prediction.float().softmax(-1)
                 features["forecast"] = probs
                 features["expected_center"] = probs @ self.book.centers.to(probs.device)
-                if not train:
+                if self.ar:
+                    features["greedy"] = greedy.float().softmax(-1)
+                if self.ar or not train:
                     codes = self.book.assign(offline)
-                    self._record_codes(prediction, probs, codes)
+                if not train:
+                    self._record_codes(prediction, probs, codes, greedy, teacher_forced)
         if train:
+            if self.ar:
+                profile = code_profiles(codes, {self.stage: labels[self.stage]}, len(self.book.centers))
+                self.stage_counts += profile[self.stage].cpu()
             self._accumulate(labels, features)
             return
 
@@ -125,6 +186,9 @@ class PredictorProbe:
             seconds = batch["probe_events"][task][night[:, None], history.clamp_min(0)]
             values[task, "onset"] = (history[:, -1] >= 0) & (seconds == 0).all(dim=(1, 2))
         arrays = {key: value.cpu().numpy() for key, value in values.items()}
+        if self.ar:
+            paths = torch.cat((codes[:, None], greedy.argmax(-1)[:, None], sampled_codes), dim=1)
+            arrays["paths"] = self.code_stages[paths.cpu().numpy()]
         ids = night.cpu().numpy()
         for index in np.unique(ids):
             indices = np.flatnonzero(ids == index)
@@ -142,9 +206,30 @@ class PredictorProbe:
                 self.examples.sort(key=lambda item: -item[0])
                 self.examples = self.examples[:3]
 
+    def _ar_metrics(self, y, metrics, curves):
+        paths = np.concatenate([r["paths"] for r in self.records])
+        paths = np.where(y[:, None, :] >= 0, paths, -1)
+        for name, x in (("annotated", y), ("teacher", paths[:, 0]), ("greedy", paths[:, 1]), ("sampled", paths[:, 2:])):
+            stats = _dynamics(x, len(self.names))
+            curves["dynamics", name] = stats
+            metrics[f"val_ar_{name}_stage_switch_rate"] = stats["switch_rate"]
+        # Count disagreements between distinct, decoded samples for the same window and lead.
+        samples = paths[:, 2:]
+        n = (samples >= 0).sum(1)
+        pairs = (n * (n - 1)).sum(0)
+        same = np.zeros_like(pairs)
+        for stage in range(len(self.names)):
+            k = (samples == stage).sum(1)
+            same += (k * (k - 1)).sum(0)
+        with np.errstate(invalid="ignore"):
+            curves["sample_disagreement"] = 1 - same / pairs
+            metrics["val_ar_sample_stage_disagreement"] = 1 - same.sum() / pairs.sum()
+
     def _probe_metrics(self, metrics, curves):
         leads = self.cfg.probe.forecast.lead_tokens
         y = np.concatenate([r[self.stage] for r in self.records])
+        if self.ar:
+            self._ar_metrics(y, metrics, curves)
         metrics[f"val_probe_{self.stage}_scored_tokens"] = int((y >= 0).sum())
         for method in self.methods:
             prefix = f"val_probe_{self.stage}_{method}"
