@@ -23,6 +23,8 @@ For a separate frozen-teacher codebook study, run `doctor` and `plan` on a
 [`build_codebook` recipe](../../doc/agent_contracts/task_recipe.md#sleep2world-codebooks).
 Confirm the EMA checkpoint, data source, grid, sampling seed and device count.
 A completed extraction can supply `inputs.features_dir` for a later fit.
+After an interruption, pair `inputs.reuse_parts_from` with the original
+preset or index and use a fresh output directory.
 
 ## Expected artifacts
 `log-pretrain/<run>/checkpoints/`, copied `config.yaml`, `cli_args.yaml`, and W&B logs if enabled.

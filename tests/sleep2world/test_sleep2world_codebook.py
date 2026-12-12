@@ -189,6 +189,7 @@ def args(checkpoint, tmp_path):
         device="cpu",
         devices=1,
         features_dir=None,
+        reuse_parts_from=None,
     )
 
 
@@ -200,7 +201,7 @@ def test_codebook_training_sample_ignores_labels_and_validation_signals(args):
         train, val, _, _ = build_codebook._datasets(args, config, model)
         samples = collate_nights([train[i] for i in range(len(train))], train.channel_names)
         return build_codebook.extract_features(
-            encoder, [samples], "cpu", MagicMock(), split="train", tokens_per_night=5, seed=args.seed
+            encoder, [samples], "cpu", split="train", tokens_per_night=5, seed=args.seed
         )
 
     original = sample()
@@ -351,3 +352,54 @@ def test_codebook_rejects_incompatible_or_incomplete_cache(args, monkeypatch):
     args.output_dir = args.output_dir.parent / "incomplete"
     with pytest.raises(FileNotFoundError, match="manifest.json"):
         build_codebook.build_codebooks(args)
+
+
+def test_reuse_verified_parts_after_interruption(args, monkeypatch):
+    monkeypatch.setattr(build_codebook, "wandb", MagicMock())
+    monkeypatch.setattr(build_codebook, "_BATCHES_PER_PART", 1)
+    root = args.output_dir.parent
+    original = Sleep2worldEncoder.encode_night
+    calls = []
+
+    def interrupt(self, batch):
+        calls.append(batch["length"].tolist())
+        if len(calls) == 2:
+            raise RuntimeError("interrupted")
+        return original(self, batch)
+
+    monkeypatch.setattr(Sleep2worldEncoder, "encode_night", interrupt)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        build_codebook.build_codebooks(args)
+    cache = args.output_dir / "features"
+    progress = json.loads((cache / "progress.json").read_text())
+    assert progress["completed"] == {"train-0.pt": file_sha256(cache / "train-0.pt")}
+    assert not (cache / "manifest.json").exists() and not (args.output_dir / "success.json").exists()
+    (cache / "train-1.tmp").write_bytes(b"incomplete")
+    args.reuse_parts_from = cache
+    args.output_dir = root / "recovered"
+    build_codebook.build_codebooks(args)
+    assert calls == [[4, 8], [9], [9], [6, 7]]
+    assert sorted(json.loads((args.output_dir / "features/progress.json").read_text())["completed"]) == [
+        "train-0.pt",
+        "train-1.pt",
+        "val-0.pt",
+    ]
+    assert file_sha256(args.output_dir / "features/train-0.pt") == progress["completed"]["train-0.pt"]
+    assert not (cache / "manifest.json").exists()
+    args.reuse_parts_from = None
+    args.output_dir = root / "fresh"
+    build_codebook.build_codebooks(args)
+    for name in ("scores.csv", "quantization.csv"):
+        pd.testing.assert_frame_equal(pd.read_csv(args.output_dir / name), pd.read_csv(root / "recovered" / name))
+    args.reuse_parts_from = cache
+    args.output_dir = root / "incompatible"
+    args.seed += 1
+    with pytest.raises(ValueError, match="extraction settings"):
+        build_codebook.build_codebooks(args)
+    args.seed -= 1
+    args.output_dir = root / "corrupt"
+    with (cache / "train-0.pt").open("ab") as stream:
+        stream.write(b"damage")
+    with pytest.raises(ValueError, match="SHA-256"):
+        build_codebook.build_codebooks(args)
+    assert not (args.output_dir / "success.json").exists()

@@ -10,6 +10,8 @@ from ..plan_rendering import append_option, render_command
 from .base import TaskAdapter, config_summary_issues, recipe_inputs
 
 _SOURCES = ("pretrain_preset_path", "pretrain_data_index", "features_dir")
+_INPUT_PATHS = ("pretrained_backbone_path", *_SOURCES, "reuse_parts_from")
+_DIRECTORY_MANIFESTS = {"features_dir": "manifest.json", "reuse_parts_from": "progress.json"}
 _RUNTIME = ("output_dir", "seed", "device", "devices", "batch_size", "num_workers")
 
 
@@ -17,7 +19,7 @@ class BuildCodebookAdapter(TaskAdapter):
     task = "build_codebook"
     unsupported_variants = frozenset(SUPPORTED_VARIANTS) - {"sleep2world"}
     recipe_extra_fields = frozenset({"inputs", "runtime", "execution"})
-    contract_sections = {"inputs": frozenset({"config", "pretrained_backbone_path", *_SOURCES})}
+    contract_sections = {"inputs": frozenset({"config", *_INPUT_PATHS})}
     supports_runtime_identity = True
 
     def runtime_fields(self, variant: JsonValue) -> frozenset[str]:
@@ -41,6 +43,24 @@ class BuildCodebookAdapter(TaskAdapter):
         if sum(inputs.get(k) not in (None, "", "ASK_USER") for k in _SOURCES) != 1:
             issues.append(
                 DecisionIssue(DecisionStatus.FAIL, "inputs", f"Specify exactly one of {', '.join(_SOURCES)}.")
+            )
+        reuse = inputs.get("reuse_parts_from")
+        if reuse == "ASK_USER":
+            issues.append(
+                DecisionIssue(
+                    DecisionStatus.NEEDS_USER_INPUT,
+                    "reuse_parts_from",
+                    "reuse_parts_from is marked ASK_USER.",
+                    "Which previous features directory should this extraction reuse?",
+                )
+            )
+        elif reuse and inputs.get("features_dir"):
+            issues.append(
+                DecisionIssue(
+                    DecisionStatus.FAIL,
+                    "reuse_parts_from",
+                    "reuse_parts_from requires an original preset or index and cannot be combined with features_dir.",
+                )
             )
         raw = recipe.get("runtime")
         runtime = raw if isinstance(raw, dict) else {}
@@ -71,10 +91,12 @@ class BuildCodebookAdapter(TaskAdapter):
     def required_input_paths(self, recipe: dict[str, JsonValue]) -> list[tuple[str, JsonValue]]:
         inputs = recipe_inputs(recipe)
         paths: list[tuple[str, JsonValue]] = []
-        for key in ("pretrained_backbone_path", *_SOURCES):
+        for key in _INPUT_PATHS:
             value = inputs.get(key)
             if value not in (None, "", "ASK_USER"):
-                paths.append((key, str(Path(str(value)) / "manifest.json") if key == "features_dir" else value))
+                if key in _DIRECTORY_MANIFESTS:
+                    value = str(Path(str(value)) / _DIRECTORY_MANIFESTS[key])
+                paths.append((key, value))
         return paths
 
     def frozen_input_paths(self, recipe: dict[str, JsonValue]) -> list[tuple[str, Path]]:
@@ -112,7 +134,7 @@ class BuildCodebookAdapter(TaskAdapter):
         runtime = recipe["runtime"]
         assert isinstance(runtime, dict)
         args: list[JsonValue] = list(self.frozen_command_prefix(recipe))
-        for key in ("config", "pretrained_backbone_path", *_SOURCES):
+        for key in ("config", *_INPUT_PATHS):
             append_option(args, "--" + key.replace("_", "-"), inputs.get(key))
         for key in _RUNTIME:
             append_option(args, "--" + key.replace("_", "-"), runtime.get(key))

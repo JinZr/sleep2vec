@@ -39,8 +39,17 @@ def codebook(tmp_path):
     }
 
 
-@pytest.mark.parametrize("source", ["pretrain_preset_path", "pretrain_data_index", "features_dir"])
-def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, source):
+@pytest.mark.parametrize(
+    ("source", "reuse_parts"),
+    [
+        ("pretrain_preset_path", False),
+        ("pretrain_preset_path", True),
+        ("pretrain_data_index", False),
+        ("pretrain_data_index", True),
+        ("features_dir", False),
+    ],
+)
+def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, source, reuse_parts):
     inputs = codebook["inputs"]
     source_file = Path(inputs.pop("pretrain_preset_path"))
     if source == "pretrain_data_index":
@@ -52,6 +61,13 @@ def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, so
         source_file.write_text("{}")
         codebook["runtime"].update(device="cpu", devices=1)
     inputs[source] = str(source_file.parent if source == "features_dir" else source_file)
+    frozen = {source: source_file, "pretrained_backbone_path": Path(inputs["pretrained_backbone_path"])}
+    if reuse_parts:
+        progress = tmp_path / "previous features" / "progress.json"
+        progress.parent.mkdir()
+        progress.write_text('{"parts": []}')
+        inputs["reuse_parts_from"] = str(progress.parent)
+        frozen["reuse_parts_from"] = progress
     recipe = write_yaml(tmp_path / "recipe.yaml", codebook)
     plan_dir = tmp_path / "plan"
 
@@ -70,9 +86,8 @@ def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, so
     assert dict(zip(argv[3::2], argv[4::2], strict=True)) == {
         "--" + key.replace("_", "-"): str(value) for key, value in expected.items()
     }
-    assert {s["path"]: s["sha256"] for s in run["input_snapshots"]} == {
-        str(path): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (source_file, Path(inputs["pretrained_backbone_path"]))
+    assert {s["field"]: (s["path"], s["sha256"]) for s in run["input_snapshots"]} == {
+        f"inputs.{key}": (str(path), hashlib.sha256(path.read_bytes()).hexdigest()) for key, path in frozen.items()
     }
     assert not Path(codebook["runtime"]["output_dir"]).exists()
 
@@ -85,6 +100,9 @@ def test_codebook_doctor_and_plan_freeze_one_shared_build(tmp_path, codebook, so
         ("test_only_index", "train and val"),
         ("indexed_gpu_with_shards", "runtime.device"),
         ("missing_manifest", "features_dir"),
+        ("missing_progress", "reuse_parts_from"),
+        ("parts_only", "exactly one"),
+        ("parts_and_features", "reuse_parts_from"),
         ("refit_with_shards", "runtime.devices"),
         ("missing_seed", "runtime.seed"),
         ("missing_checkpoint", "pretrained_backbone_path"),
@@ -106,6 +124,18 @@ def test_codebook_blocks_invalid_build_before_rendering(tmp_path, codebook, inva
         inputs["pretrain_data_index"] = str(index)
     elif invalid == "indexed_gpu_with_shards":
         codebook["runtime"]["device"] = "cuda:4"
+    elif invalid == "missing_progress":
+        inputs["reuse_parts_from"] = str(tmp_path)
+    elif invalid in ("parts_only", "parts_and_features"):
+        inputs.pop("pretrain_preset_path")
+        inputs["reuse_parts_from"] = str(tmp_path)
+        (tmp_path / "progress.json").write_text("{}")
+        if invalid == "parts_and_features":
+            codebook["runtime"]["devices"] = 1
+            complete = tmp_path / "complete"
+            complete.mkdir()
+            inputs["features_dir"] = str(complete)
+            (complete / "manifest.json").write_text("{}")
     elif invalid in ("missing_manifest", "refit_with_shards"):
         inputs.pop("pretrain_preset_path")
         inputs["features_dir"] = str(tmp_path)

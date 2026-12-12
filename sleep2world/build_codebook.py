@@ -1,8 +1,11 @@
 import argparse
 from dataclasses import asdict
 from functools import partial
+import hashlib
+from itertools import islice
 import json
 from pathlib import Path
+import shutil
 import zlib
 
 from PIL import Image
@@ -36,12 +39,14 @@ from sleep2world.visualization.codebook import (
     render_codebook_timeline,
 )
 
+_BATCHES_PER_PART = 32
+
 
 @torch.no_grad()
-def extract_features(encoder, loader, device, report, *, split, tokens_per_night, seed):
+def extract_features(encoder, loader, device, *, split, tokens_per_night, seed):
     features, lengths = [], []
     labels = {name: [] for name in ("stage5", *EVENTS)}
-    for i, batch in enumerate(loader):
+    for batch in loader:
         batch["tokens"] = {name: x.to(device) for name, x in batch["tokens"].items()}
         for key in ("length", "available_channel_mask"):
             batch[key] = batch[key].to(device)
@@ -62,8 +67,6 @@ def extract_features(encoder, loader, device, report, *, split, tokens_per_night
         for task in EVENTS:
             seconds = batch["probe_events"][task][night, time]
             labels[task].append(seconds.amax(-1).masked_fill((seconds < 0).any(-1), -1))
-        if (i + 1) % 100 == 0 or i + 1 == len(loader):
-            report(len(lengths))
     return TeacherFeatures(torch.cat(features), {name: torch.cat(parts) for name, parts in labels.items()}, lengths)
 
 
@@ -110,64 +113,115 @@ def _shard_ranges(dataset, batch_size, devices):
     yield range(stops[start - 1] if start else 0, len(dataset))
 
 
-def _extract_shard(rank, args, encoder, datasets, ranges, tokens_per_night, progress, run=None):
+def _extract_shard(rank, args, encoder, datasets, work, tokens_per_night, publish=None):
     device = torch.device(args.device)
     if args.devices > 1 and device.type == "cuda":
         torch.cuda.set_device(rank)
         device = torch.device("cuda", rank)
     encoder.to(device)
-    for split, dataset in datasets.items():
-        if rank >= len(ranges[split]):
+    for split, parts in work[rank].items():
+        if not parts:
             continue
-        indices = ranges[split][rank]
-        loader = DataLoader(
-            Subset(dataset, indices),
-            batch_size=args.batch_size,
-            num_workers=args.num_workers,
-            worker_init_fn=_seed_worker,
-            collate_fn=partial(collate_nights, channel_names=dataset.channel_names),
+        dataset = datasets[split]
+        indices = [i for _, rows in parts for i in rows]
+        batches = iter(
+            DataLoader(
+                Subset(dataset, indices),
+                batch_size=args.batch_size,
+                num_workers=args.num_workers,
+                worker_init_fn=_seed_worker,
+                collate_fn=partial(collate_nights, channel_names=dataset.channel_names),
+            )
         )
+        for name, rows in parts:
+            features = extract_features(
+                encoder,
+                islice(batches, _BATCHES_PER_PART),
+                device,
+                split=split,
+                tokens_per_night=tokens_per_night,
+                seed=args.seed,
+            )
+            if len(features.lengths) != len(rows):
+                raise RuntimeError(f"Unexpected night count for {name}.")
+            path = args.output_dir / "features" / name
+            temporary = path.with_suffix(".tmp")
+            torch.save(vars(features), temporary)
+            temporary.replace(path)
+            del features
+            if publish is not None:
+                publish()
+        del batches
 
-        def report(count):
-            progress[split][rank] = count
-            if run is not None:
-                run.log({f"extraction/{split}_nights": count})
 
-        features = extract_features(
-            encoder, loader, device, report, split=split, tokens_per_night=tokens_per_night, seed=args.seed
-        )
-        torch.save(vars(features), args.output_dir / "features" / f"{split}-{rank}.pt")
-        del features
+def _extraction_digest(manifest, datasets, args):
+    # An index scan can filter different nights even when the CSV bytes are identical.
+    settings = (manifest, args.devices, args.batch_size, _BATCHES_PER_PART)
+    digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode())
+    for dataset in datasets.values():
+        for row in dataset.data:
+            key = (str(row.id), str(row.path), int(row.end), row.payload["available_channels"])
+            digest.update(json.dumps(key).encode())
+    return digest.hexdigest()
 
 
 def _write_features(args, config, encoder, datasets, manifest, run):
     directory = args.output_dir / "features"
     directory.mkdir()
-    ranges = {s: list(_shard_ranges(d, args.batch_size, args.devices)) for s, d in datasets.items()}
-    progress = {s: torch.zeros(args.devices, dtype=torch.long) for s in datasets}
-    inputs = (args, encoder, datasets, ranges, config.codebook.tokens_per_night, progress)
+    identity = _extraction_digest(manifest, datasets, args)
+    previous = args.reuse_parts_from
+    completed = {}
+    if previous is not None:
+        saved = json.loads((previous / "progress.json").read_text())
+        if saved["extraction_sha256"] != identity:
+            raise ValueError("Feature part extraction settings or night order differ.")
+        completed = saved["completed"]
+
+    work = [{split: [] for split in datasets} for _ in range(args.devices)]
+    sizes = {split: {} for split in datasets}
+    span = args.batch_size * _BATCHES_PER_PART
+    for split, dataset in datasets.items():
+        for rank, indices in enumerate(_shard_ranges(dataset, args.batch_size, args.devices)):
+            for start in range(0, len(indices), span):
+                rows = indices[start : start + span]
+                name = f"{split}-{len(sizes[split])}.pt"
+                sizes[split][name] = len(rows)
+                if name in completed:
+                    shutil.copyfile(previous / name, directory / name)
+                    if file_sha256(directory / name) != completed[name]:
+                        raise ValueError(f"Feature shard SHA-256 mismatch: {name}")
+                else:
+                    work[rank][split].append((name, rows))
+
+    def publish():
+        # Workers rename finished parts atomically. Only the parent commits the progress index.
+        new = [p for p in directory.glob("*.pt") if p.name not in completed]
+        if not new and (directory / "progress.json").exists():
+            return
+        for path in new:
+            completed[path.name] = file_sha256(path)
+        progress = {"extraction_sha256": identity, "completed": completed}
+        temporary = directory / "progress.tmp"
+        temporary.write_text(json.dumps(progress, indent=2) + "\n")
+        temporary.replace(directory / "progress.json")
+        totals = {
+            f"extraction/{s}_nights": sum(n for name, n in parts.items() if name in completed)
+            for s, parts in sizes.items()
+        }
+        run.log(totals)
+        print("Extracted", totals, flush=True)
+
+    publish()
+    inputs = (args, encoder, datasets, work, config.codebook.tokens_per_night)
     if args.devices == 1:
-        _extract_shard(0, *inputs, run=run)
+        _extract_shard(0, *inputs, publish=publish)
     else:
-        for counts in progress.values():
-            counts.share_memory_()
         workers = torch.multiprocessing.spawn(_extract_shard, inputs, nprocs=args.devices, join=False)
-        logged = {}
-        while True:
-            done = workers.join(timeout=2)
-            totals = {f"extraction/{s}_nights": int(counts.sum()) for s, counts in progress.items()}
-            if totals != logged:
-                run.log(totals)
-                print("Extracted", totals, flush=True)
-                logged = totals
-            if done:
-                break
+        while not workers.join(timeout=2):
+            publish()
+        publish()
     manifest["shards"] = {
-        split: [
-            {"nights": len(indices), "sha256": file_sha256(directory / f"{split}-{rank}.pt")}
-            for rank, indices in enumerate(parts)
-        ]
-        for split, parts in ranges.items()
+        split: [{"nights": n, "sha256": completed[name]} for name, n in parts.items()] for split, parts in sizes.items()
     }
     (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
@@ -270,6 +324,8 @@ def build_codebooks(args):
         "tokens_per_night": config.codebook.tokens_per_night,
     }
     if args.features_dir is not None:
+        if args.reuse_parts_from is not None:
+            raise ValueError("--reuse-parts-from requires an original preset or index, not --features-dir.")
         if args.devices != 1:
             raise ValueError("--features-dir skips extraction and cannot use multiple devices.")
         directory = args.features_dir
@@ -339,6 +395,11 @@ def parse_args():
     data.add_argument("--pretrain-preset-path", type=Path, help="Whole-night training and validation preset.")
     data.add_argument("--pretrain-data-index", type=Path, help="Whole-night index CSV with train and val splits.")
     data.add_argument("--features-dir", type=Path, help="Reuse a completed features directory without encoding nights.")
+    parser.add_argument(
+        "--reuse-parts-from",
+        type=Path,
+        help="Copy verified parts from a previous features directory while extracting the same preset or index.",
+    )
     parser.add_argument(
         "--output-dir", type=Path, required=True, help="Fresh output directory for all candidate codebooks."
     )

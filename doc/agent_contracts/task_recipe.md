@@ -212,6 +212,12 @@ data settings and training token budget unchanged. The plan freezes the
 config, checkpoint and preset, index or feature manifest by SHA-256.
 The runtime checks feature shard hashes against that manifest.
 
+After an interrupted extraction, keep the original preset or index and point
+`inputs.reuse_parts_from` at the previous features directory. The plan freezes
+its `progress.json` by SHA-256 and passes that directory as `--reuse-parts-from`.
+The runtime checks completed parts against the recorded hashes and extracts
+the remaining data into a fresh output. This option excludes `inputs.features_dir`.
+
 Set `runtime.seed` and a fresh `runtime.output_dir`. For parallel extraction
 `runtime.devices` counts local devices and `runtime.batch_size` and
 `runtime.num_workers` apply per process. Run the published `run.sh` once
