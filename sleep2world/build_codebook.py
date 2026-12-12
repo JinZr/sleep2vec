@@ -9,7 +9,7 @@ from PIL import Image
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 import wandb
 
 from sleep2world.checkpoints import checkpoint_model_config
@@ -38,7 +38,7 @@ from sleep2world.visualization.codebook import (
 
 
 @torch.no_grad()
-def extract_features(encoder, loader, device, run, *, split, tokens_per_night, seed):
+def extract_features(encoder, loader, device, report, *, split, tokens_per_night, seed):
     features, lengths = [], []
     labels = {name: [] for name in ("stage5", *EVENTS)}
     for i, batch in enumerate(loader):
@@ -63,7 +63,7 @@ def extract_features(encoder, loader, device, run, *, split, tokens_per_night, s
             seconds = batch["probe_events"][task][night, time]
             labels[task].append(seconds.amax(-1).masked_fill((seconds < 0).any(-1), -1))
         if (i + 1) % 100 == 0 or i + 1 == len(loader):
-            run.log({f"extraction/{split}_nights": len(lengths)})
+            report(len(lengths))
     return TeacherFeatures(torch.cat(features), {name: torch.cat(parts) for name, parts in labels.items()}, lengths)
 
 
@@ -92,14 +92,104 @@ def _datasets(args, config, model):
         if any(pd.isna(v) or not str(v).strip() for v in values):
             raise ValueError(f"Missing data.subject_column '{column}' in validation metadata.")
         subjects = [f"{source}/{value}" for source, value in zip(sources, values, strict=True)]
-    loader = partial(
-        DataLoader,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        worker_init_fn=_seed_worker,
-        collate_fn=partial(collate_nights, channel_names=kwargs["channel_names"]),
+    return train, val, sources, subjects
+
+
+def _shard_ranges(dataset, batch_size, devices):
+    # Preserve the original batches and order, balancing contiguous ranges by estimated tokens.
+    tokens = np.cumsum([r.end for r in dataset.data])
+    stops = [*range(batch_size, len(dataset), batch_size), len(dataset)]
+    costs = tokens[np.array(stops) - 1]
+    count = min(devices, len(stops))
+    start = 0
+    for i in range(1, count):
+        cut = int(np.searchsorted(costs, costs[-1] * i / count)) + 1
+        cut = min(max(cut, start + 1), len(stops) - (count - i))
+        yield range(stops[start - 1] if start else 0, stops[cut - 1])
+        start = cut
+    yield range(stops[start - 1] if start else 0, len(dataset))
+
+
+def _extract_shard(rank, args, encoder, datasets, ranges, tokens_per_night, progress, run=None):
+    device = torch.device(args.device)
+    if args.devices > 1 and device.type == "cuda":
+        torch.cuda.set_device(rank)
+        device = torch.device("cuda", rank)
+    encoder.to(device)
+    for split, dataset in datasets.items():
+        if rank >= len(ranges[split]):
+            continue
+        indices = ranges[split][rank]
+        loader = DataLoader(
+            Subset(dataset, indices),
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            worker_init_fn=_seed_worker,
+            collate_fn=partial(collate_nights, channel_names=dataset.channel_names),
+        )
+
+        def report(count):
+            progress[split][rank] = count
+            if run is not None:
+                run.log({f"extraction/{split}_nights": count})
+
+        features = extract_features(
+            encoder, loader, device, report, split=split, tokens_per_night=tokens_per_night, seed=args.seed
+        )
+        torch.save(vars(features), args.output_dir / "features" / f"{split}-{rank}.pt")
+        del features
+
+
+def _write_features(args, config, encoder, datasets, manifest, run):
+    directory = args.output_dir / "features"
+    directory.mkdir()
+    ranges = {s: list(_shard_ranges(d, args.batch_size, args.devices)) for s, d in datasets.items()}
+    progress = {s: torch.zeros(args.devices, dtype=torch.long) for s in datasets}
+    inputs = (args, encoder, datasets, ranges, config.codebook.tokens_per_night, progress)
+    if args.devices == 1:
+        _extract_shard(0, *inputs, run=run)
+    else:
+        for counts in progress.values():
+            counts.share_memory_()
+        workers = torch.multiprocessing.spawn(_extract_shard, inputs, nprocs=args.devices, join=False)
+        logged = {}
+        while True:
+            done = workers.join(timeout=2)
+            totals = {f"extraction/{s}_nights": int(counts.sum()) for s, counts in progress.items()}
+            if totals != logged:
+                run.log(totals)
+                print("Extracted", totals, flush=True)
+                logged = totals
+            if done:
+                break
+    manifest["shards"] = {
+        split: [
+            {"nights": len(indices), "sha256": file_sha256(directory / f"{split}-{rank}.pt")}
+            for rank, indices in enumerate(parts)
+        ]
+        for split, parts in ranges.items()
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def _read_features(directory, manifest, split):
+    parts = []
+    for rank, shard in enumerate(manifest["shards"][split]):
+        path = directory / f"{split}-{rank}.pt"
+        if file_sha256(path) != shard["sha256"]:
+            raise ValueError(f"Feature shard SHA-256 mismatch: {path.name}")
+        part = TeacherFeatures(**torch.load(path, map_location="cpu", weights_only=True, mmap=True))
+        if len(part.lengths) != shard["nights"] or sum(part.lengths) != len(part.x):
+            raise ValueError(f"Feature shard length mismatch: {path.name}")
+        parts.append(part)
+    lengths = [n for part in parts for n in part.lengths]
+    if len(lengths) != manifest[f"{split}_nights"]:
+        raise ValueError(f"Incomplete feature shards for {split}.")
+    return TeacherFeatures(
+        torch.cat([part.x for part in parts]),
+        {name: torch.cat([part.labels[name] for part in parts]) for name in ("stage5", *EVENTS)},
+        lengths,
     )
-    return loader(train), loader(val), sources, subjects
 
 
 def _save_profiles(directory, name, val, codes, k):
@@ -172,44 +262,71 @@ def build_codebooks(args):
     if output.exists() and any(output.iterdir()):
         raise FileExistsError(f"Codebook output directory is not empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
-    encoder, model = load_frozen_encoder(args.pretrained_backbone_path)
-    train_loader, val_loader, sources, subjects = _datasets(args, config, model)
     checkpoint_hash = file_sha256(args.pretrained_backbone_path)
+    identity = {
+        "encoder_checkpoint_sha256": checkpoint_hash,
+        "seed": args.seed,
+        "data": asdict(config.data),
+        "tokens_per_night": config.codebook.tokens_per_night,
+    }
+    if args.features_dir is not None:
+        if args.devices != 1:
+            raise ValueError("--features-dir skips extraction and cannot use multiple devices.")
+        directory = args.features_dir
+        manifest = json.loads((directory / "manifest.json").read_text())
+        for key, value in identity.items():
+            if manifest[key] != value:
+                raise ValueError(f"Feature cache mismatch: {key}")
+    else:
+        if args.devices < 1:
+            raise ValueError("--devices must be positive.")
+        if args.devices > 1 and args.device != "cpu":
+            if args.device != "cuda" or torch.cuda.device_count() < args.devices:
+                raise ValueError("Multi-GPU extraction requires --device cuda and enough visible GPUs.")
+        directory = output / "features"
+        encoder, model = load_frozen_encoder(args.pretrained_backbone_path)
+        train, val, sources, subjects = _datasets(args, config, model)
+        manifest = {
+            **identity,
+            "model_config": checkpoint_model_config(model),
+            "data_sha256": file_sha256(args.pretrain_preset_path or args.pretrain_data_index),
+            "train_nights": len(train),
+            "val_nights": len(val),
+            "source_groups": np.unique(sources, return_inverse=True)[1].tolist(),
+            "subject_groups": np.unique(subjects, return_inverse=True)[1].tolist() if subjects is not None else None,
+        }
     settings = {
         **asdict(config),
-        "encoder_checkpoint_sha256": checkpoint_hash,
-        "data_sha256": file_sha256(args.pretrain_preset_path or args.pretrain_data_index),
-        "seed": args.seed,
-        "train_nights": len(train_loader.dataset),
-        "val_nights": len(val_loader.dataset),
+        **{k: manifest[k] for k in ("encoder_checkpoint_sha256", "data_sha256", "seed", "train_nights", "val_nights")},
+        "devices": args.devices,
+        "reused_features": args.features_dir is not None,
     }
     wandb.login()
     with wandb.init(project="sleep2world-codebook", name=output.name, dir=str(output), config=settings) as run:
-        encoder.to(args.device)
-        extract = partial(
-            extract_features,
-            encoder,
-            device=args.device,
-            run=run,
-            tokens_per_night=config.codebook.tokens_per_night,
-            seed=args.seed,
-        )
-        train = extract(train_loader, split="train")
-        val = extract(val_loader, split="val")
+        if args.features_dir is None:
+            _write_features(args, config, encoder, {"train": train, "val": val}, manifest, run)
+            del encoder
+        train = _read_features(directory, manifest, "train")
+        val = _read_features(directory, manifest, "val")
         _compare(
             config.codebook,
             train,
             val,
-            sources,
-            subjects,
+            manifest["source_groups"],
+            manifest["subject_groups"],
             output,
             run,
-            model_config=checkpoint_model_config(model),
+            model_config=manifest["model_config"],
             checkpoint_hash=checkpoint_hash,
             seed=args.seed,
         )
-    manifest = {**settings, "train_tokens": len(train.x), "val_tokens": len(val.x)}
-    (output / "success.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    result = {
+        **settings,
+        "features_sha256": file_sha256(directory / "manifest.json"),
+        "train_tokens": len(train.x),
+        "val_tokens": len(val.x),
+    }
+    (output / "success.json").write_text(json.dumps(result, indent=2) + "\n")
 
 
 def parse_args():
@@ -221,15 +338,17 @@ def parse_args():
     data = parser.add_mutually_exclusive_group(required=True)
     data.add_argument("--pretrain-preset-path", type=Path, help="Whole-night training and validation preset.")
     data.add_argument("--pretrain-data-index", type=Path, help="Whole-night index CSV with train and val splits.")
+    data.add_argument("--features-dir", type=Path, help="Reuse a completed features directory without encoding nights.")
     parser.add_argument(
         "--output-dir", type=Path, required=True, help="Fresh output directory for all candidate codebooks."
     )
     parser.add_argument("--seed", type=int, required=True, help="Seed for training token sampling and clustering.")
-    parser.add_argument("--batch-size", type=int, default=4, help="Nights per encoder batch.")
-    parser.add_argument("--num-workers", type=int, default=0, help="Data loading workers.")
+    parser.add_argument("--batch-size", type=int, default=4, help="Nights per encoder batch on each device.")
+    parser.add_argument("--num-workers", type=int, default=0, help="Data loading workers per extraction process.")
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu", help="Device for the frozen encoder."
     )
+    parser.add_argument("--devices", type=int, default=1, help="Number of local devices for independent night shards.")
     return parser.parse_args()
 
 

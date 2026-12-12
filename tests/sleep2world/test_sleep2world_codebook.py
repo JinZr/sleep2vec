@@ -23,6 +23,7 @@ from sleep2world.codebook_evaluation import (
     transition_counts,
 )
 from sleep2world.config import TokenizerConfig, load_pretrain_config
+from sleep2world.data.collate import collate_nights
 from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
 
 
@@ -186,6 +187,8 @@ def args(checkpoint, tmp_path):
         batch_size=2,
         num_workers=0,
         device="cpu",
+        devices=1,
+        features_dir=None,
     )
 
 
@@ -195,8 +198,9 @@ def test_codebook_training_sample_ignores_labels_and_validation_signals(args):
 
     def sample():
         train, val, _, _ = build_codebook._datasets(args, config, model)
+        samples = collate_nights([train[i] for i in range(len(train))], train.channel_names)
         return build_codebook.extract_features(
-            encoder, train, "cpu", MagicMock(), split="train", tokens_per_night=5, seed=args.seed
+            encoder, [samples], "cpu", MagicMock(), split="train", tokens_per_night=5, seed=args.seed
         )
 
     original = sample()
@@ -275,3 +279,75 @@ def test_codebook_rejects_split_overlap_before_encoding(args, monkeypatch):
         build_codebook.build_codebooks(args)
     wb.init.assert_not_called()
     assert not (args.output_dir / "success.json").exists()
+
+
+def test_codebook_shards_match_one_device_and_refit_without_encoder(args, monkeypatch):
+    wb = MagicMock()
+    monkeypatch.setattr(build_codebook, "wandb", wb)
+    original = args.output_dir
+    build_codebook.build_codebooks(args)
+    sharded = original.parent / "two-devices"
+    args.output_dir = sharded
+    args.devices = 2
+    build_codebook.build_codebooks(args)
+    cache = sharded / "features"
+    manifest = json.loads((cache / "manifest.json").read_text())
+    reference = json.loads((original / "features/manifest.json").read_text())
+    assert "private-" not in str(manifest) and str(original.parent) not in str(manifest)
+    assert [p["nights"] for p in manifest["shards"]["train"]] == [2, 1]
+    assert [p["nights"] for p in manifest["shards"]["val"]] == [2]
+    for split in ("train", "val"):
+        expected = build_codebook._read_features(original / "features", reference, split)
+        actual = build_codebook._read_features(cache, manifest, split)
+        assert expected.lengths == actual.lengths
+        assert torch.equal(expected.x, actual.x)
+        for name in expected.labels:
+            assert torch.equal(expected.labels[name], actual.labels[name])
+    for file in ("scores.csv", "quantization.csv"):
+        pd.testing.assert_frame_equal(pd.read_csv(original / file), pd.read_csv(sharded / file))
+    assert wb.init.call_count == 2
+    args.devices = 1
+    args.output_dir = original.parent / "refit"
+    args.features_dir = cache
+    args.pretrain_data_index.unlink()
+    args.pretrain_data_index = None
+    cfg = yaml.safe_load(args.config.read_text())
+    cfg["codebook"]["num_codes"] = [2]
+    args.config.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setattr(build_codebook, "load_frozen_encoder", MagicMock(side_effect=AssertionError))
+    build_codebook.build_codebooks(args)
+    scores = pd.read_csv(sharded / "scores.csv")
+    pd.testing.assert_frame_equal(
+        pd.read_csv(args.output_dir / "scores.csv"), scores[scores.num_codes != 3].reset_index(drop=True)
+    )
+    assert json.loads((args.output_dir / "success.json").read_text())["features_sha256"] == file_sha256(
+        cache / "manifest.json"
+    )
+
+
+def test_codebook_rejects_incompatible_or_incomplete_cache(args, monkeypatch):
+    monkeypatch.setattr(build_codebook, "wandb", MagicMock())
+    build_codebook.build_codebooks(args)
+    args.features_dir = args.output_dir / "features"
+    args.pretrain_data_index = None
+    args.output_dir = args.output_dir.parent / "invalid"
+    args.seed += 1
+    with pytest.raises(ValueError, match="seed"):
+        build_codebook.build_codebooks(args)
+    args.seed -= 1
+    original = args.config.read_text()
+    cfg = yaml.safe_load(original)
+    cfg["codebook"]["tokens_per_night"] += 1
+    args.config.write_text(yaml.safe_dump(cfg))
+    with pytest.raises(ValueError, match="tokens_per_night"):
+        build_codebook.build_codebooks(args)
+    args.config.write_text(original)
+    with (args.features_dir / "train-0.pt").open("ab") as stream:
+        stream.write(b"corrupt")
+    with pytest.raises(ValueError, match="SHA-256"):
+        build_codebook.build_codebooks(args)
+    assert not (args.output_dir / "success.json").exists()
+    (args.features_dir / "manifest.json").unlink()
+    args.output_dir = args.output_dir.parent / "incomplete"
+    with pytest.raises(FileNotFoundError, match="manifest.json"):
+        build_codebook.build_codebooks(args)
