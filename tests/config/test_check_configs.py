@@ -422,8 +422,17 @@ def test_a_declared_variant_is_rejected_for_sleep2stat(tmp_path: Path):
             check_config_file(stat, variant)
 
 
-def test_check_config_file_accepts_sleep2world_pretrain():
-    check_config_file(REPO_ROOT / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml")
+@pytest.mark.parametrize("kind", ["pretrain", "codebook"])
+def test_check_config_file_accepts_sleep2world_configs(kind):
+    check_config_file(REPO_ROOT / "configs" / "sleep2world" / f"sleep2world_large_{kind}.yaml")
+
+
+def test_declared_sleep2world_codebook_uses_its_loader(tmp_path):
+    raw = yaml.safe_load((REPO_ROOT / "configs/sleep2world/sleep2world_large_codebook.yaml").read_text())
+    raw["codebook"]["normalization"] = ["unsupported"]
+    path = _write_yaml(tmp_path / "config.yaml", raw)
+    with pytest.raises(ValueError, match="codebook.normalization"):
+        check_config_file(path, "sleep2world")
 
 
 def test_declarable_variants_are_the_model_variants():

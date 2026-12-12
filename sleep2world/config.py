@@ -435,6 +435,59 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
 
 
 @dataclass
+class CodebookConfig:
+    num_codes: list[int]
+    normalization: list[str]
+    tokens_per_night: int
+
+    def __post_init__(self):
+        _positive_int(self.tokens_per_night, "codebook.tokens_per_night")
+        if (
+            not isinstance(self.num_codes, list)
+            or not self.num_codes
+            or any(type(k) is not int or k < 2 for k in self.num_codes)
+        ):
+            raise ValueError("codebook.num_codes must be a non-empty list of integers >= 2.")
+        if (
+            not isinstance(self.normalization, list)
+            or not self.normalization
+            or any(mode not in ("none", "l2") for mode in self.normalization)
+        ):
+            raise ValueError("codebook.normalization must be a non-empty list of none or l2.")
+        for key in ("num_codes", "normalization"):
+            values = getattr(self, key)
+            if len(set(values)) != len(values):
+                raise ValueError(f"codebook.{key} must not contain duplicates.")
+
+
+@dataclass
+class CodebookDataConfig:
+    max_tokens: int
+    subject_column: str | None = None
+
+    def __post_init__(self):
+        _positive_int(self.max_tokens, "data.max_tokens")
+        if self.subject_column is not None and (
+            not isinstance(self.subject_column, str) or not self.subject_column.strip()
+        ):
+            raise ValueError("data.subject_column must be a non-empty column name or null.")
+
+
+@dataclass
+class CodebookConfigBundle:
+    codebook: CodebookConfig
+    data: CodebookDataConfig
+
+
+def load_codebook_config(path: str | Path) -> CodebookConfigBundle:
+    root = _keys(yaml.safe_load(Path(path).read_text()), "config", ("codebook", "data"))
+    return CodebookConfigBundle(
+        codebook=_construct(CodebookConfig, root["codebook"], "codebook"),
+        data=_construct(CodebookDataConfig, root["data"], "data"),
+    )
+
+
+@dataclass
 class TemporalAggConfig:
     name: str
 

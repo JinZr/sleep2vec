@@ -23,7 +23,14 @@ def collate_nights(samples, channel_names, view_generator=None, *, deterministic
         "tokens": tokens,
         "available_channel_mask": available,
     }
-    if view_generator is None:
+    if "probe_labels" in samples[0]:
+        batch["probe_labels"] = pad_sequence([s["probe_labels"] for s in samples], batch_first=True, padding_value=-1)
+    if "probe_events" in samples[0]:
+        batch["probe_events"] = {
+            name: pad_sequence([s["probe_events"][name] for s in samples], batch_first=True, padding_value=-1)
+            for name in samples[0]["probe_events"]
+        }
+    if view_generator is None and "labels" in samples[0]:
         labels = [sample["labels"] for sample in samples]
         batch["labels"] = (
             pad_sequence(labels, batch_first=True, padding_value=-1) if labels[0].ndim else torch.stack(labels)
@@ -36,16 +43,7 @@ def collate_nights(samples, channel_names, view_generator=None, *, deterministic
                 batch[name] = torch.tensor([s["metadata"][name] for s in samples], dtype=torch.float32)
         elif "tst" in samples[0]:
             batch["tst"] = torch.tensor([s["tst"] for s in samples], dtype=torch.float64)
-    else:
-        if "probe_labels" in samples[0]:
-            batch["probe_labels"] = pad_sequence(
-                [s["probe_labels"] for s in samples], batch_first=True, padding_value=-1
-            )
-        if "probe_events" in samples[0]:
-            batch["probe_events"] = {
-                name: pad_sequence([s["probe_events"][name] for s in samples], batch_first=True, padding_value=-1)
-                for name in samples[0]["probe_events"]
-            }
+    if view_generator is not None:
         generators = []
         for night_id in ids:
             if deterministic:

@@ -296,6 +296,9 @@ def check_config_file(path: Path, variant: str | None = None) -> None:
     resolved = _resolve_config_variant(path, config_data, variant)
     if resolved.preset_module is None:
         config_module = import_module(resolved.config_module)
+        if resolved == CONFIG_VARIANTS["sleep2world"] and "codebook" in config_data:
+            config_module.load_codebook_config(path)
+            return
         loader = config_module.load_finetune_config if "finetune" in config_data else config_module.load_pretrain_config
         config_module.validate_model_config(loader(path).model)
         return

@@ -287,6 +287,7 @@ jobs:
             tests/variants/test_sleep2world_namespace.py \
             tests/sleep2world/test_sleep2world_ahi_data.py \
             tests/sleep2world/test_sleep2world_ahi_metrics.py \
+            tests/sleep2world/test_sleep2world_codebook.py \
             tests/sleep2world/test_sleep2world_config.py \
             tests/sleep2world/test_sleep2world_downstream_model.py \
             tests/sleep2world/test_sleep2world_finetune_cli.py \

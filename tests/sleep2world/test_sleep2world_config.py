@@ -6,9 +6,16 @@ import pytest
 import yaml
 
 from sleep2world.common import apply_finetune_config, apply_task_flags, dump_cli_args_yaml
-from sleep2world.config import TaskConfig, load_adapt_config, load_finetune_config, load_pretrain_config
+from sleep2world.config import (
+    TaskConfig,
+    load_adapt_config,
+    load_codebook_config,
+    load_finetune_config,
+    load_pretrain_config,
+)
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
+CODEBOOK_PATH = CONFIG_PATH.with_name("sleep2world_large_codebook.yaml")
 FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yaml")
 FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
 INFILL_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_infill_age_ppg.yaml")
@@ -32,6 +39,60 @@ def test_example_config_header(path):
     ]
     header = takewhile(lambda line: line.startswith("#"), path.read_text().splitlines())
     assert [line for line in header if line in headings] == headings
+
+
+def test_codebook_comparisons_and_optional_subject_metadata(tmp_path):
+    config = load_codebook_config(CODEBOOK_PATH)
+    assert config.codebook.num_codes == [64, 128, 256, 1024]
+    assert config.codebook.normalization == ["none", "l2"]
+    assert config.codebook.tokens_per_night == 64
+    assert config.data.max_tokens == 1535
+    assert config.data.subject_column is None
+    raw = yaml.safe_load(CODEBOOK_PATH.read_text())
+    raw["data"]["subject_column"] = "participant"
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    assert load_codebook_config(path).data.subject_column == "participant"
+
+
+@pytest.mark.parametrize(
+    ("block", "key", "value"),
+    [
+        ("codebook", "num_codes", 128),
+        ("codebook", "num_codes", []),
+        ("codebook", "num_codes", [1]),
+        ("codebook", "num_codes", [32.5]),
+        ("codebook", "num_codes", [32, 32]),
+        ("codebook", "normalization", "none"),
+        ("codebook", "normalization", []),
+        ("codebook", "normalization", ["unknown"]),
+        ("codebook", "normalization", ["l2", "l2"]),
+        ("codebook", "tokens_per_night", 0),
+        ("data", "max_tokens", 0),
+        ("data", "subject_column", True),
+        ("data", "subject_column", " "),
+        ("data", "input_channels", ["ppg"]),
+    ],
+)
+def test_invalid_codebook_config(tmp_path, block, key, value):
+    raw = yaml.safe_load(CODEBOOK_PATH.read_text())
+    raw[block][key] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"{block}.{key}"):
+        load_codebook_config(path)
+
+
+def test_codebook_requires_explicit_sampling_and_takes_model_from_checkpoint(tmp_path):
+    raw = yaml.safe_load(CODEBOOK_PATH.read_text())
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({**raw, "model": {}}))
+    with pytest.raises(ValueError, match="Unknown key config.model"):
+        load_codebook_config(path)
+    del raw["codebook"]["tokens_per_night"]
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="Missing required key codebook.tokens_per_night"):
+        load_codebook_config(path)
 
 
 def test_large_pretrain_config():

@@ -1,0 +1,20 @@
+# Purpose:
+#   Compare codebooks fitted to the same sample of frozen EMA teacher embeddings.
+# Run with:
+#   Pass this file to sleep2world.build_codebook with --config. Supply the pretraining checkpoint with
+#   --pretrained-backbone-path, a fresh --output-dir, a --seed and exactly one of --pretrain-preset-path
+#   or --pretrain-data-index.
+# Fixed by contract:
+#   The checkpoint supplies the model and channels. Only training nights contribute to fitting.
+#   All fields below are required. The optional data.subject_column names the metadata field used to measure
+#   subject association. Omit it when that information is unavailable.
+# Example starting values:
+#   Compare each size with both raw and L2-normalized embeddings, sampling up to 64 tokens per training night.
+# Resulting checkpoint:
+#   The build writes a separate frozen codebook for each combination and leaves teacher weights unchanged.
+codebook:
+  num_codes: [64, 128, 256, 1024]
+  normalization: [none, l2]
+  tokens_per_night: 64
+data:
+  max_tokens: 1535
