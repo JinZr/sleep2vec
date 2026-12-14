@@ -88,6 +88,39 @@ def example(tmp_path, monkeypatch, request):
 
 
 @pytest.mark.parametrize("example", [1], indirect=True)
+@pytest.mark.parametrize("with_chunks", [True, False])
+def test_alignment_recomputation_keeps_all_history_gradients(example, with_chunks):
+    module, batch, _, _ = example
+    model = module.model.eval()
+    views = batch["views"]
+    # Repeat these three real histories to cross the recomputation boundary with a short final group.
+    views["alignment_channel_mask"] = views["alignment_channel_mask"].repeat(2, 1, 1)
+    for key in ("night", "visible_len", "view_type"):
+        views[key] = views[key].repeat(2)
+    views["visible_pos"] = views["visible_pos"].repeat(2, 1)
+    if with_chunks:
+        views["chunk_tokens"] = torch.arange(len(views["night"])) % 4 + 1
+    split = model.encode_alignment_history(batch)
+    with torch.no_grad():
+        whole = model.encode_alignment_history(batch)
+    torch.testing.assert_close(split, whole)
+    rows = views["view_type"] >= 2
+    lengths = views["visible_len"][rows]
+    positions = views["visible_pos"][rows, : lengths.max()]
+    valid = torch.arange(positions.size(1)) < lengths[:, None]
+    inputs, *_ = model._hierarchical_inputs(
+        batch, views["night"][rows], positions, valid, views["alignment_channel_mask"].flatten(0, 1)
+    )
+    chunks = views["chunk_tokens"][rows] if with_chunks else None
+    reference = model.encode_inputs(inputs, positions, valid, chunks)[valid]
+    direction = torch.randn_like(reference)
+    weights = (model.embedding_projection.weight, model.encoder.encoder.layer[0].attention.self_attention.value.weight)
+    expected = torch.autograd.grad(reference, weights, direction)
+    actual = torch.autograd.grad(split, weights, direction)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("example", [1], indirect=True)
 def test_mixed_alignment_routes_gradients_without_replacing_prediction_channels(example):
     module, batch, _, _ = example
     module.eval()

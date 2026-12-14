@@ -269,12 +269,19 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
         channels = views["alignment_channel_mask"].flatten(0, 1)
         inputs, _, _, _ = self._hierarchical_inputs(batch, views["night"][history], positions, valid, channels)
         chunks = views["chunk_tokens"][history] if "chunk_tokens" in views else None
-        # Recompute the extra histories in backward instead of retaining a second set of temporal activations.
-        if torch.is_grad_enabled():
-            hidden = checkpoint(self.encode_inputs, inputs, positions, valid, chunks, use_reentrant=False)
-        else:
-            hidden = self.encode_inputs(inputs, positions, valid, chunks)
-        return hidden[valid]
+        if not torch.is_grad_enabled():
+            return self.encode_inputs(inputs, positions, valid, chunks)[valid]
+        # Backward recomputes a whole checkpoint while the prediction graph is still live.
+        # Split only independent histories. Projection BatchNorm and negative sampling still see one batch.
+        parts = []
+        for start in range(0, len(inputs), 8):
+            part = slice(start, start + 8)
+            sizes = None if chunks is None else chunks[part]
+            hidden = checkpoint(
+                self.encode_inputs, inputs[part], positions[part], valid[part], sizes, use_reentrant=False
+            )
+            parts.append(hidden[valid[part]])
+        return torch.cat(parts)
 
     def predict_views(self, hidden, views):
         prediction = None
