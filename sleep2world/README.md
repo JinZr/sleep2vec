@@ -2,7 +2,7 @@
 
 This standalone package trains a fused RoFormer encoder on whole nights. The downstream model can initialize the encoder from a pretraining checkpoint’s EMA teacher and use a configured subset of sensors. The [PPG stage-5 config](../configs/sleep2world/sleep2world_large_finetune_stage5_ppg.yaml) pairs PPG inputs with token-level stage labels. Pretraining, finetuning and inference have package-local CLIs. Set `variant: sleep2world` in managed finetuning, inference, and hyperparameter tuning recipes. Pretraining runs directly.
 
-## Paradigm
+## Standard pretraining
 
 One sample represents one night, loaded once with all available channels and capped at the first `data.max_tokens` 30-second tokens. Each time step produces one encoder input. Masked attention pools the visible channels’ tokenizer outputs, using learned channel IDs in the keys, and a linear projection maps the result to the backbone width.
 
@@ -30,6 +30,26 @@ The [large pretraining config](../configs/sleep2world/sleep2world_large_pretrain
 For dynamic chunk attention in pretraining or adaptation, set `model.backbone.chunk_attention` with `full_attention_ratio` and `chunk_tokens: [min, max]`. Each student view uses full attention with the specified probability (from 0 up to, but excluding, 1). Other views draw a chunk size uniformly from the inclusive range. Chunks start at multiples of that size on the night's timeline. A token sees valid tokens in its own chunk and all earlier chunks. A size of 1 allows no lookahead. The EMA teacher always uses full attention for training targets, and the predictor keeps its bidirectional attention. Omitting the block gives full attention to every view. Validation samples the same mixture deterministically, so its loss is not directly comparable to a full-attention run's loss.
 
 For downstream use, set the optional positive integer `model.backbone.chunk_tokens` in the finetuning YAML. It applies in training, validation and inference, including inside forecast windows. Omit it for offline full attention. Pretraining warm starts can change the attention policy; pretraining and adaptation resumes require the saved training policy, as does initialization for adaptation. Finetuning from pretrained weights can select any chunk size or full attention. A size outside the pretrained range, or a chunk size applied to a full-attention checkpoint, produces a warning. Resuming finetuning, testing and averaging downstream checkpoints require the saved downstream backbone, including its chunk size. Older checkpoints have no chunk setting.
+
+## Hierarchical pretraining
+
+The [hierarchical example](../configs/sleep2world/sleep2world_hierarchical_pretrain.yaml) uses the same pretraining entrypoint. Its optional `model.backbone.hierarchy` block selects a different encoder and requires the hierarchical views and all five loss blocks. Keep the same hierarchy and channel definitions for downstream initialization. The original flat configs and checkpoints keep their existing architecture.
+
+Within each 30-second token a channel-specific CNN maps raw samples to 120 frames of width 128 (250 ms per frame). Convolutions span 2, 4 and 8 seconds. Each of eight observations pools its own 15 frames. Four learned queries read the visible observations with their channel and time identities. The encoder alternates temporal attention within each slot and attention across the four slots at each time. The four 256-dimensional slots have no assigned physiological meaning. They concatenate to give the usual 1024-dimensional predictor and downstream input.
+
+All five terms contribute from the first update. The EMA targets use clean signals and full temporal attention. The four views have distinct roles.
+
+| Term | Weight | Inputs and reduction |
+| --- | ---: | --- |
+| Local | 0.25 | In V1, zero a contiguous 1–8 frames in each 30-second token before convolution. Average smooth L1 over the hidden frames and their feature coordinates against clean EMA local features. |
+| Observation | 0.25 | In V1, decode each observation independently to the 15 clean EMA frames in its interval. Average smooth L1 over all those features. |
+| Alignment | 0.10 | Apply InfoNCE to the fused slots before temporal attention. Match the masked local subset V1 to the clean all-channel history V2 at shared times. Only V1 and V2 supply negatives. |
+| State | 1.00 | Reconstruct missing 30-second states from V0, a bidirectional whole-night view with masked blocks and a sampled channel group. |
+| Future | 1.00 | V2 and V3 share a cutoff, history length and targets. V3 uses only `data.views.fixed_channels`, here breath and heartbeat. Predict up to 60 future states from the clean histories. |
+
+V2 and V3 use 30–120 minutes of history and the configured dynamic chunks. V1 covers the last 10 minutes of that history. For short nights, reserve the future block while keeping at least one history token, shortening both as needed. State and Future share the residual scaling, floor and smooth L1 threshold in `loss.state`. For this config `h4`, `h20` and `h60` denote **disjoint** lead bands of 1–4, 5–20 and 21–60 tokens. Each nonempty band contributes one mean to Future. Compare the lead-specific probes across runs, since the original pretraining recipe reports overlapping blocks.
+
+The example records `train_` and `val_` losses for local, observation, alignment (logged as `contrastive_loss`), state and future. The validation plot `val_hierarchy` shows those terms alongside all-channel EMA slot cosine, within-night variance and effective rank. Every 250 optimizer steps rank zero reuses the first two training nights and their masks from this process to measure each weighted loss's gradient on the shared tokenizers in eval mode. The `train_hierarchy_gradients` plot shows gradient norms and pairwise cosines. A zero norm leaves the cosine undefined. These measurements do not accumulate optimizer gradients. The optional `eval_visualizations.hierarchy.enabled` switch controls both images.
 
 ## Run pretraining
 
@@ -60,7 +80,9 @@ To monitor contrastive alignment, set `eval_visualizations.contrastive_heatmap.e
 
 ### Online sleep-staging probe
 
-Add an optional top-level YAML block such as `probe: {label_name: stage5}` to pretraining or adaptation. Choose `stage3`, `stage4`, or `stage5`. Each epoch a linear least-squares classifier fits the teacher features of scored 30-second tokens from the training nights and predicts stages on the original validation nights. Nights without scores still participate in pretraining. When a multi-night cohort is split by night, a validation subject may have other nights in training. This applies to 105 of the 223 validation nights in the PSG5 whole-night preset. The scores measure generalization to held-out nights. Assessing generalization to unseen subjects requires a subject-level split. During pretraining the teacher sees all available channels, and staging performance primarily reflects EEG where available. During adaptation it sees only available legacy channels.
+Add an optional top-level YAML block such as `probe: {label_name: stage5}` to pretraining or adaptation. Choose `stage3`, `stage4`, or `stage5`. Each epoch a linear least-squares classifier fits the teacher features of scored 30-second tokens from the training nights and predicts stages on the original validation nights. Nights without scores still participate in pretraining. When a multi-night cohort is split by night, a validation subject may have other nights in training. This applies to 105 of the 223 validation nights in the PSG5 whole-night preset. The scores measure generalization to held-out nights. Assessing generalization to unseen subjects requires a subject-level split. By default the probes use the teacher's available channels (legacy channels during adaptation). Set optional `probe.input_channels` to restrict all current and future readouts before fusion. Each night must have every requested signal. Probe labels and channel selection never affect the training views.
+
+The hierarchical example sets both `probe.input_channels` and the independent training field `data.views.fixed_channels` to `[breath, heartbeat]`. The probes fit and score offline recognition, causal recognition with `chunk_tokens: 1`, and matched predictions at 30 seconds, 2, 10 and 30 minutes. Forecasts re-encode a truncated 120-minute history using full attention inside that history. Offline and copy references use the same two channels. Probe images carry the sensor names as W&B captions. The training teacher still uses all available channels.
 
 Set `eval_visualizations.probe_feature_planes.enabled: false` to skip the LDA/PCA image while retaining the probe metrics. The image defaults to enabled when a probe is configured.
 

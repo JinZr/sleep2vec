@@ -12,6 +12,8 @@ _EPOCH_RE = re.compile(r"epoch[=\-](\d+)")
 # Lightning's periodic checkpoints; `best-epoch=NN.ckpt`, `best.ckpt` and `last.ckpt` copy one of them.
 _PERIODIC_CKPT_RE = re.compile(r"epoch=(\d+)(?:-step=\d+)?\.ckpt")
 _CHANNEL_EMBEDDING = "fusion.channel_embedding.weight"
+_PRETRAIN_HEADS = ("proj_head.", "local_head.", "observation_head.")
+ENCODER_EXCLUDED_PREFIXES = _PRETRAIN_HEADS + ("predictor.",)
 
 
 @dataclass
@@ -95,15 +97,15 @@ def validate_checkpoint_channels(checkpoint, model_config) -> None:
 
 def checkpoint_model_config(model_config):
     stored = asdict(model_config)
-    for key in ("chunk_attention", "chunk_tokens"):
+    for key in ("chunk_attention", "chunk_tokens", "hierarchy"):
         if stored["backbone"][key] is None:
             del stored["backbone"][key]
     return stored
 
 
 def _checkpoint_backbone(checkpoint):
-    # Checkpoints saved before chunk attention used full attention.
-    return {"chunk_attention": None, "chunk_tokens": None, **checkpoint["model_config"]["backbone"]}
+    # Earlier checkpoints had a flat, full-attention backbone.
+    return {"chunk_attention": None, "chunk_tokens": None, "hierarchy": None, **checkpoint["model_config"]["backbone"]}
 
 
 def validate_pretrain_resume_checkpoint(checkpoint, model_config) -> None:
@@ -168,7 +170,7 @@ def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> d
                 chunk_tokens,
                 bounds,
             )
-    excluded = ("proj_head.", "predictor.") if model_config.predictor is None else ("proj_head.",)
+    excluded = ENCODER_EXCLUDED_PREFIXES if model_config.predictor is None else _PRETRAIN_HEADS
     return {name: value for name, value in state.items() if not name.startswith(excluded)}
 
 

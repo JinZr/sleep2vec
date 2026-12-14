@@ -5,7 +5,7 @@ from sklearn.cluster import MiniBatchKMeans
 import torch
 import torch.nn.functional as F
 
-from sleep2world.checkpoints import extract_pretrain_init_state_dict, load_checkpoint
+from sleep2world.checkpoints import ENCODER_EXCLUDED_PREFIXES, extract_pretrain_init_state_dict, load_checkpoint
 from sleep2world.config import _build_model_config
 from sleep2world.pretrain_model import Sleep2worldEncoder
 
@@ -24,7 +24,7 @@ def load_frozen_encoder(path):
     model = _build_model_config(checkpoint["model_config"])
     encoder = Sleep2worldEncoder(model.channels, model.backbone)
     encoder.load_state_dict(
-        {k: v for k, v in state.items() if not k.startswith(("proj_head.", "predictor."))}, strict=True
+        {k: v for k, v in state.items() if not k.startswith(ENCODER_EXCLUDED_PREFIXES)}, strict=True
     )
     return encoder.eval().requires_grad_(False), model
 

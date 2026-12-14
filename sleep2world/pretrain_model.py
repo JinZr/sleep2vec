@@ -1,14 +1,21 @@
 import torch
 from torch import nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from sleep2world.builders import build_encoder_factory, build_projection, build_tokenizers_and_dim
 from sleep2world.config import BackboneConfig, ChannelConfig, ModelConfig
 from sleep2world.modules.channel_fusion import ChannelSetFusion
+from sleep2world.modules.hierarchy import FactorizedEncoder, MultiscaleTokenizer, SlotFusion
 from sleep2world.modules.predictor import LatentPredictor
 
 
 def _view_groups(views):
-    for mask in (~views["is_crop"], views["is_crop"]):
+    masks = (~views["is_crop"], views["is_crop"])
+    if "view_type" in views:
+        kind = views["view_type"]
+        masks = (kind == 0, kind == 1, kind >= 2)
+    for mask in masks:
         rows = torch.where(mask)[0]
         if rows.numel():
             lengths = views["visible_len"][rows]
@@ -18,16 +25,30 @@ def _view_groups(views):
 class Sleep2worldEncoder(nn.Module):
     def __init__(self, channels: list[ChannelConfig], backbone_config: BackboneConfig):
         super().__init__()
+        self.hierarchy = backbone_config.hierarchy
+        if self.hierarchy is not None:
+            self.tokenizer_mapping = nn.ModuleDict(
+                {ch.name: MultiscaleTokenizer(ch, self.hierarchy) for ch in channels}
+            )
+            self.fusion = SlotFusion(channels, backbone_config)
+            self.encoder = FactorizedEncoder(backbone_config)
+            width = backbone_config.hidden_size // self.hierarchy.num_slots
+            self.embedding_projection = nn.Linear(width, width)
+            return
         tokenizers, feature_dim = build_tokenizers_and_dim(channels, device="cpu")
         self.tokenizer_mapping = nn.ModuleDict(tokenizers)
         self.fusion = ChannelSetFusion(feature_dim, len(tokenizers))
         self.encoder, hidden_size = build_encoder_factory(backbone_config).build()
         self.embedding_projection = nn.Linear(feature_dim, hidden_size)
 
+    @staticmethod
+    def _channel_starts(batch):
+        counts = batch["length"][:, None] * batch["available_channel_mask"]
+        return counts.cumsum(dim=0) - counts
+
     def _tokenize(self, batch, time_mask):
         channel_mask = batch["available_channel_mask"]
-        counts = batch["length"][:, None] * channel_mask
-        starts = counts.cumsum(dim=0) - counts
+        starts = self._channel_starts(batch)
         by_channel = {}
         for i, (name, tokenizer) in enumerate(self.tokenizer_mapping.items()):
             nights, times = (channel_mask[:, i, None] & time_mask).nonzero(as_tuple=True)
@@ -45,6 +66,66 @@ class Sleep2worldEncoder(nn.Module):
         missing = present.new_zeros(()).expand_as(present)
         return torch.stack([by_channel.get(name, missing) for name in self.tokenizer_mapping], dim=2)
 
+    def _fuse_block(self, tokens, offsets, channels, frame_masks, teacher):
+        observations = None
+        local_error = observation_error = 0
+        for i, (name, tokenizer) in enumerate(self.tokenizer_mapping.items()):
+            cells = torch.where(channels[:, i])[0]
+            if not cells.numel():
+                continue
+            indices = offsets[cells, i]
+            if frame_masks is None:
+                # Multiple unmasked views can share the same channel at the same time.
+                unique, inverse = indices.unique(return_inverse=True)
+                _, pooled = tokenizer(tokens[name][unique])
+                pooled = pooled[inverse]
+            else:
+                mask = frame_masks[cells]
+                raw = tokens[name][indices]
+                frames = raw.unflatten(-1, (self.hierarchy.frames_per_token, -1))
+                local, pooled = tokenizer(frames.masked_fill(mask[..., None], 0).flatten(1))
+                if teacher is not None:
+                    with torch.no_grad():
+                        target = teacher.tokenizer_mapping[name].local_features(raw)
+                    local_error = local_error + F.smooth_l1_loss(
+                        self.local_head(local[mask]), target[mask], reduction="sum"
+                    )
+                    decoded = self.observation_head(pooled).reshape_as(target)
+                    observation_error = observation_error + F.smooth_l1_loss(decoded, target, reduction="sum")
+            if observations is None:
+                observations = pooled.new_zeros(len(channels), channels.size(1), *pooled.shape[1:])
+            observations[cells, i] = pooled
+        fused = self.fusion(observations, channels)
+        return self.embedding_projection(fused).flatten(1), local_error, observation_error
+
+    def _hierarchical_inputs(self, batch, night, positions, valid, channels, *, local_mask=None, teacher=None):
+        rows, slots = valid.nonzero(as_tuple=True)
+        # Keep overlapping views together and bound live frame activations independently of night length.
+        order = (night[rows] * batch["length"].max() + positions[rows, slots]).argsort()
+        rows, slots = rows[order], slots[order]
+        offsets = self._channel_starts(batch)[night[rows]] + positions[rows, slots, None]
+        present = channels[rows]
+        masks = None if local_mask is None else local_mask[rows, slots]
+        inputs = []
+        local_error = observation_error = 0
+        for start in range(0, len(rows), 512):
+            part = slice(start, start + 512)
+            args = (batch["tokens"], offsets[part], present[part], None if masks is None else masks[part], teacher)
+            if torch.is_grad_enabled():
+                fused, local, observation = checkpoint(self._fuse_block, *args, use_reentrant=False)
+            else:
+                fused, local, observation = self._fuse_block(*args)
+            inputs.append(fused)
+            local_error = local_error + local
+            observation_error = observation_error + observation
+        dense = inputs[0].new_zeros(*positions.shape, inputs[0].size(-1))
+        dense[rows, slots] = torch.cat(inputs)
+        if teacher is not None:
+            per_cell = present.sum(1) * self.hierarchy.local_dim
+            local_error = local_error / (per_cell * masks.sum(1)).sum()
+            observation_error = observation_error / (per_cell.sum() * self.hierarchy.frames_per_token)
+        return dense, local_error, observation_error
+
     def encode_inputs(self, inputs, position_ids, attention_mask, chunk_tokens=None):
         if chunk_tokens is not None:
             block = position_ids // torch.as_tensor(chunk_tokens, device=position_ids.device).reshape(-1, 1)
@@ -59,6 +140,12 @@ class Sleep2worldEncoder(nn.Module):
         length = batch["length"]
         positions = torch.arange(int(length.max()), device=length.device).expand(len(length), -1)
         attention_mask = positions < length[:, None]
+        if self.hierarchy is not None:
+            night = torch.arange(len(length), device=length.device)
+            inputs, _, _ = self._hierarchical_inputs(
+                batch, night, positions, attention_mask, batch["available_channel_mask"]
+            )
+            return inputs, positions, attention_mask
         channel_tokens = self._tokenize(batch, attention_mask)
         fused = self.fusion(channel_tokens, batch["available_channel_mask"])
         return self.embedding_projection(fused), positions, attention_mask
@@ -67,6 +154,8 @@ class Sleep2worldEncoder(nn.Module):
         return self.encode_inputs(*self.night_inputs(batch), chunk_tokens=chunk_tokens)
 
     def encode_views(self, batch):
+        if self.hierarchy is not None:
+            return self.encode_hierarchical_views(batch, teacher=None)[0]
         views = batch["views"]
         positions = views["visible_pos"]
         attention_mask = torch.arange(positions.size(1), device=positions.device) < views["visible_len"][:, None]
@@ -92,6 +181,44 @@ class Sleep2worldEncoder(nn.Module):
             hidden[rows, :width] = encoded
         return hidden
 
+    def encode_hierarchical_views(self, batch, teacher):
+        views = batch["views"]
+        positions = views["visible_pos"]
+        chunks = views.get("chunk_tokens")
+        local_rows = views["view_type"] == 1 if "view_type" in views else torch.zeros_like(views["is_crop"])
+        fused = None
+        local_loss = observation_loss = None
+        for masked, mask in ((False, ~local_rows), (True, local_rows)):
+            rows = torch.where(mask)[0]
+            if not rows.numel():
+                continue
+            lengths = views["visible_len"][rows]
+            width = int(lengths.max())
+            valid = torch.arange(width, device=positions.device) < lengths[:, None]
+            inputs, local, observation = self._hierarchical_inputs(
+                batch,
+                views["night"][rows],
+                positions[rows, :width],
+                valid,
+                views["channel_mask"][rows],
+                local_mask=views["local_mask"] if masked else None,
+                teacher=teacher if masked else None,
+            )
+            if masked:
+                local_loss, observation_loss = local, observation
+            if fused is None:
+                fused = inputs.new_zeros(*positions.shape, inputs.size(-1))
+            fused[rows, :width] = inputs
+        hidden = None
+        for rows, pos, lengths in _view_groups(views):
+            width = pos.size(1)
+            valid = torch.arange(width, device=positions.device) < lengths[:, None]
+            encoded = self.encode_inputs(fused[rows, :width], pos, valid, None if chunks is None else chunks[rows])
+            if hidden is None:
+                hidden = encoded.new_zeros(*positions.shape, encoded.size(-1))
+            hidden[rows, :width] = encoded
+        return hidden, local_loss, observation_loss, fused
+
 
 class Sleep2worldPretrainModel(Sleep2worldEncoder):
     def __init__(self, model_config: ModelConfig):
@@ -104,15 +231,24 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
             model_config.backbone.attention_backend,
             self.encoder.config.max_position_embeddings,
         )
+        if self.hierarchy is not None:
+            dim = self.hierarchy.local_dim
+            group = self.hierarchy.frames_per_token // self.hierarchy.observation_tokens
+            self.local_head = nn.Linear(dim, dim)
+            self.observation_head = nn.Linear(hidden_size // self.hierarchy.num_slots, group * dim)
 
     def predict_views(self, hidden, views):
         prediction = None
         for rows, pos, visible_len in _view_groups(views):
             target_len = views["target_len"][rows]
             width = int(target_len.max())
+            if self.hierarchy is not None and not width:
+                continue
             targets = views["target_pos"][rows, :width]
             predicted = self.predictor(hidden[rows, : pos.size(1)], pos, visible_len, targets, target_len)
             if prediction is None:
                 prediction = predicted.new_zeros((*views["target_pos"].shape, predicted.size(-1)))
             prediction[rows, :width] = predicted
+        if prediction is None:
+            return hidden.new_zeros((*views["target_pos"].shape, hidden.size(-1)))
         return prediction

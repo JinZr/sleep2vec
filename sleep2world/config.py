@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, InitVar, dataclass, field, fields
 import math
 from pathlib import Path
 from typing import Any
@@ -21,9 +21,10 @@ def _keys(raw, path, required=(), optional=()):
     return raw
 
 
-def _construct(cls, raw, path):
-    required = [f.name for f in fields(cls) if f.default is MISSING and f.default_factory is MISSING]
-    return cls(**_keys(raw, path, required, [f.name for f in fields(cls)]))
+def _construct(cls, raw, path, **derived):
+    options = [f for f in fields(cls) if f.name not in derived]
+    required = [f.name for f in options if f.default is MISSING and f.default_factory is MISSING]
+    return cls(**_keys(raw, path, required, [f.name for f in options]), **derived)
 
 
 def _positive_int(value, path):
@@ -83,6 +84,20 @@ class ChunkAttentionConfig:
 
 
 @dataclass
+class HierarchyConfig:
+    num_slots: int
+    local_dim: int
+    frames_per_token: int
+    observation_tokens: int
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            _positive_int(value, f"model.backbone.hierarchy.{name}")
+        if self.frames_per_token % self.observation_tokens:
+            raise ValueError("model.backbone.hierarchy.frames_per_token must be divisible by observation_tokens.")
+
+
+@dataclass
 class BackboneConfig:
     name: str
     hidden_size: int
@@ -93,6 +108,7 @@ class BackboneConfig:
     config_overrides: dict[str, Any] = field(default_factory=dict)
     chunk_attention: ChunkAttentionConfig | None = None
     chunk_tokens: int | None = None
+    hierarchy: HierarchyConfig | None = None
 
     def __post_init__(self):
         if self.name != "roformer":
@@ -110,6 +126,15 @@ def _build_backbone_config(raw, *, pretrain):
         cfg.chunk_attention = _construct(ChunkAttentionConfig, raw["chunk_attention"], "model.backbone.chunk_attention")
     if "chunk_tokens" in raw:
         _positive_int(cfg.chunk_tokens, "model.backbone.chunk_tokens")
+    if "hierarchy" in raw:
+        cfg.hierarchy = _construct(HierarchyConfig, raw["hierarchy"], "model.backbone.hierarchy")
+        _positive_int(cfg.num_attention_heads, "model.backbone.num_attention_heads")
+        if cfg.num_attention_heads % cfg.hierarchy.num_slots:
+            raise ValueError("model.backbone.num_attention_heads must be divisible by hierarchy.num_slots.")
+        if cfg.hidden_size % (2 * cfg.num_attention_heads):
+            raise ValueError("model.backbone.hidden_size must give an even width per attention head.")
+        if "embedding_size" in cfg.config_overrides:
+            raise ValueError("model.backbone.config_overrides.embedding_size conflicts with the hierarchy slot width.")
     return cfg
 
 
@@ -159,7 +184,22 @@ def channel_feature_dim(channels: list[ChannelConfig]) -> int:
 
 
 def validate_model_config(model_cfg: ModelConfig | FinetuneModelConfig) -> int:
-    return channel_feature_dim(model_cfg.channels)
+    width = channel_feature_dim(model_cfg.channels)
+    hierarchy = model_cfg.backbone.hierarchy
+    if hierarchy is None:
+        if any(channel.tokenizer.name == "multiscale_cnn" for channel in model_cfg.channels):
+            raise ValueError("multiscale_cnn requires model.backbone.hierarchy.")
+        return width
+    if width * hierarchy.num_slots != model_cfg.backbone.hidden_size:
+        raise ValueError("tokenizer.out_dim must equal model.backbone.hidden_size divided by hierarchy.num_slots.")
+    for channel in model_cfg.channels:
+        if channel.tokenizer.name != "multiscale_cnn" or channel.tokenizer.kwargs != {}:
+            raise ValueError("model.backbone.hierarchy requires tokenizer.name multiscale_cnn and empty kwargs.")
+        if channel.input_dim % hierarchy.frames_per_token:
+            raise ValueError(
+                f"{channel.name}.input_dim must be divisible by model.backbone.hierarchy.frames_per_token."
+            )
+    return width
 
 
 def _build_channels(raw) -> list[ChannelConfig]:
@@ -230,9 +270,46 @@ class ViewsConfig:
 
 
 @dataclass
+class HierarchicalViewsConfig:
+    whole_night_hidden_ratio: list[float]
+    hidden_block_tokens: list[int]
+    local_tokens: int
+    local_mask_frames: list[int]
+    context_tokens: list[int]
+    future_tokens: list[int]
+    channel_groups: dict[str, list[str]]
+    val_seed: int
+    fixed_channels: list[str]
+    frames_per_token: int
+
+    def __post_init__(self):
+        path = "data.views.whole_night_hidden_ratio"
+        bounds = self.whole_night_hidden_ratio
+        if not isinstance(bounds, list) or len(bounds) != 2:
+            raise ValueError(f"{path} requires [lo, hi].")
+        for value in bounds:
+            _ratio(value, path)
+        if bounds[0] > bounds[1]:
+            raise ValueError(f"{path} requires lo <= hi.")
+        for name in ("hidden_block_tokens", "context_tokens", "local_mask_frames"):
+            _context_bounds(getattr(self, name), f"data.views.{name}")
+        if self.local_mask_frames[1] > self.frames_per_token:
+            raise ValueError("data.views.local_mask_frames must fit within frames_per_token.")
+        _positive_int(self.local_tokens, "data.views.local_tokens")
+        if not isinstance(self.future_tokens, list) or not self.future_tokens:
+            raise ValueError("data.views.future_tokens must be a non-empty list.")
+        for horizon in self.future_tokens:
+            _positive_int(horizon, "data.views.future_tokens")
+        if self.future_tokens != sorted(set(self.future_tokens)):
+            raise ValueError("data.views.future_tokens must be strictly increasing.")
+        if type(self.val_seed) is not int:
+            raise ValueError("data.views.val_seed must be an integer.")
+
+
+@dataclass
 class PretrainDataConfig:
     max_tokens: int
-    views: ViewsConfig
+    views: ViewsConfig | HierarchicalViewsConfig
 
     def __post_init__(self):
         _positive_int(self.max_tokens, "data.max_tokens")
@@ -243,10 +320,11 @@ class PredictionLossConfig:
     weight: float
     smooth_l1_beta: float
     sigma_floor: float
+    _path: InitVar[str] = "loss.prediction"
 
-    def __post_init__(self):
+    def __post_init__(self, _path):
         for key, value in vars(self).items():
-            _positive_number(value, f"loss.prediction.{key}")
+            _positive_number(value, f"{_path}.{key}")
 
 
 @dataclass
@@ -257,19 +335,38 @@ class ContrastiveLossConfig:
     within_night_negatives: int
     cross_night_negatives: int
     guard_band_tokens: int
+    _path: InitVar[str] = "loss.contrastive"
 
-    def __post_init__(self):
+    def __post_init__(self, _path):
         if type(self.weight) not in (int, float) or not self.weight >= 0:
-            raise ValueError("loss.contrastive.weight must be non-negative.")
-        _positive_number(self.temperature, "loss.contrastive.temperature")
+            raise ValueError(f"{_path}.weight must be non-negative.")
+        _positive_number(self.temperature, f"{_path}.temperature")
         for key in ("anchors_per_night", "within_night_negatives", "cross_night_negatives", "guard_band_tokens"):
-            _positive_int(getattr(self, key), f"loss.contrastive.{key}")
+            _positive_int(getattr(self, key), f"{_path}.{key}")
 
 
 @dataclass
 class LossConfig:
     prediction: PredictionLossConfig
     contrastive: ContrastiveLossConfig
+
+
+@dataclass
+class LossWeightConfig:
+    weight: float
+
+
+@dataclass
+class HierarchicalLossConfig:
+    state: PredictionLossConfig
+    future: LossWeightConfig
+    local: LossWeightConfig
+    observation: LossWeightConfig
+    alignment: ContrastiveLossConfig
+
+    def __post_init__(self):
+        for name in ("future", "local", "observation"):
+            _positive_number(getattr(self, name).weight, f"loss.{name}.weight")
 
 
 @dataclass
@@ -319,6 +416,7 @@ class ProbeConfig:
     chunk_tokens: int | None = None
     events: list[str] = field(default_factory=list)
     forecast: ForecastProbeConfig | None = None
+    input_channels: list[str] | None = None
 
     def __post_init__(self):
         if not isinstance(self.label_name, str):
@@ -341,12 +439,13 @@ class EvalVisualizationsConfig:
     probe_event_curves: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     probe_event_timeline: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     probe_forecast: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
+    hierarchy: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
 
 
 @dataclass
 class PretrainConfigBundle:
     model: ModelConfig
-    loss: LossConfig
+    loss: LossConfig | HierarchicalLossConfig
     data: PretrainDataConfig
     averaging: ModelAveragingConfig
     probe: ProbeConfig | None = field(default=None, kw_only=True)
@@ -392,12 +491,52 @@ def load_adapt_config(path: str | Path) -> AdaptConfigBundle:
 
 def _parse_pretrain_config(root) -> PretrainConfigBundle:
     model = _build_model_config(root["model"])
+    names = {ch.name for ch in model.channels}
+    probe = _construct(ProbeConfig, root["probe"], "probe") if "probe" in root else None
+
+    def check_channels(channels, path):
+        if (
+            not isinstance(channels, list)
+            or not channels
+            or not all(isinstance(name, str) and name in names for name in channels)
+            or len(set(channels)) != len(channels)
+        ):
+            raise ValueError(f"{path} must be a non-empty list of distinct model.channels names.")
+
+    if probe is not None and "input_channels" in root["probe"]:
+        check_channels(probe.input_channels, "probe.input_channels")
     data = _keys(root["data"], "data", ("max_tokens", "views"))
-    views = _construct(ViewsConfig, data["views"], "data.views")
+    hierarchy = model.backbone.hierarchy
+    if hierarchy is None:
+        views = _construct(ViewsConfig, data["views"], "data.views")
+        raw_loss = _keys(root["loss"], "loss", ("prediction", "contrastive"))
+        loss = LossConfig(
+            prediction=_construct(PredictionLossConfig, raw_loss["prediction"], "loss.prediction"),
+            contrastive=_construct(ContrastiveLossConfig, raw_loss["contrastive"], "loss.contrastive"),
+        )
+    else:
+        if "adapt" in root:
+            raise ValueError("adapt does not support model.backbone.hierarchy.")
+        views = _construct(
+            HierarchicalViewsConfig,
+            data["views"],
+            "data.views",
+            frames_per_token=hierarchy.frames_per_token,
+        )
+        check_channels(views.fixed_channels, "data.views.fixed_channels")
+        raw_loss = _keys(root["loss"], "loss", ("state", "future", "local", "observation", "alignment"))
+        loss = HierarchicalLossConfig(
+            state=_construct(PredictionLossConfig, raw_loss["state"], "loss.state", _path="loss.state"),
+            future=_construct(LossWeightConfig, raw_loss["future"], "loss.future"),
+            local=_construct(LossWeightConfig, raw_loss["local"], "loss.local"),
+            observation=_construct(LossWeightConfig, raw_loss["observation"], "loss.observation"),
+            alignment=_construct(
+                ContrastiveLossConfig, raw_loss["alignment"], "loss.alignment", _path="loss.alignment"
+            ),
+        )
     groups = views.channel_groups
     if not isinstance(groups, dict) or not groups:
         raise ValueError("data.views.channel_groups must be a non-empty mapping.")
-    names = {ch.name for ch in model.channels}
     for group, channels in groups.items():
         if not isinstance(group, str) or not isinstance(channels, list) or not channels:
             raise ValueError(
@@ -406,7 +545,6 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         for channel in channels:
             if not isinstance(channel, str) or channel not in names:
                 raise ValueError(f"data.views.channel_groups.{group} contains unknown channel {channel!r}.")
-    loss = _keys(root["loss"], "loss", ("prediction", "contrastive"))
     averaging = _construct(ModelAveragingConfig, root["model_averaging"], "model_averaging")
     if not averaging.params["enabled"]:
         raise ValueError("model_averaging.params.enabled must be true.")
@@ -420,7 +558,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         if type(plot.enabled) is not bool:
             raise ValueError(f"{path}.enabled must be a boolean.")
     data_config = PretrainDataConfig(max_tokens=data["max_tokens"], views=views)
-    probe = _construct(ProbeConfig, root["probe"], "probe") if "probe" in root else None
+    if visualizations.hierarchy.enabled and hierarchy is None:
+        raise ValueError("eval_visualizations.hierarchy.enabled requires model.backbone.hierarchy.")
     if probe is not None and "chunk_tokens" in root["probe"]:
         _positive_int(probe.chunk_tokens, "probe.chunk_tokens")
     if probe is not None and "forecast" in root["probe"]:
@@ -433,10 +572,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     return PretrainConfigBundle(
         eval_visualizations=visualizations,
         model=model,
-        loss=LossConfig(
-            prediction=_construct(PredictionLossConfig, loss["prediction"], "loss.prediction"),
-            contrastive=_construct(ContrastiveLossConfig, loss["contrastive"], "loss.contrastive"),
-        ),
+        loss=loss,
         data=data_config,
         averaging=averaging,
         probe=probe,

@@ -17,6 +17,15 @@ def latent_prediction_loss(prediction, target, sigma, mask, beta):
     return F.smooth_l1_loss(residual, torch.zeros_like(residual), beta=beta)
 
 
+def hierarchical_prediction_losses(prediction, target, sigma, mask, beta, horizon, bands):
+    state = latent_prediction_loss(prediction, target, sigma, mask & (horizon == 0), beta)
+    # Each lead belongs to one band. Short nights may have no targets in the later bands.
+    masks = [mask & (horizon == k) for k in bands]
+    errors = [latent_prediction_loss(prediction, target, sigma, selected, beta) for selected in masks]
+    active = torch.stack([selected.any() for selected in masks])
+    return state, torch.stack(errors).sum() / active.sum().clamp_min(1)
+
+
 @dataclass
 class ContrastiveSample:
     anchor_view: torch.Tensor

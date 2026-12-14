@@ -1,6 +1,6 @@
 from contextlib import ExitStack, nullcontext
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,7 +18,7 @@ from sleep2vec2.config import load_model_config
 from sleep2vec2.pretrain_model import Sleep2vecPretrainModel
 from sleep2world.averagings.ema import EmaModelAverager
 from sleep2world.callbacks import pair_acc_logger
-from sleep2world.checkpoints import load_adapt_init_weights, load_pretrain_init_weights
+from sleep2world.checkpoints import checkpoint_model_config, load_adapt_init_weights, load_pretrain_init_weights
 from sleep2world.config import (
     AdaptConfig,
     AdaptConfigBundle,
@@ -1432,9 +1432,8 @@ def test_resume_with_matching_channels_preserves_ema_restore(module, pretrain_ch
 
 
 def test_sleep2vec2_checkpoint_initializes_shared_components(bundle, tmp_path):
-    old_config = asdict(bundle.model)
+    old_config = checkpoint_model_config(bundle.model)
     del old_config["predictor"]
-    del old_config["backbone"]["chunk_attention"], old_config["backbone"]["chunk_tokens"]
     old_config["cls"] = {"embedding_type": None, "downstream": "tokens"}
     path = tmp_path / "sleep2vec2.yaml"
     path.write_text(yaml.safe_dump({"model": old_config}))
