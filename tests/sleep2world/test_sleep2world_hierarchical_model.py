@@ -88,18 +88,21 @@ def test_hierarchical_initialization_preserves_temporal_variation(model_and_batc
         assert night[:length].std(0, unbiased=False).mean() > 0.05
 
 
-@torch.no_grad()
-def test_inter_slot_attention_bounds_sdpa_batch_and_preserves_outputs(model_and_batch):
+def test_inter_slot_attention_bounds_sdpa_batch_and_preserves_outputs_and_gradients(model_and_batch):
     model, _ = model_and_batch
-    layer = model.encoder.layers[0]
-    x = torch.randn(4096, 16, 2, 8)
+    layer = model.encoder.layers[0].double()
+    x = torch.randn(1000, 16, 2, 8, dtype=torch.float64, requires_grad=True)
+    inputs = (x, layer.inter_slot.attention.self_attention.value.weight)
+    upstream = torch.randn_like(x)
     expected = torch.cat([layer(part, None, None) for part in x.chunk(2)])
+    expected_grads = torch.autograd.grad(expected, inputs, upstream)
     sizes = []
     with layer.inter_slot.register_forward_pre_hook(lambda _, args: sizes.append(len(args[0]))):
         actual = layer(x, None, None)
-    assert sum(sizes) == 65536
-    assert max(sizes) <= 65535
+    assert sum(sizes) == 16000
+    assert max(sizes) <= 8192
     torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs, upstream), expected_grads)
 
 
 @torch.no_grad()
