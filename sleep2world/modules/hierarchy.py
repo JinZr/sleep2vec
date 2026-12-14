@@ -13,33 +13,18 @@ from sleep2world.backbones.roformer.modeling_roformer import (
     RoFormerSelfAttention,
     RoFormerSinusoidalPositionalEmbedding,
 )
+from sleep2world.modules.tokenizers import MultiscaleFrames
 
 
-class MultiscaleTokenizer(nn.Module):
-    """Convolve within one 30-second token, preserving a common frame clock across sample rates."""
-
+class MultiscaleTokenizer(MultiscaleFrames):
     def __init__(self, channel, hierarchy):
-        super().__init__()
-        self.frames = hierarchy.frames_per_token
-        dim = hierarchy.local_dim
-        self.frame_projection = nn.Linear(channel.input_dim // self.frames, dim)
-        # At four frames per second the first and last samples span 2, 4 and 8 seconds.
-        self.filters = nn.ModuleList(
-            nn.Conv1d(dim, dim, width, padding=width // 2, groups=dim) for width in (9, 17, 33)
+        super().__init__(
+            channel.input_dim, hierarchy.frames_per_token, hierarchy.local_dim, hierarchy.observation_tokens
         )
-        self.local_norm = nn.LayerNorm(dim)
-        group = self.frames // hierarchy.observation_tokens
-        self.pool = nn.Conv1d(dim, dim, kernel_size=group, stride=group, groups=dim)
-        self.observation = nn.Linear(dim, channel.tokenizer.out_dim)
-
-    def local_features(self, raw):
-        frames = self.frame_projection(raw.reshape(len(raw), self.frames, -1)).transpose(1, 2)
-        features = frames + sum(F.gelu(conv(frames)) for conv in self.filters)
-        return self.local_norm(features.transpose(1, 2))
+        self.observation = nn.Linear(hierarchy.local_dim, channel.tokenizer.out_dim)
 
     def forward(self, raw):
-        local = self.local_features(raw)
-        pooled = self.pool(local.transpose(1, 2)).transpose(1, 2)
+        local, pooled = super().forward(raw)
         return local, self.observation(pooled)
 
 

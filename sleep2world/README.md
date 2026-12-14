@@ -12,6 +12,8 @@ The teacher tracks the student’s parameters by exponential moving average. It 
 
 The prediction loss averages smooth L1 over target positions after scaling residuals by the teacher’s per-night, per-dimension standard deviation, with a configured floor. An auxiliary InfoNCE loss pairs projected outputs at the same visible time in two views, at least one of them a crop. Negatives are sampled from times outside the guard band in the same night and from other nights in the batch.
 
+The [multiscale pretraining example](../configs/sleep2world/sleep2world_multiscale_pretrain.yaml) replaces Sundial2 with `multiscale_cnn_pool`. Its required tokenizer kwargs are `frames_per_token`, `local_dim` and `observation_tokens`. Within each 30-second token, filters spanning 2, 4 and 8 seconds process 120 frames. Learned pooling with a five-second stride produces six ordered 128-dimensional observations. Concatenation, linear projection and LayerNorm give one 768-dimensional vector for standard channel fusion. Neither the frame filters nor the pooling cross a 30-second boundary. The global RoFormer still advances by 30 seconds.
+
 ## Backbone change
 
 The RoFormer accepts optional absolute `position_ids` of shape `[batch, length]`. Each row can retain different time steps while preserving their original rotary positions. Omitting the IDs uses the original consecutive positions.

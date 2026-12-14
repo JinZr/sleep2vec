@@ -5,6 +5,8 @@ import typing as t
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from sleep2world.config import ChannelConfig
 from sleep2world.registry import get_tokenizer_builder, register_tokenizer
@@ -204,6 +206,71 @@ class SundialTokenizer2(BaseTokenizer):
         return out
 
 
+class MultiscaleFrames(nn.Module):
+    """Convolve within one 30-second token, preserving a common frame clock across sample rates."""
+
+    def __init__(self, input_dim, frames_per_token, dim, observation_tokens):
+        super().__init__()
+        self.frames = frames_per_token
+        self.frame_projection = nn.Linear(input_dim // self.frames, dim)
+        # At four frames per second the first and last samples span 2, 4 and 8 seconds.
+        self.filters = nn.ModuleList(
+            nn.Conv1d(dim, dim, width, padding=width // 2, groups=dim) for width in (9, 17, 33)
+        )
+        self.local_norm = nn.LayerNorm(dim)
+        group = self.frames // observation_tokens
+        self.pool = nn.Conv1d(dim, dim, kernel_size=group, stride=group, groups=dim)
+
+    def local_features(self, raw):
+        frames = self.frame_projection(raw.reshape(len(raw), self.frames, -1)).transpose(1, 2)
+        features = frames + sum(F.gelu(conv(frames)) for conv in self.filters)
+        return self.local_norm(features.transpose(1, 2))
+
+    def forward(self, raw):
+        local = self.local_features(raw)
+        pooled = self.pool(local.transpose(1, 2)).transpose(1, 2)
+        return local, pooled
+
+
+@register_tokenizer("multiscale_cnn_pool")
+class MultiscalePoolTokenizer(BaseTokenizer):
+    _tokens_per_block = 2048
+
+    def __init__(
+        self,
+        in_feature_dim: int,
+        out_feature_dim: int,
+        device: str = "cuda",
+        *,
+        frames_per_token: int,
+        local_dim: int,
+        observation_tokens: int,
+    ):
+        super().__init__(out_feature_dim=out_feature_dim, device=device)
+        if frames_per_token < 1 or in_feature_dim % frames_per_token:
+            raise ValueError("in_feature_dim must be divisible by a positive frames_per_token.")
+        if observation_tokens < 1 or frames_per_token % observation_tokens:
+            raise ValueError("frames_per_token must be divisible by a positive observation_tokens.")
+        self.cnn = MultiscaleFrames(in_feature_dim, frames_per_token, local_dim, observation_tokens)
+        self.projection = nn.Linear(observation_tokens * local_dim, out_feature_dim)
+        self.norm = nn.LayerNorm(out_feature_dim)
+        self._record_parameter_stats()
+
+    def _encode(self, raw):
+        _, pooled = self.cnn(raw)
+        return self.norm(self.projection(pooled.flatten(1)))
+
+    def forward(self, x):
+        # Bound frame activations across the packed nights. Each row is an independent 30-second token.
+        parts = []
+        for raw in x.flatten(0, 1).split(self._tokens_per_block):
+            if torch.is_grad_enabled():
+                parts.append(checkpoint(self._encode, raw, use_reentrant=False))
+            else:
+                parts.append(self._encode(raw))
+        return torch.cat(parts).unflatten(0, x.shape[:2])
+
+
 @register_tokenizer("audio_frame_pool")
 class AudioFramePoolTokenizer(BaseTokenizer):
     def __init__(
@@ -275,6 +342,7 @@ __all__ = [
     "LinearTokenizer",
     "SundialTokenizer",
     "SundialTokenizer2",
+    "MultiscalePoolTokenizer",
     "AudioFramePoolTokenizer",
     "build_tokenizer_from_channel",
     "build_tokenizer_mapping",

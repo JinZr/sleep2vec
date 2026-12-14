@@ -47,6 +47,7 @@ from sleep2world.losses import (
     token_info_nce,
 )
 from sleep2world.modules.channel_fusion import ChannelSetFusion
+from sleep2world.modules.tokenizers import MultiscalePoolTokenizer
 from sleep2world.pretrain_model import Sleep2worldEncoder, Sleep2worldPretrainModel
 from sleep2world.probe import EventProbe, StageProbe
 from sleep2world.sleep2world_adaptation import Sleep2worldAdaptation
@@ -118,6 +119,63 @@ def module(bundle):
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(42)
         return Sleep2worldPretraining(SimpleNamespace(lr=0.003, weight_decay=0.01, warmup_steps=0), bundle)
+
+
+def test_multiscale_pool_preserves_six_ordered_intervals_and_token_boundaries(monkeypatch):
+    path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_multiscale_pretrain.yaml"
+    cfg = load_pretrain_config(path)
+    assert cfg.model.backbone.hierarchy is None and cfg.loss.contrastive.weight == 0.25
+    assert cfg.model.backbone.chunk_attention.chunk_tokens == [1, 20]
+    for channel in cfg.model.channels:
+        assert channel.tokenizer.name == "multiscale_cnn_pool" and channel.tokenizer.out_dim == 768
+        assert channel.tokenizer.kwargs == dict(frames_per_token=120, local_dim=128, observation_tokens=6)
+
+    torch.manual_seed(37)
+    tokenizer = MultiscalePoolTokenizer(120, 8, "cpu", frames_per_token=120, local_dim=4, observation_tokens=6)
+    monkeypatch.setattr(tokenizer, "_tokens_per_block", 2)
+    x = torch.randn(1, 3, 120)
+    output = tokenizer(x)
+    features = tokenizer.cnn.local_features(x[0]).reshape(-1, 6, 20, 4)
+    bins = (features * tokenizer.cnn.pool.weight[:, 0].T).sum(2) + tokenizer.cnn.pool.bias
+    expected = tokenizer.norm(tokenizer.projection(bins.flatten(1)))
+    torch.testing.assert_close(output[0], expected)
+    upstream = torch.randn_like(expected)
+    params = tuple(tokenizer.parameters())
+    actual_grads = torch.autograd.grad(output[0], params, upstream)
+    reference_grads = torch.autograd.grad(expected, params, upstream)
+    for grad, reference in zip(actual_grads, reference_grads, strict=True):
+        torch.testing.assert_close(grad, reference)
+    with torch.no_grad():
+        x[0, 1] = x[0, 1].flip(0)
+        changed = tokenizer(x)
+        torch.testing.assert_close(changed[:, :1], output[:, :1])
+        assert not torch.allclose(changed[:, 1], output[:, 1])
+        torch.testing.assert_close(changed[:, 2], output[:, 2])
+
+
+def test_multiscale_standard_pretraining_uses_only_prediction_and_contrastive_losses(bundle):
+    torch.manual_seed(42)
+    for ch, dim in zip(bundle.model.channels, [120, 3840], strict=True):
+        ch.input_dim = dim
+        ch.tokenizer = replace(
+            ch.tokenizer,
+            name="multiscale_cnn_pool",
+            kwargs=dict(frames_per_token=120, local_dim=8, observation_tokens=6),
+        )
+    bundle.model.backbone.chunk_attention = ChunkAttentionConfig(0.5, [1, 20])
+    module = Sleep2worldPretraining(SimpleNamespace(), bundle)
+    batch = _batch(bundle, _samples(bundle, available=[{"breath", "heartbeat"}, {"heartbeat"}]))
+    assert isinstance(module.model.fusion, ChannelSetFusion)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss, metrics = module.shared_step(batch, 0, "train")
+    torch.testing.assert_close(loss, metrics["train_pred_loss"] + 0.25 * metrics["train_contrastive_loss"])
+    assert loss.isfinite() and "train_waveform_loss" not in metrics
+    loss.backward()
+    for tokenizer in module.model.tokenizer_mapping.values():
+        for layer in (*tokenizer.cnn.filters, tokenizer.cnn.pool, tokenizer.projection):
+            assert layer.weight.grad.isfinite().all() and layer.weight.grad.abs().sum() > 0
+    for part in (module.model.fusion, module.model.encoder, module.model.predictor, module.model.proj_head):
+        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in part.parameters())
 
 
 def test_fusion_uses_only_visible_channels():
