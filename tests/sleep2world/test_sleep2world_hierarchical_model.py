@@ -89,6 +89,20 @@ def test_hierarchical_initialization_preserves_temporal_variation(model_and_batc
 
 
 @torch.no_grad()
+def test_inter_slot_attention_bounds_sdpa_batch_and_preserves_outputs(model_and_batch):
+    model, _ = model_and_batch
+    layer = model.encoder.layers[0]
+    x = torch.randn(4096, 16, 2, 8)
+    expected = torch.cat([layer(part, None, None) for part in x.chunk(2)])
+    sizes = []
+    with layer.inter_slot.register_forward_pre_hook(lambda _, args: sizes.append(len(args[0]))):
+        actual = layer(x, None, None)
+    assert sum(sizes) == 65536
+    assert max(sizes) <= 65535
+    torch.testing.assert_close(actual, expected)
+
+
+@torch.no_grad()
 def test_views_never_read_masked_tokens_future_or_excluded_channels(model_and_batch):
     model, batch = model_and_batch
     views = batch["views"]

@@ -80,8 +80,12 @@ class _FactorizedLayer(nn.Module):
         batch, length, slots, width = x.shape
         time = x.transpose(1, 2).reshape(batch * slots, length, width)
         time, _ = self.temporal(time, attention_mask=mask, rotary_components=rotary)
-        states = time.reshape(batch, slots, length, width).transpose(1, 2)
-        states, _ = self.inter_slot(states.reshape(batch * length, slots, width))
+        states = time.reshape(batch, slots, length, width).transpose(1, 2).reshape(batch * length, slots, width)
+        # Each time position is independent here. CUDA SDPA limits its batch grid to 65,535 rows.
+        if len(states) > 65535:
+            states = torch.cat([self.inter_slot(part)[0] for part in states.split(65535)])
+        else:
+            states, _ = self.inter_slot(states)
         return states.reshape(batch, length, slots, width)
 
 
