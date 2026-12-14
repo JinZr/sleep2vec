@@ -142,7 +142,8 @@ def test_local_mask_is_applied_before_convolution_and_clean_teacher_targets_are_
         # The encoder receives the whole night, masked local tokens, then the two histories.
         return (*outputs, encoder.call_args_list[1].args[0])
 
-    hidden, local, observation, fused_local = encode(batch)
+    hidden, local, observation, waveforms, fused_local = encode(batch)
+    assert not waveforms
     with torch.no_grad():
         modified = deepcopy(batch)
         names = list(batch["tokens"])
@@ -168,7 +169,7 @@ def test_local_mask_is_applied_before_convolution_and_clean_teacher_targets_are_
                     )
         torch.testing.assert_close(local, torch.cat(expected_local).mean())
         torch.testing.assert_close(observation, torch.cat(expected_observations).mean())
-        hidden2, local2, observation2, fused_local2 = encode(modified)
+        hidden2, local2, observation2, _, fused_local2 = encode(modified)
         assert torch.equal(fused_local, fused_local2)
         assert torch.equal(hidden[1::4], hidden2[1::4])
         assert local != local2 and observation != observation2
@@ -219,7 +220,7 @@ def test_hierarchical_autocast_masked_and_unmasked_views(model_and_batch):
     model, batch = model_and_batch
     teacher = deepcopy(model)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        hidden, local, observation = model.encode_hierarchical_views(batch, teacher)
+        hidden, local, observation, _ = model.encode_hierarchical_views(batch, teacher)
         predictions = model.predict_views(hidden, batch["views"])
         assert torch.isfinite(model.encode_night(batch)).all()
         assert torch.isfinite(predictions).all()

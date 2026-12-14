@@ -69,6 +69,11 @@ class ViewGenerator:
                 raise ValueError(
                     f"Every hierarchical night must contain all data.views.fixed_channels: {cfg.fixed_channels}."
                 )
+            if cfg.disjoint_history_channels and not available_channel_mask[:, ~self.fixed_mask].any(1).all():
+                raise ValueError(
+                    "data.views.disjoint_history_channels requires at least one available channel outside "
+                    f"data.views.fixed_channels in every night: {cfg.fixed_channels}."
+                )
             local_masks = []
         views_per_night = 4 if hierarchical else 1 + cfg.num_crops
 
@@ -91,7 +96,8 @@ class ViewGenerator:
                 local_group = subsets[_randint(0, len(subsets) - 1, generator)] if len(subsets) else available
 
                 # Whole-night state, masked local frames and two clean histories share absolute positions.
-                channel_masks.extend((whole_group, local_group, available, self.fixed_mask))
+                history_group = available & ~self.fixed_mask if cfg.disjoint_history_channels else available
+                channel_masks.extend((whole_group, local_group, history_group, self.fixed_mask))
                 visible_positions.extend((torch.where(~hidden)[0], local, history, history))
                 target_positions.extend((hidden_pos, future[:0], future, future))
                 target_horizons.extend((torch.zeros_like(hidden_pos), bands[:0], bands, bands))

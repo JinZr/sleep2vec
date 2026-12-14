@@ -1,3 +1,4 @@
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,20 +13,24 @@ from sleep2world.codebook import load_frozen_encoder
 from sleep2world.config import FinetuneModelConfig, load_pretrain_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
-from sleep2world.losses import hierarchical_prediction_losses, token_info_nce
+from sleep2world.losses import hierarchical_prediction_losses, token_info_nce, waveform_loss, waveform_target
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
 
 @pytest.fixture
-def example(tmp_path, monkeypatch):
-    source = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_hierarchical_pretrain.yaml"
+def example(tmp_path, monkeypatch, request):
+    slots = getattr(request, "param", 2)
+    recipe = "hierarchical_single_slot" if slots == 1 else "hierarchical"
+    source = Path(__file__).resolve().parents[2] / f"configs/sleep2world/sleep2world_{recipe}_pretrain.yaml"
     raw = yaml.safe_load(source.read_text())
     cfg = raw["model"]
     cfg["channels"] = cfg["channels"][:3]
     for i, ch in enumerate(cfg["channels"]):
-        ch.update(input_dim=12 * (i + 1), tokenizer={"name": "multiscale_cnn", "out_dim": 8})
+        ch.update(input_dim=12 * (i + 1), tokenizer={"name": "multiscale_cnn", "out_dim": 16 // slots})
     cfg["backbone"].update(hidden_size=16, num_attention_heads=4, num_hidden_layers=1)
-    cfg["backbone"]["hierarchy"].update(num_slots=2, frames_per_token=12, observation_tokens=3, local_dim=4)
+    cfg["backbone"]["hierarchy"].update(num_slots=slots, frames_per_token=12, observation_tokens=3, local_dim=4)
+    if slots == 1:
+        cfg["backbone"]["config_overrides"]["intermediate_size"] = 32
     cfg["projection"].update(hidden_dim=12, out_dim=6)
     cfg["predictor"].update(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16)
     raw["loss"]["alignment"].update(
@@ -71,7 +76,7 @@ def example(tmp_path, monkeypatch):
                     "tokens": {
                         c.name: torch.randn(n, c.input_dim)
                         for c in config.model.channels
-                        if i != 1 or c.name != "eeg_original"
+                        if slots == 1 or i != 1 or c.name != "eeg_original"
                     },
                 }
             )
@@ -123,17 +128,26 @@ def test_alignment_projects_only_encoded_history_tokens_and_trains_temporal_atte
     assert weight_grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("example", [2, 1], indirect=True)
 def test_joint_losses_gradient_diagnostic_and_wandb(example):
     module, batch, logged, logger = example
     loss = module.training_step(batch, 0)
     terms = ["local", "observation", "contrastive", "state", "future"]
+    weights = [0.25, 0.25, 0.1, 1.0, 1.0]
+    if module.hierarchy.num_slots == 1:
+        terms.append("waveform")
+        weights.append(0.05)
     components = torch.stack([logged[f"train_{term}_loss"] for term in terms])
     assert (components > 0).all()
-    torch.testing.assert_close(loss, components @ torch.tensor([0.25, 0.25, 0.1, 1.0, 1.0]))
+    torch.testing.assert_close(loss, components @ torch.tensor(weights))
     loss.backward()
     for name in ("tokenizer_mapping", "fusion", "encoder", "local_head", "observation_head", "proj_head", "predictor"):
         assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in getattr(module.model, name).parameters())
     assert all(p.grad is None for p in module.ema_model.parameters())
+    if module.hierarchy.num_slots == 1:
+        for name in ("breath", "heartbeat"):
+            assert module.model.waveform_heads[name].weight.grad.abs().sum() > 0
+        assert module.model.waveform_heads["eeg_original"].weight.grad is None
 
     before = {name: p.grad.clone() for name, p in module.model.named_parameters() if p.grad is not None}
     bn = {name: x.clone() for name, x in module.model.proj_head.named_buffers()}
@@ -165,6 +179,9 @@ def test_joint_losses_gradient_diagnostic_and_wandb(example):
     assert (types[pairs["anchor_view"]] + types[pairs["positive_view"]] == 5).all()
     assert set(types[pairs["anchor_view"]].tolist()) == {2, 3}
     assert all(logged[f"val_{term}_loss"] > 0 for term in terms)
+    assert logged["val_loss"].item() == pytest.approx(
+        sum(logged[f"val_{term}_loss"] * weight for term, weight in zip(terms, weights, strict=True)).item()
+    )
     for suffix in ("", "_chunk1"):
         assert 0 <= logged[f"val_probe_stage5{suffix}_macro_f1"] <= 1
         assert 0 <= logged[f"val_probe_arousal_coarse{suffix}_auprc"] <= 1
@@ -174,6 +191,17 @@ def test_joint_losses_gradient_diagnostic_and_wandb(example):
         assert 0 <= logged[f"val_probe_ah_event_{method}_night_auroc"] <= 1
     assert logged["val_slot_1_effective_rank"] > 0
     keys = {call.kwargs["key"] for call in logger.log_image.call_args_list}
+    waveform_keys = {key for key in keys if key.startswith("val_waveform")}
+    if module.hierarchy.num_slots == 1:
+        assert waveform_keys == {"val_waveform_reconstruction", "val_waveform_zoom", "val_waveform_metrics"}
+        assert gradients["train_grad_norm_waveform"] > 0
+        assert -1 <= gradients["train_grad_cosine_local_waveform"] <= 1
+        assert set(module._waveforms.examples) == {"breath", "heartbeat"}
+        for name in ("breath", "heartbeat"):
+            for metric in ("mae", "diff_mae", "variance_ratio", "skill"):
+                assert torch.isfinite(logged[f"val_waveform_{name}_{metric}"])
+    else:
+        assert not waveform_keys
     assert {
         "train_hierarchy_gradients",
         "val_hierarchy",
@@ -229,6 +257,7 @@ def test_monitoring_never_changes_the_joint_gradient(example):
             assert torch.equal(p.grad, expected)
 
 
+@pytest.mark.parametrize("example", [2, 1], indirect=True)
 def test_hierarchical_teacher_checkpoint_excludes_pretraining_heads(example, tmp_path):
     module, batch, _, _ = example
     payload = {"state_dict": module.state_dict()}
@@ -242,3 +271,74 @@ def test_hierarchical_teacher_checkpoint_excludes_pretraining_heads(example, tmp
     with torch.no_grad():
         expected = module.ema_model.eval().encode_night(batch)
         assert torch.equal(encoder.encode_night(batch), expected)
+
+
+def test_waveform_loss_uses_visible_scale_and_only_differences_touching_the_gap():
+    raw = torch.tensor([[1, 5, 7, 3], [2, 2, 5, 2]], dtype=torch.float32)
+    mask = torch.tensor([[False, True, True, False], [False, False, True, False]])
+    target = waveform_target(raw, mask)
+    torch.testing.assert_close(target, torch.tensor([[-1.0, 3.0, 5.0, 1.0], [0.0, 0.0, 3.0, 0.0]]))
+    prediction = torch.tensor([[100.0, 3.5, 3.0, -100.0], [50.0, -25.0, 4.0, 25.0]], requires_grad=True)
+    loss = waveform_loss(prediction, target, mask, 0.25)
+    amplitude = (0.125 + 1.5 + 0.5) / 3
+    difference = (0.5 + 2.5 + 2 + 1 + 1) / 5
+    assert loss.item() == pytest.approx(amplitude + 0.25 * difference)
+    loss.backward()
+    assert not prediction.grad[~mask].any()
+    assert prediction.grad[mask].abs().min() > 0
+
+
+@pytest.mark.parametrize("example", [1], indirect=True)
+def test_waveforms_decode_only_masked_inputs_and_balance_native_sampling_rates(example):
+    module, batch, _, _ = example
+    module.eval()
+    views = batch["views"]
+    changed = deepcopy(batch)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        hidden, _, _, waves = module.model.encode_hierarchical_views(batch, module.ema_model)
+        losses = []
+        for name, samples in (("heartbeat", 1), ("breath", 2)):
+            prediction, raw, mask, nights = waves[name]
+            assert torch.equal(mask, views["local_mask"].flatten(0, 1).repeat_interleave(samples, dim=1))
+            assert torch.equal(nights, torch.arange(3).repeat_interleave(4))
+            offsets = batch["length"].cumsum(0) - batch["length"]
+            positions = (offsets[:, None] + views["visible_pos"][1::4, :4]).flatten()
+            assert torch.equal(raw, batch["tokens"][name][positions])
+            changed["tokens"][name][positions] += mask * 5
+            losses.append(waveform_loss(prediction, waveform_target(raw, mask), mask, 0.25))
+        other, _, _, altered = module.model.encode_hierarchical_views(changed, module.ema_model)
+        assert torch.equal(hidden[1::4], other[1::4])
+        for name, (prediction, raw, mask, _) in waves.items():
+            assert torch.equal(prediction, altered[name][0])
+            assert not torch.equal(raw[mask], altered[name][1][mask])
+        _, metrics = module.shared_step(batch, 0, "train")
+    expected = torch.stack(losses).mean()
+    torch.testing.assert_close(metrics["train_waveform_loss"], expected)
+    expected.backward()
+    assert torch.isfinite(module.model.tokenizer_mapping["breath"].frame_projection.weight.grad).all()
+    assert module.model.fusion.query.grad is None
+    assert all(p.grad is None for p in module.ema_model.parameters())
+
+
+@pytest.mark.parametrize("example", [1], indirect=True)
+@torch.no_grad()
+def test_waveform_validation_excludes_sampler_padding_even_without_images(example):
+    module, batch, logged, logger = example
+    module.eval()
+    module.plot_waveforms = module.plot_hierarchy = False
+    module.probe = module.forecast_probe = None
+    module.probe_groups = []
+    module.event_timeline = False
+    module.on_validation_epoch_start()
+    # Second rank sees two real nights and then a padded duplicate.
+    module._val_sampler = SimpleNamespace(rank=1, dataset=range(5), num_replicas=2)
+    module.validation_step(batch, 0)
+    module.on_validation_epoch_end()
+    *_, waves = module.model.encode_hierarchical_views(batch, module.ema_model)
+    expected = []
+    for prediction, raw, mask, nights in waves.values():
+        keep = nights < 2
+        expected.append(waveform_loss(prediction[keep], waveform_target(raw, mask)[keep], mask[keep], 0.25))
+    assert logged["val_waveform_loss"].item() == pytest.approx(torch.stack(expected).mean().item())
+    assert not module._waveforms.examples
+    logger.log_image.assert_not_called()

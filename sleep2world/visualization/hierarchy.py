@@ -34,29 +34,34 @@ def _bars(ax, values, labels, title, color):
 def render_hierarchy(epoch, metrics):
     slots = sorted(int(k.split("_")[2]) for k in metrics if k.startswith("val_slot_") and k.endswith("_variance"))
     labels = [f"Slot {slot}" for slot in slots]
-    cosine = np.array([[float(metrics[f"val_slot_cosine_{min(i, j)}_{max(i, j)}"]) for j in slots] for i in slots])
-    loss_names = ["contrastive" if name == "alignment" else name for name in OBJECTIVES]
+    objectives = OBJECTIVES + (("waveform",) if "val_waveform_loss" in metrics else ())
+    loss_names = ["contrastive" if name == "alignment" else name for name in objectives]
     with mpl.rc_context():
         theme.use_openai_like_theme()
-        fig = Figure(figsize=(13, 5.5), layout="constrained")
+        fig = Figure(figsize=(13 if len(slots) > 1 else 9, 5.5), layout="constrained")
         fig.suptitle(f"Epoch {epoch}   ·   Validation   ·   EMA slots and objectives", fontsize=15, fontweight="bold")
-        grid = fig.add_gridspec(2, 3)
-        _cosines(fig.add_subplot(grid[:, 0]), cosine, labels, "Mean slot cosine")
+        grid = fig.add_gridspec(2, 3 if len(slots) > 1 else 2)
+        if len(slots) > 1:
+            cosine = np.array(
+                [[float(metrics[f"val_slot_cosine_{min(i, j)}_{max(i, j)}"]) for j in slots] for i in slots]
+            )
+            _cosines(fig.add_subplot(grid[:, 0]), cosine, labels, "Mean slot cosine")
         for row, (key, name) in enumerate((("variance", "Temporal variance"), ("effective_rank", "Effective rank"))):
             values = [float(metrics[f"val_slot_{slot}_{key}"]) for slot in slots]
-            _bars(fig.add_subplot(grid[row, 1]), values, labels, name, theme._PRIMARY)
+            _bars(fig.add_subplot(grid[row, -2]), values, labels, name, theme._PRIMARY)
         losses = [float(metrics[f"val_{name}_loss"]) for name in loss_names]
-        _bars(fig.add_subplot(grid[:, 2]), losses, [name.title() for name in OBJECTIVES], "Unweighted losses", _TEAL)
+        _bars(fig.add_subplot(grid[:, -1]), losses, [name.title() for name in objectives], "Unweighted losses", _TEAL)
         fig.supxlabel("Variance and effective rank use valid 30 s tokens centered within each night.", fontsize=9)
         return _rgb(fig)
 
 
 def render_gradients(epoch, metrics):
-    labels = [name.title() for name in OBJECTIVES]
-    norms = [float(metrics[f"train_grad_norm_{name}"]) for name in OBJECTIVES]
+    objectives = OBJECTIVES + (("waveform",) if "train_grad_norm_waveform" in metrics else ())
+    labels = [name.title() for name in objectives]
+    norms = [float(metrics[f"train_grad_norm_{name}"]) for name in objectives]
     cosine = np.diag([1.0 if v > 0 else np.nan for v in norms])
-    for i, a in enumerate(OBJECTIVES):
-        for j, b in enumerate(OBJECTIVES[:i]):
+    for i, a in enumerate(objectives):
+        for j, b in enumerate(objectives[:i]):
             cosine[i, j] = cosine[j, i] = float(metrics[f"train_grad_cosine_{b}_{a}"])
     with mpl.rc_context():
         theme.use_openai_like_theme()
@@ -68,4 +73,84 @@ def render_gradients(epoch, metrics):
         _cosines(heatmap, cosine, labels, "Gradient cosine")
         _bars(bars, norms, labels, "Gradient L2 norm", _TEAL)
         fig.supxlabel("Red indicates opposing gradients. A dash indicates an undefined angle.", fontsize=9)
+        return _rgb(fig)
+
+
+def render_waveforms(epoch, examples, *, zoom=False):
+    with mpl.rc_context():
+        theme.use_openai_like_theme()
+        fig = Figure(figsize=(12, 1.5 + 1.35 * len(examples)), layout="constrained")
+        view = "Masked intervals" if zoom else "30 s overview"
+        fig.suptitle(f"Epoch {epoch}   ·   Waveform reconstruction   ·   {view}", fontsize=15, fontweight="bold")
+        axes = fig.subplots(len(examples), 1, squeeze=False, sharex=not zoom)[:, 0]
+        for ax, (name, (target, prediction, mask)) in zip(axes, examples.items(), strict=True):
+            theme.style_axes(ax, show_grid=True)
+            ax.set_ylabel(name, rotation=0, ha="right", va="center", fontsize=10)
+            ax.tick_params(labelsize=9, pad=3)
+            dt = 30 / len(target)
+            time = (np.arange(len(target)) + 0.5) * dt
+            gap = np.flatnonzero(mask)
+            start, end = gap[0] * dt, (gap[-1] + 1) * dt
+            left, right = (max(0, start - 1), min(30, end + 1)) if zoom else (0, 30)
+            visible = (time >= left) & (time < right)
+            ax.set_xlim(left, right)
+            ax.margins(y=0.15)
+            ax.axvspan(start, end, color="#F4A344", alpha=0.25, lw=0, label="Masked interval")
+            ax.plot(time[visible], target[visible], color=theme._PRIMARY_DARK, lw=1.1, label="Target")
+            ax.plot(
+                time[mask],
+                prediction[mask],
+                color=_TEAL,
+                lw=1.5,
+                marker="o" if len(gap) == 1 else None,
+                markersize=5,
+                label="Reconstruction",
+            )
+        axes[0].legend(loc="lower center", bbox_to_anchor=(0.5, 1), ncols=3, fontsize=10)
+        fig.supxlabel(
+            "Seconds within token   ·   Standardized amplitude   ·   Examples selected per channel", fontsize=10
+        )
+        return _rgb(fig)
+
+
+def render_waveform_metrics(epoch, metrics, channels):
+    with mpl.rc_context():
+        theme.use_openai_like_theme()
+        fig = Figure(figsize=(14, 1.7 + 0.45 * len(channels)), layout="constrained")
+        fig.suptitle(f"Epoch {epoch}   ·   Validation   ·   Masked waveform metrics", fontsize=15, fontweight="bold")
+        axes = fig.subplots(1, 4, sharey=True)
+        axes[0].set_yticks(range(len(channels)), channels)
+        axes[0].invert_yaxis()
+        for ax, (key, title) in zip(
+            axes,
+            (
+                ("mae", "MAE"),
+                ("diff_mae", "First-difference MAE"),
+                ("variance_ratio", "Variance ratio"),
+                ("skill", "MAE skill"),
+            ),
+            strict=True,
+        ):
+            theme.style_axes(ax, show_grid=True)
+            ax.set_title(title, fontsize=11, pad=10)
+            ax.tick_params(labelsize=9, pad=4)
+            ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(4))
+            values = np.array([float(metrics[f"val_waveform_{name}_{key}"]) for name in channels])
+            color = theme._PRIMARY
+            if key == "variance_ratio":
+                ax.axvline(1, color="#83889B", lw=1, ls="--")
+            if key == "skill":
+                ax.axvline(0, color="#83889B", lw=1)
+                ax.xaxis.set_major_formatter(mpl.ticker.PercentFormatter(xmax=1))
+                color = np.where(values < 0, "#B03F44", _TEAL)
+            bars = ax.barh(range(len(channels)), np.nan_to_num(values), height=0.55, color=color)
+            fmt = "+.1%" if key == "skill" else ".3g"
+            labels = [format(v, fmt) if np.isfinite(v) else "—" for v in values]
+            ax.bar_label(bars, labels=labels, padding=4, fontsize=9)
+            ax.margins(x=0.42)
+        fig.supxlabel(
+            "Variance ratio = reconstructed / target. Positive skill means lower MAE than linear interpolation. "
+            "A dash indicates an undefined metric.",
+            fontsize=9,
+        )
         return _rgb(fig)

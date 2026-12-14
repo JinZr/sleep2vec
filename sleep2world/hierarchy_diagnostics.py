@@ -3,7 +3,8 @@ from itertools import combinations
 import torch
 import torch.nn.functional as F
 
-from sleep2world.distributed import is_torch_distributed_ready
+from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
+from sleep2world.losses import waveform_difference_error
 
 OBJECTIVES = ("local", "observation", "alignment", "state", "future")
 
@@ -43,6 +44,78 @@ class SlotDiagnostics:
         return metrics
 
 
+def _interpolate_gap(target, mask):
+    # V1 has a single contiguous gap. At a token edge hold the only visible endpoint.
+    start = mask.long().argmax(dim=1, keepdim=True)
+    end = start + mask.sum(dim=1, keepdim=True)
+    left = torch.where(start == 0, end, start - 1)
+    right = torch.where(end == target.size(1), left, end)
+    x = torch.arange(target.size(1), device=target.device)
+    weight = ((x - left) / (right - left).clamp_min(1)).clamp(0, 1)
+    return torch.lerp(target.gather(1, left), target.gather(1, right), weight)
+
+
+class WaveformDiagnostics:
+    def __init__(self, channels, device, *, plot):
+        self.totals = {name: torch.zeros(10, dtype=torch.float64, device=device) for name in channels}
+        self.plot = plot
+        self.examples = {}
+
+    @torch.no_grad()
+    def update(self, name, prediction, target, mask):
+        if not len(target):
+            return
+        if self.plot and name not in self.examples:
+            self.examples[name] = tuple(x[0].to("cpu", copy=True).numpy() for x in (target, prediction, mask))
+        baseline = _interpolate_gap(target, mask)[mask]
+        diff = waveform_difference_error(prediction, target, mask)
+        pred, truth = prediction[mask].double(), target[mask].double()
+        self.totals[name] += torch.stack(
+            (
+                pred.new_tensor(pred.numel()),
+                F.smooth_l1_loss(pred, truth, reduction="sum"),
+                (pred - truth).abs().sum(),
+                (baseline - truth).abs().sum(),
+                pred.new_tensor(diff.numel()),
+                diff.double().sum(),
+                pred.sum(),
+                pred.square().sum(),
+                truth.sum(),
+                truth.square().sum(),
+            )
+        )
+
+    def metrics(self, difference_weight):
+        totals = torch.stack(list(self.totals.values()))
+        rank, size = get_rank_world_size()
+        if size > 1:
+            torch.distributed.all_reduce(totals)
+        if self.plot and size > 1:
+            gathered = [None] * size if rank == 0 else None
+            torch.distributed.gather_object(self.examples, gathered, dst=0)
+            if rank == 0:
+                for examples in gathered:
+                    for name, example in examples.items():
+                        self.examples.setdefault(name, example)
+        metrics = {}
+        losses = []
+        for name, row in zip(self.totals, totals, strict=True):
+            n, smooth, error, linear_error, edges, diff, p, pp, t, tt = row
+            if n == 0:
+                continue
+            losses.append(smooth / n + difference_weight * diff / edges)
+            prefix = f"val_waveform_{name}_"
+            metrics[prefix + "mae"] = error / n
+            metrics[prefix + "diff_mae"] = diff / edges
+            variance = tt - t.square() / n
+            metrics[prefix + "variance_ratio"] = (pp - p.square() / n).clamp_min(0) / variance.masked_fill(
+                variance <= 0, torch.nan
+            )
+            metrics[prefix + "skill"] = 1 - error / linear_error.masked_fill(linear_error == 0, torch.nan)
+        metrics["val_waveform_loss"] = torch.stack(losses).mean()
+        return metrics
+
+
 def gradient_metrics(losses, parameters):
     params = tuple(p for p in parameters if p.requires_grad)
     gradients, norms, metrics = {}, {}, {}
@@ -52,14 +125,13 @@ def gradient_metrics(losses, parameters):
         products = [torch.dot(left[p], right[p]) for p in left if p in right]
         return torch.stack(products).sum() if products else params[0].new_zeros(())
 
-    for name in OBJECTIVES:
-        loss = losses[name]
+    for name, loss in losses.items():
         gradients[name] = {}
         if loss.requires_grad:
             values = torch.autograd.grad(loss, params, allow_unused=True, retain_graph=True)
             gradients[name] = {i: g.flatten().float() for i, g in enumerate(values) if g is not None}
         norms[name] = dot(gradients[name], gradients[name]).sqrt()
         metrics[f"train_grad_norm_{name}"] = norms[name]
-    for a, b in combinations(OBJECTIVES, 2):
+    for a, b in combinations(losses, 2):
         metrics[f"train_grad_cosine_{a}_{b}"] = dot(gradients[a], gradients[b]) / (norms[a] * norms[b])
     return metrics

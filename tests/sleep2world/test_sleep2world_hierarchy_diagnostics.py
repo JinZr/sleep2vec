@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from sleep2world import hierarchy_diagnostics
-from sleep2world.hierarchy_diagnostics import SlotDiagnostics, gradient_metrics
+from sleep2world.hierarchy_diagnostics import SlotDiagnostics, WaveformDiagnostics, gradient_metrics
 from sleep2world.visualization import hierarchy
 
 
@@ -54,6 +54,37 @@ def test_gradient_cosines_preserve_disconnected_parameters_and_optimizer_gradien
     assert unused.grad is None
 
 
+def test_waveform_metrics_pool_samples_across_ranks_then_average_present_channels(monkeypatch):
+    local, remote = (WaveformDiagnostics(["breath", "heartbeat", "eeg"], "cpu", plot=True) for _ in range(2))
+    target = torch.tensor([[0.0, 3, 2, 3], [4.0, 0, 2, 3], [0.0, 1, 2, 0]])
+    mask = torch.tensor([[0, 1, 0, 0], [1, 0, 0, 0], [0, 0, 0, 1]], dtype=torch.bool)
+    prediction = torch.zeros_like(target)
+    prediction[0, 1] = 2
+    local.update("breath", prediction[:1], target[:1], mask[:1])
+    remote.update("breath", prediction[1:], target[1:], mask[1:])
+    pulse = torch.tensor([[0.0, 2, 1, 3]])
+    remote.update("heartbeat", pulse, pulse, torch.tensor([[False, True, True, False]]))
+    monkeypatch.setattr(hierarchy_diagnostics, "get_rank_world_size", lambda: (0, 2))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda x: x.add_(torch.stack(list(remote.totals.values()))))
+
+    def gather(examples, outputs, dst):
+        assert dst == 0
+        outputs[:] = [examples, remote.examples]
+
+    monkeypatch.setattr(torch.distributed, "gather_object", gather)
+    results = local.metrics(difference_weight=0.25)
+    assert set(local.examples) == {"breath", "heartbeat"}
+    np.testing.assert_array_equal(local.examples["breath"][0], target[0])
+    assert results["val_waveform_breath_mae"] == pytest.approx(5 / 3)
+    assert results["val_waveform_breath_diff_mae"] == pytest.approx(6 / 4)
+    assert results["val_waveform_breath_variance_ratio"] == pytest.approx(4 / 13)
+    # Interior interpolation and the two edge holds miss by 2, 4 and 2 respectively.
+    assert results["val_waveform_breath_skill"] == pytest.approx(1 - 5 / 8)
+    assert results["val_waveform_heartbeat_skill"] == 1
+    assert results["val_waveform_loss"] == pytest.approx((4 / 3 + 0.25 * 6 / 4) / 2)
+    assert not any("eeg" in key for key in results)
+
+
 def test_monitoring_images_display_actual_objectives_and_undefined_angles(monkeypatch):
     figures = []
     render = hierarchy._rgb
@@ -80,3 +111,72 @@ def test_monitoring_images_display_actual_objectives_and_undefined_angles(monkey
     assert matrix.mask[-1].all()
     for image in (slot_image, gradient_image):
         assert image.dtype == np.uint8 and image.shape[-1] == 3 and np.ptp(image) > 0
+
+
+def test_single_slot_plots_waveform_loss_and_gradients_without_self_cosine(monkeypatch):
+    monkeypatch.setattr(hierarchy, "_rgb", lambda fig: fig)
+    values = dict(
+        val_slot_1_variance=0.15,
+        val_slot_1_effective_rank=25,
+        val_local_loss=0.2,
+        val_observation_loss=0.8,
+        val_contrastive_loss=3,
+        val_state_loss=1,
+        val_future_loss=2,
+        val_waveform_loss=0.45,
+    )
+    stats = hierarchy.render_hierarchy(2, values)
+    assert [ax.get_title() for ax in stats.axes] == ["Temporal variance", "Effective rank", "Unweighted losses"]
+    assert stats.axes[-1].get_yticklabels()[-1].get_text() == "Waveform"
+    assert stats.axes[-1].patches[-1].get_width() == 0.45
+    x = torch.tensor(1.0, requires_grad=True)
+    losses = dict(local=x, observation=x, alignment=x, state=x, future=x, waveform=-2 * x)
+    angles, norms = hierarchy.render_gradients(2, gradient_metrics(losses, [x])).axes
+    assert norms.get_yticklabels()[-1].get_text() == "Waveform"
+    assert norms.patches[-1].get_width() == 2
+    np.testing.assert_allclose(angles.images[0].get_array()[-1], [-1, -1, -1, -1, -1, 1])
+
+
+def test_waveform_plots_keep_native_sample_times_and_reconstruct_only_the_gap(monkeypatch):
+    monkeypatch.setattr(hierarchy, "_rgb", lambda fig: fig)
+    samples = np.arange(120)
+    mask = samples == 24
+    high_rate = np.arange(3840)
+    examples = {
+        "breath": (samples, -samples, mask),
+        "ecg_original": (high_rate, -high_rate, (high_rate >= 128) & (high_rate < 160)),
+    }
+    overview = hierarchy.render_waveforms(1, examples)
+    zoom = hierarchy.render_waveforms(1, examples, zoom=True)
+    for ax, detail, (name, (target, prediction, masked)) in zip(
+        overview.axes, zoom.axes, examples.items(), strict=True
+    ):
+        assert ax.get_ylabel() == name
+        assert ax.get_xlim() == (0, 30)
+        truth, estimate = ax.lines
+        np.testing.assert_array_equal(truth.get_ydata(), target)
+        np.testing.assert_allclose(np.diff(truth.get_xdata()), 30 / len(target))
+        np.testing.assert_array_equal(estimate.get_ydata(), prediction[masked])
+        np.testing.assert_array_equal(estimate.get_xdata(), truth.get_xdata()[masked])
+        np.testing.assert_array_equal(detail.lines[1].get_ydata(), prediction[masked])
+        assert masked.sum() < len(detail.lines[0].get_ydata()) < len(target)
+        start, end = detail.get_xlim()
+        assert start < estimate.get_xdata()[0] <= estimate.get_xdata()[-1] < end
+    assert overview.axes[0].lines[1].get_marker() == "o"
+    assert zoom.axes[0].lines[1].get_marker() == "o"
+
+
+def test_waveform_metrics_keep_channel_order_signed_skill_and_undefined_values(monkeypatch):
+    monkeypatch.setattr(hierarchy, "_rgb", lambda fig: fig)
+    channels = ["heartbeat", "breath"]
+    values = {
+        f"val_waveform_{name}_{key}": value
+        for name, scores in zip(channels, [(0.2, 0.1, np.nan, -0.25), (0.5, 0.3, 1.3, 0.125)], strict=True)
+        for key, value in zip(("mae", "diff_mae", "variance_ratio", "skill"), scores, strict=True)
+    }
+    mae, diff, ratio, skill = hierarchy.render_waveform_metrics(3, values, channels).axes
+    assert [tick.get_text() for tick in mae.get_yticklabels()] == channels
+    assert [p.get_width() for p in mae.patches] == [0.2, 0.5]
+    assert [p.get_width() for p in diff.patches] == [0.1, 0.3]
+    assert [t.get_text() for t in ratio.texts] == ["—", "1.3"]
+    assert [t.get_text() for t in skill.texts] == ["-25.0%", "+12.5%"]

@@ -31,7 +31,10 @@ class Sleep2worldEncoder(nn.Module):
                 {ch.name: MultiscaleTokenizer(ch, self.hierarchy) for ch in channels}
             )
             self.fusion = SlotFusion(channels, backbone_config)
-            self.encoder = FactorizedEncoder(backbone_config)
+            if self.hierarchy.num_slots == 1:
+                self.encoder, _ = build_encoder_factory(backbone_config).build()
+            else:
+                self.encoder = FactorizedEncoder(backbone_config)
             width = backbone_config.hidden_size // self.hierarchy.num_slots
             self.embedding_projection = nn.Linear(width, width)
             return
@@ -68,6 +71,7 @@ class Sleep2worldEncoder(nn.Module):
 
     def _fuse_block(self, tokens, offsets, channels, frame_masks, teacher):
         observations = None
+        waveforms = {}
         local_error = observation_error = 0
         for i, (name, tokenizer) in enumerate(self.tokenizer_mapping.items()):
             cells = torch.where(channels[:, i])[0]
@@ -92,11 +96,15 @@ class Sleep2worldEncoder(nn.Module):
                     )
                     decoded = self.observation_head(pooled).reshape_as(target)
                     observation_error = observation_error + F.smooth_l1_loss(decoded, target, reduction="sum")
+                    if self.hierarchy.num_slots == 1:
+                        prediction = self.waveform_heads[name](pooled).flatten(1).float()
+                        sample_mask = mask.repeat_interleave(frames.size(-1), dim=1)
+                        waveforms[name] = (cells, prediction, raw, sample_mask)
             if observations is None:
                 observations = pooled.new_zeros(len(channels), channels.size(1), *pooled.shape[1:])
             observations[cells, i] = pooled
         fused = self.fusion(observations, channels)
-        return self.embedding_projection(fused).flatten(1), local_error, observation_error
+        return self.embedding_projection(fused).flatten(1), local_error, observation_error, waveforms
 
     def _hierarchical_inputs(self, batch, night, positions, valid, channels, *, local_mask=None, teacher=None):
         rows, slots = valid.nonzero(as_tuple=True)
@@ -107,14 +115,17 @@ class Sleep2worldEncoder(nn.Module):
         present = channels[rows]
         masks = None if local_mask is None else local_mask[rows, slots]
         inputs = []
+        waveform_parts = {}
         local_error = observation_error = 0
         for start in range(0, len(rows), 512):
             part = slice(start, start + 512)
             args = (batch["tokens"], offsets[part], present[part], None if masks is None else masks[part], teacher)
             if torch.is_grad_enabled():
-                fused, local, observation = checkpoint(self._fuse_block, *args, use_reentrant=False)
+                fused, local, observation, waveforms = checkpoint(self._fuse_block, *args, use_reentrant=False)
             else:
-                fused, local, observation = self._fuse_block(*args)
+                fused, local, observation, waveforms = self._fuse_block(*args)
+            for name, (cells, prediction, raw, mask) in waveforms.items():
+                waveform_parts.setdefault(name, []).append((prediction, raw, mask, night[rows[part][cells]]))
             inputs.append(fused)
             local_error = local_error + local
             observation_error = observation_error + observation
@@ -124,7 +135,11 @@ class Sleep2worldEncoder(nn.Module):
             per_cell = present.sum(1) * self.hierarchy.local_dim
             local_error = local_error / (per_cell * masks.sum(1)).sum()
             observation_error = observation_error / (per_cell.sum() * self.hierarchy.frames_per_token)
-        return dense, local_error, observation_error
+        waveforms = {
+            name: tuple(torch.cat(values) for values in zip(*parts, strict=True))
+            for name, parts in waveform_parts.items()
+        }
+        return dense, local_error, observation_error, waveforms
 
     def encode_inputs(self, inputs, position_ids, attention_mask, chunk_tokens=None):
         if chunk_tokens is not None:
@@ -142,7 +157,7 @@ class Sleep2worldEncoder(nn.Module):
         attention_mask = positions < length[:, None]
         if self.hierarchy is not None:
             night = torch.arange(len(length), device=length.device)
-            inputs, _, _ = self._hierarchical_inputs(
+            inputs, _, _, _ = self._hierarchical_inputs(
                 batch, night, positions, attention_mask, batch["available_channel_mask"]
             )
             return inputs, positions, attention_mask
@@ -188,6 +203,7 @@ class Sleep2worldEncoder(nn.Module):
         local_rows = views["view_type"] == 1 if "view_type" in views else torch.zeros_like(views["is_crop"])
         fused = None
         local_loss = observation_loss = None
+        waveforms = {}
         for masked, mask in ((False, ~local_rows), (True, local_rows)):
             rows = torch.where(mask)[0]
             if not rows.numel():
@@ -195,7 +211,7 @@ class Sleep2worldEncoder(nn.Module):
             lengths = views["visible_len"][rows]
             width = int(lengths.max())
             valid = torch.arange(width, device=positions.device) < lengths[:, None]
-            inputs, local, observation = self._hierarchical_inputs(
+            inputs, local, observation, decoded = self._hierarchical_inputs(
                 batch,
                 views["night"][rows],
                 positions[rows, :width],
@@ -205,7 +221,7 @@ class Sleep2worldEncoder(nn.Module):
                 teacher=teacher if masked else None,
             )
             if masked:
-                local_loss, observation_loss = local, observation
+                local_loss, observation_loss, waveforms = local, observation, decoded
             if fused is None:
                 fused = inputs.new_zeros(*positions.shape, inputs.size(-1))
             fused[rows, :width] = inputs
@@ -217,7 +233,7 @@ class Sleep2worldEncoder(nn.Module):
             if hidden is None:
                 hidden = encoded.new_zeros(*positions.shape, encoded.size(-1))
             hidden[rows, :width] = encoded
-        return hidden, local_loss, observation_loss
+        return hidden, local_loss, observation_loss, waveforms
 
 
 class Sleep2worldPretrainModel(Sleep2worldEncoder):
@@ -236,6 +252,13 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
             group = self.hierarchy.frames_per_token // self.hierarchy.observation_tokens
             self.local_head = nn.Linear(dim, dim)
             self.observation_head = nn.Linear(hidden_size // self.hierarchy.num_slots, group * dim)
+            if self.hierarchy.num_slots == 1:
+                self.waveform_heads = nn.ModuleDict(
+                    {
+                        ch.name: nn.Linear(hidden_size, ch.input_dim // self.hierarchy.observation_tokens)
+                        for ch in model_config.channels
+                    }
+                )
 
     def predict_views(self, hidden, views):
         prediction = None

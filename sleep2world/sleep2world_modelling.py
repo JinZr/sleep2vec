@@ -8,13 +8,15 @@ from sleep2world.averagings import build_model_averager
 from sleep2world.checkpoints import checkpoint_model_config, validate_pretrain_resume_checkpoint
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.forecast_probe import ForecastProbe
-from sleep2world.hierarchy_diagnostics import SlotDiagnostics, gradient_metrics
+from sleep2world.hierarchy_diagnostics import SlotDiagnostics, WaveformDiagnostics, gradient_metrics
 from sleep2world.losses import (
     hierarchical_prediction_losses,
     latent_prediction_loss,
     sample_contrastive_pairs,
     teacher_sigma,
     token_info_nce,
+    waveform_loss,
+    waveform_target,
 )
 from sleep2world.pretrain_model import Sleep2worldPretrainModel
 from sleep2world.probe import EventProbe, StageProbe
@@ -36,6 +38,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.hierarchy = self.model_config.backbone.hierarchy
         self.prediction_cfg = self.loss_config.state if self.hierarchy else self.loss_config.prediction
         self.plot_hierarchy = config_bundle.eval_visualizations.hierarchy.enabled
+        self.plot_waveforms = config_bundle.eval_visualizations.waveform_reconstruction.enabled
         self._gradient_batch = None
         self._last_diagnostic_step = 0
         self.contrastive_heatmap = config_bundle.eval_visualizations.contrastive_heatmap.enabled
@@ -279,7 +282,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             batch = {**batch, "views": views}
         lengths = views["visible_len"]
         if self.hierarchy:
-            hidden, local, observation = self.model.encode_hierarchical_views(batch, teacher)
+            hidden, local, observation, waveforms = self.model.encode_hierarchical_views(batch, teacher)
             # Only the two clean histories (V2 and V3) enter InfoNCE, its negative pools and BatchNorm.
             lengths = lengths.masked_fill(views["view_type"] < 2, 0)
         else:
@@ -318,6 +321,17 @@ class Sleep2worldPretraining(pl.LightningModule):
                 prediction, target, sigma, target_mask, beta, views["target_horizon"], self.horizons
             )
             terms = dict(local=local, observation=observation, alignment=contrastive_loss, state=state, future=future)
+            if self.loss_config.waveform is not None:
+                channel_losses = []
+                for name, (decoded, raw, mask, nights) in waveforms.items():
+                    signal = waveform_target(raw, mask)
+                    channel_losses.append(
+                        waveform_loss(decoded, signal, mask, self.loss_config.waveform.difference_weight)
+                    )
+                    if prefix == "val":
+                        real = nights < count
+                        self._waveforms.update(name, decoded[real], signal[real], mask[real])
+                terms["waveform"] = torch.stack(channel_losses).mean()
             weighted = {name: getattr(self.loss_config, name).weight * value for name, value in terms.items()}
             total_loss = sum(weighted.values())
             if prefix == "diagnostic":
@@ -371,6 +385,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                 "val_state_loss",
                 "val_future_loss",
             )
+            if self.loss_config.waveform is not None:
+                self._waveforms = WaveformDiagnostics(
+                    self.model.tokenizer_mapping, self.device, plot=self.plot_waveforms
+                )
             self._component_totals = torch.zeros(
                 len(self._component_names) + 1, device=self.device, dtype=torch.float64
             )
@@ -394,6 +412,10 @@ class Sleep2worldPretraining(pl.LightningModule):
         loss, metrics = self.shared_step(batch, batch_idx, "val", pair_results=pair_results)
         with torch.no_grad():
             if self.hierarchy:
+                if self.loss_config.waveform is not None:
+                    # Pool masked samples per channel across all ranks before averaging channels.
+                    metrics.pop("val_waveform_loss")
+                    metrics.pop("val_loss")
                 size = len(batch["length"])
                 self._component_totals[:-1] += size * torch.stack(
                     [metrics.pop(k).double() for k in self._component_names]
@@ -441,6 +463,12 @@ class Sleep2worldPretraining(pl.LightningModule):
             values = self._component_totals[:-1] / self._component_totals[-1]
             metrics.update(zip(self._component_names, values, strict=True))
             metrics.update(self._slots.metrics())
+            if self.loss_config.waveform is not None:
+                metrics.update(self._waveforms.metrics(self.loss_config.waveform.difference_weight))
+                metrics["val_loss"] = sum(
+                    cfg.weight * metrics["val_contrastive_loss" if name == "alignment" else f"val_{name}_loss"]
+                    for name, cfg in vars(self.loss_config).items()
+                )
         if self.forecast_probe is not None:
             metrics.update(self.forecast_probe.metrics())
         if self.event_timeline:
@@ -450,7 +478,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 torch.distributed.gather_object(self._timelines, gathered, dst=0)
                 if rank == 0:
                     self._timelines = {k: v for group in gathered for k, v in group.items()}
-        if (self.probe is not None or self.plot_hierarchy) and self.global_rank == 0:
+        if (self.probe is not None or self.plot_hierarchy or self.plot_waveforms) and self.global_rank == 0:
             for logger in self.loggers:
                 if isinstance(logger, WandbLogger):
                     self._log_probe_images(logger, metrics)
@@ -464,6 +492,18 @@ class Sleep2worldPretraining(pl.LightningModule):
             from sleep2world.visualization.hierarchy import render_hierarchy
 
             logger.log_image(key="val_hierarchy", images=[render_hierarchy(epoch, metrics)], step=self.global_step)
+        if self.plot_waveforms:
+            from sleep2world.visualization.hierarchy import render_waveform_metrics, render_waveforms
+
+            examples = self._waveforms.examples
+            examples = {name: examples[name] for name in self.model.tokenizer_mapping if name in examples}
+            for key, zoom in (("val_waveform_reconstruction", False), ("val_waveform_zoom", True)):
+                logger.log_image(key=key, images=[render_waveforms(epoch, examples, zoom=zoom)], step=self.global_step)
+            logger.log_image(
+                key="val_waveform_metrics",
+                images=[render_waveform_metrics(epoch, metrics, list(examples))],
+                step=self.global_step,
+            )
         if self.probe is None:
             return
 

@@ -12,7 +12,7 @@ _EPOCH_RE = re.compile(r"epoch[=\-](\d+)")
 # Lightning's periodic checkpoints; `best-epoch=NN.ckpt`, `best.ckpt` and `last.ckpt` copy one of them.
 _PERIODIC_CKPT_RE = re.compile(r"epoch=(\d+)(?:-step=\d+)?\.ckpt")
 _CHANNEL_EMBEDDING = "fusion.channel_embedding.weight"
-_PRETRAIN_HEADS = ("proj_head.", "local_head.", "observation_head.")
+_PRETRAIN_HEADS = ("proj_head.", "local_head.", "observation_head.", "waveform_heads.")
 ENCODER_EXCLUDED_PREFIXES = _PRETRAIN_HEADS + ("predictor.",)
 
 

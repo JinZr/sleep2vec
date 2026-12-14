@@ -17,6 +17,7 @@ from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
 
 CONFIG = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_hierarchical_pretrain.yaml"
+SINGLE_SLOT = CONFIG.with_name("sleep2world_hierarchical_single_slot_pretrain.yaml")
 
 
 @pytest.mark.parametrize(
@@ -32,15 +33,43 @@ def test_hierarchy_joint_objectives_and_probe_channels(path, slot_width):
     assert cfg.data.views.frames_per_token == hierarchy.frames_per_token == 120
     assert cfg.probe.chunk_tokens == 1 and cfg.probe.events == ["arousal_coarse", "ah_event"]
     assert cfg.probe.forecast.lead_tokens == [1, 4, 20, 60]
-    assert all(plot.enabled for plot in vars(cfg.eval_visualizations).values())
+    assert not cfg.data.views.disjoint_history_channels
+    assert all(
+        plot.enabled == (name != "waveform_reconstruction") for name, plot in vars(cfg.eval_visualizations).items()
+    )
     assert _build_model_config(checkpoint_model_config(cfg.model)) == cfg.model
-    assert {key: value.weight for key, value in vars(cfg.loss).items()} == {
+    assert cfg.loss.waveform is None
+    assert {key: value.weight for key, value in vars(cfg.loss).items() if value is not None} == {
         "state": 1,
         "future": 1,
         "local": 0.25,
         "observation": 0.25,
         "alignment": 0.1,
     }
+
+
+def test_single_slot_adds_waveform_and_changes_whole_night_masking():
+    cfg = load_pretrain_config(SINGLE_SLOT)
+    large = load_pretrain_config(CONFIG.with_name("sleep2world_hierarchical_large_pretrain.yaml"))
+    backbone = cfg.model.backbone
+    assert backbone.hierarchy.num_slots == 1
+    assert (backbone.hidden_size, backbone.num_hidden_layers, backbone.num_attention_heads) == (1024, 16, 16)
+    assert backbone.config_overrides == {"intermediate_size": 4096}
+    assert [ch.name for ch in cfg.model.channels] == [ch.name for ch in large.model.channels]
+    assert {ch.tokenizer.out_dim for ch in cfg.model.channels} == {1024}
+    assert _build_model_config(checkpoint_model_config(cfg.model)) == cfg.model
+    assert cfg.model.predictor == large.model.predictor
+    assert cfg.data.views == replace(
+        large.data.views,
+        whole_night_hidden_ratio=[0.30, 0.50],
+        hidden_block_tokens=[2, 10],
+        disjoint_history_channels=True,
+    )
+    assert cfg.loss.waveform.weight == 0.05
+    assert cfg.loss.waveform.difference_weight == 0.25
+    assert replace(cfg.loss, waveform=None) == large.loss
+    assert cfg.probe == large.probe
+    assert all(plot.enabled for plot in vars(cfg.eval_visualizations).values())
 
 
 @pytest.mark.parametrize(
@@ -61,13 +90,19 @@ def test_hierarchy_joint_objectives_and_probe_channels(path, slot_width):
         ("loss.state.sigma_floor", 0, "loss.state.sigma_floor"),
         ("loss.alignment.temperature", 0, "loss.alignment.temperature"),
         ("loss.contrastive", {}, "loss.contrastive"),
+        ("loss.waveform", {"weight": 0.05, "difference_weight": 0.25}, "loss.waveform"),
+        ("eval_visualizations.waveform_reconstruction", {"enabled": True}, "requires loss.waveform"),
         ("probe.input_channels", [], "probe.input_channels"),
         ("probe.input_channels", ["breath", "absent"], "probe.input_channels"),
         ("probe.input_channels", ["breath", "breath"], "probe.input_channels"),
     ],
 )
 def test_hierarchy_rejects_incompatible_choices(tmp_path, key, value, error):
-    raw = yaml.safe_load(CONFIG.read_text())
+    _assert_rejected(tmp_path, CONFIG, key, value, error)
+
+
+def _assert_rejected(tmp_path, source, key, value, error):
+    raw = yaml.safe_load(source.read_text())
     path = tmp_path / "config.yaml"
     *parents, name = key.split(".")
     block = raw
@@ -80,6 +115,52 @@ def test_hierarchy_rejects_incompatible_choices(tmp_path, key, value, error):
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match=error):
         load_pretrain_config(path)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("data.views.disjoint_history_channels", "false"),
+        ("data.views.disjoint_history_channels", None),
+        ("data.views.local_mask_frames", [1, 120]),
+        ("loss.waveform", None),
+        ("loss.waveform.weight", 0),
+        ("loss.waveform.difference_weight", -0.1),
+        ("loss.waveform.difference_weight", None),
+        ("eval_visualizations.waveform_reconstruction.enabled", "true"),
+    ],
+)
+def test_single_slot_requires_explicit_history_and_waveform_settings(tmp_path, key, value):
+    _assert_rejected(tmp_path, SINGLE_SLOT, key, value, key)
+
+
+def test_disjoint_histories_share_time_and_partition_actual_channels():
+    cfg = load_pretrain_config(SINGLE_SLOT).data.views
+    names = ["breath", "eeg_original", "heartbeat", "spo2"]
+    available = torch.tensor([[True, False, True, True], [True, True, True, True]])
+    lengths = torch.tensor([300, 137])
+
+    def generate(config):
+        return ViewGenerator(config, names).generate(
+            lengths, available, [torch.Generator().manual_seed(b) for b in range(2)]
+        )
+
+    disjoint = generate(cfg)
+    original = generate(replace(cfg, disjoint_history_channels=False))
+    for key, value in disjoint.items():
+        if key != "channel_mask":
+            assert torch.equal(value, original[key])
+    masks = disjoint["channel_mask"]
+    assert torch.equal(masks[2::4], torch.tensor([[False, False, False, True], [False, True, False, True]]))
+    assert torch.equal(masks[3::4], torch.tensor([[True, False, True, False]] * 2))
+    assert torch.equal(original["channel_mask"][2::4], available)
+    other = disjoint["view_type"] != 2
+    assert torch.equal(masks[other], original["channel_mask"][other])
+    for key in ("visible_pos", "target_pos", "target_horizon"):
+        assert torch.equal(disjoint[key][2::4], disjoint[key][3::4])
+    available[0, 3] = False
+    with pytest.raises(ValueError, match="disjoint_history_channels.*fixed_channels"):
+        generate(cfg)
 
 
 def test_hierarchical_encoder_config_is_shared_with_finetuning(tmp_path):
@@ -118,13 +199,16 @@ def test_hierarchy_is_opt_in_and_does_not_change_standalone_predictor_inputs(tmp
         load_adapt_config(path)
 
 
-def test_disabling_monitors_keeps_the_same_training_views(tmp_path):
-    raw = yaml.safe_load(CONFIG.read_text())
+@pytest.mark.parametrize("source", [CONFIG, SINGLE_SLOT])
+def test_disabling_monitors_keeps_the_same_training_views(tmp_path, source):
+    raw = yaml.safe_load(source.read_text())
     raw.pop("probe")
     raw.pop("eval_visualizations")
     path = tmp_path / "no_monitors.yaml"
     path.write_text(yaml.safe_dump(raw))
-    assert load_pretrain_config(path).data.views == load_pretrain_config(CONFIG).data.views
+    cfg = load_pretrain_config(path)
+    assert cfg.data.views == load_pretrain_config(source).data.views
+    assert not cfg.eval_visualizations.waveform_reconstruction.enabled
 
 
 def test_history_views_share_a_strict_cutoff_and_clean_future_bands():

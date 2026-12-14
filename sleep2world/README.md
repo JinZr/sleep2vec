@@ -33,9 +33,11 @@ For downstream use, set the optional positive integer `model.backbone.chunk_toke
 
 ## Hierarchical pretraining
 
-The [hierarchical example](../configs/sleep2world/sleep2world_hierarchical_pretrain.yaml) and [hierarchical Large](../configs/sleep2world/sleep2world_hierarchical_large_pretrain.yaml) use the same pretraining entrypoint. The optional `model.backbone.hierarchy` block selects a different encoder and requires the hierarchical views and all five loss blocks. Keep the same hierarchy and channel definitions for downstream initialization. The original flat configs and checkpoints keep their existing architecture.
+The [hierarchical example](../configs/sleep2world/sleep2world_hierarchical_pretrain.yaml), [hierarchical Large](../configs/sleep2world/sleep2world_hierarchical_large_pretrain.yaml) and [single-slot recipe](../configs/sleep2world/sleep2world_hierarchical_single_slot_pretrain.yaml) use the same pretraining entrypoint. The optional `model.backbone.hierarchy` block requires hierarchical views and five shared loss blocks. The single-slot recipe adds waveform reconstruction. Keep the same hierarchy and channel definitions for downstream initialization. The original flat configs and checkpoints keep their existing architecture.
 
-Within each 30-second token a channel-specific CNN maps raw samples to 120 frames of width 128 (250 ms per frame). Convolutions span 2, 4 and 8 seconds. Each of eight observations pools its own 15 frames. Four learned queries attend to the visible observations. Channel and time embeddings enter the keys only. Values contain the normalized observations. The encoder alternates temporal attention within each slot and attention across the four slots at each time. The four slots have no assigned physiological meaning. Their concatenation gives the predictor and downstream input, with 1024 dimensions in the smaller example and 3072 in Large. Large uses 48 heads in total, 12 per slot, and has 244.4 million student parameters.
+Within each 30-second token a channel-specific CNN maps raw samples to 120 frames of width 128 (250 ms per frame). Convolutions span 2, 4 and 8 seconds. Each of eight observations pools its own 15 frames. One learned query per slot attends to the visible observations. Channel and time embeddings enter the keys only. Values contain the normalized observations.
+
+The four-slot encoder alternates temporal attention within each slot and attention across slots at each time. The slots have no assigned physiological meaning. Their concatenation gives the predictor and downstream input, with 1024 dimensions in the smaller example and 3072 in Large. Large uses 48 heads in total, 12 per slot, and has 244.4 million student parameters.
 
 All five terms contribute from the first update. The EMA targets use clean signals and full temporal attention. The four views have distinct roles.
 
@@ -43,13 +45,31 @@ All five terms contribute from the first update. The EMA targets use clean signa
 | --- | ---: | --- |
 | Local | 0.25 | In V1, zero a contiguous 1–8 frames in each 30-second token before convolution. Average smooth L1 over the hidden frames and their feature coordinates against clean EMA local features. |
 | Observation | 0.25 | In V1, decode each observation independently to the 15 clean EMA frames in its interval. Average smooth L1 over all those features. |
-| Alignment | 0.10 | Apply InfoNCE to the final temporal states at shared times in the all-channel history V2 and fixed-channel history V3. Only these histories supply anchors, positives, negatives and projection BatchNorm statistics. |
+| Alignment | 0.10 | Apply InfoNCE to the final temporal states at shared times in history V2 and fixed-channel history V3. Only these histories supply anchors, positives, negatives and projection BatchNorm statistics. |
 | State | 1.00 | Reconstruct missing 30-second states from V0, a bidirectional whole-night view with masked blocks and a sampled channel group. |
 | Future | 1.00 | V2 and V3 share a cutoff, history length and targets. V3 uses only `data.views.fixed_channels`, here breath and heartbeat. Predict up to 60 future states from the clean histories. |
 
 V2 and V3 use 30–120 minutes of history and the configured dynamic chunks. V1 covers the last 10 minutes of that history. For short nights, reserve the future block while keeping at least one history token, shortening both as needed. State and Future share the residual scaling, floor and smooth L1 threshold in `loss.state`. For this config `h4`, `h20` and `h60` denote **disjoint** lead bands of 1–4, 5–20 and 21–60 tokens. Each nonempty band contributes one mean to Future. Compare the lead-specific probes across runs, since the original pretraining recipe reports overlapping blocks.
 
 The example records `train_` and `val_` losses for local, observation, alignment (logged as `contrastive_loss`), state and future. The validation plot `val_hierarchy` shows those terms alongside all-channel EMA slot cosine, within-night variance and effective rank. Every 250 optimizer steps rank zero reuses the first two training nights and their masks from this process to measure each weighted loss's gradient on the shared tokenizers in eval mode. The `train_hierarchy_gradients` plot shows gradient norms and pairwise cosines. A zero norm leaves the cosine undefined. These measurements do not accumulate optimizer gradients. The optional `eval_visualizations.hierarchy.enabled` switch controls both images.
+
+### Single slot and waveform reconstruction
+
+With `num_slots: 1`, each token has one 1024-dimensional state. A standard 16-layer RoFormer uses 16 attention heads and a 4096-wide feed-forward layer. The supplied recipe has 221,716,922 student parameters including 11 channel-specific waveform heads. Downstream initialization drops these heads. The recipe draws V0 masking targets of 30–50% and blocks of 2–10 tokens (1–5 minutes). The final block may overshoot the target.
+
+Single-slot pretraining requires an explicit `data.views.disjoint_history_channels` boolean. When true, V2 uses all available channels except the fixed channels consumed by V3. Each night needs those fixed channels and at least one other channel. The four-slot recipes omit this option and use all available channels in V2. The full-attention EMA teacher still sees every available channel.
+
+The required single-slot `loss.waveform` block adds a sixth term. Before fusion, each channel's linear head decodes the masked V1 observations at the native sample rate. The target uses the mean and population standard deviation of the visible samples in that channel's 30-second token, with unit scale for standard deviations below `1e-6`. Masking must leave at least one visible frame. The example adds `0.05 × (Smooth L1 + 0.25 × first-difference MAE)`. Smooth L1 uses beta 1 and only hidden samples. Differences cover adjacent samples touching the gap, using true visible endpoints and never crossing token boundaries. Training averages the per-channel losses over channels present in the local batch. Validation pools masked samples and edges across ranks before averaging the channels, excluding sampler padding from waveform statistics.
+
+The optional `eval_visualizations.waveform_reconstruction.enabled` switch enables three W&B images. The example enables all three. The first two show one deterministic validation example per observed channel, which can come from different nights.
+
+| W&B key | Contents |
+| --- | --- |
+| `val_waveform_reconstruction` | 30-second target traces with the mask shaded and student reconstructions drawn only inside each gap. |
+| `val_waveform_zoom` | The same gaps with one second of context on either side when available. |
+| `val_waveform_metrics` | Per-channel masked MAE, first-difference MAE, prediction-to-target variance ratio and skill (1 − MAE / linear interpolation MAE). Gaps at a token edge use the nearest visible sample. Undefined ratios appear as dashes. |
+
+`train_waveform_loss` and `val_waveform_loss` report the term before its outer weight. Per-channel validation metrics are logged even with images disabled. The hierarchy and gradient plots include the waveform objective. The single-slot plot omits the slot cosine matrix.
 
 ## Run pretraining
 

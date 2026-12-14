@@ -281,8 +281,11 @@ class HierarchicalViewsConfig:
     val_seed: int
     fixed_channels: list[str]
     frames_per_token: int
+    disjoint_history_channels: bool = False
 
     def __post_init__(self):
+        if type(self.disjoint_history_channels) is not bool:
+            raise ValueError("data.views.disjoint_history_channels must be a boolean.")
         path = "data.views.whole_night_hidden_ratio"
         bounds = self.whole_night_hidden_ratio
         if not isinstance(bounds, list) or len(bounds) != 2:
@@ -357,12 +360,24 @@ class LossWeightConfig:
 
 
 @dataclass
+class WaveformLossConfig:
+    weight: float
+    difference_weight: float
+
+    def __post_init__(self):
+        _positive_number(self.weight, "loss.waveform.weight")
+        if type(self.difference_weight) not in (int, float) or not self.difference_weight >= 0:
+            raise ValueError("loss.waveform.difference_weight must be non-negative.")
+
+
+@dataclass
 class HierarchicalLossConfig:
     state: PredictionLossConfig
     future: LossWeightConfig
     local: LossWeightConfig
     observation: LossWeightConfig
     alignment: ContrastiveLossConfig
+    waveform: WaveformLossConfig | None = None
 
     def __post_init__(self):
         for name in ("future", "local", "observation"):
@@ -440,6 +455,7 @@ class EvalVisualizationsConfig:
     probe_event_timeline: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     probe_forecast: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     hierarchy: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
+    waveform_reconstruction: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
 
 
 @dataclass
@@ -524,7 +540,18 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
             frames_per_token=hierarchy.frames_per_token,
         )
         check_channels(views.fixed_channels, "data.views.fixed_channels")
-        raw_loss = _keys(root["loss"], "loss", ("state", "future", "local", "observation", "alignment"))
+        if views.disjoint_history_channels and set(views.fixed_channels) == names:
+            raise ValueError(
+                "data.views.disjoint_history_channels requires channels outside data.views.fixed_channels."
+            )
+        required_loss = ("state", "future", "local", "observation", "alignment")
+        if hierarchy.num_slots == 1:
+            if "disjoint_history_channels" not in data["views"]:
+                raise ValueError("Missing required key data.views.disjoint_history_channels.")
+            if views.local_mask_frames[1] == hierarchy.frames_per_token:
+                raise ValueError("data.views.local_mask_frames must leave a visible frame for loss.waveform.")
+            required_loss += ("waveform",)
+        raw_loss = _keys(root["loss"], "loss", required_loss)
         loss = HierarchicalLossConfig(
             state=_construct(PredictionLossConfig, raw_loss["state"], "loss.state", _path="loss.state"),
             future=_construct(LossWeightConfig, raw_loss["future"], "loss.future"),
@@ -532,6 +559,11 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
             observation=_construct(LossWeightConfig, raw_loss["observation"], "loss.observation"),
             alignment=_construct(
                 ContrastiveLossConfig, raw_loss["alignment"], "loss.alignment", _path="loss.alignment"
+            ),
+            waveform=(
+                _construct(WaveformLossConfig, raw_loss["waveform"], "loss.waveform")
+                if "waveform" in raw_loss
+                else None
             ),
         )
     groups = views.channel_groups
@@ -560,6 +592,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     data_config = PretrainDataConfig(max_tokens=data["max_tokens"], views=views)
     if visualizations.hierarchy.enabled and hierarchy is None:
         raise ValueError("eval_visualizations.hierarchy.enabled requires model.backbone.hierarchy.")
+    if visualizations.waveform_reconstruction.enabled and "waveform" not in raw_loss:
+        raise ValueError("eval_visualizations.waveform_reconstruction.enabled requires loss.waveform.")
     if probe is not None and "chunk_tokens" in root["probe"]:
         _positive_int(probe.chunk_tokens, "probe.chunk_tokens")
     if probe is not None and "forecast" in root["probe"]:

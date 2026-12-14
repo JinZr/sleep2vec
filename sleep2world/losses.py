@@ -26,6 +26,27 @@ def hierarchical_prediction_losses(prediction, target, sigma, mask, beta, horizo
     return state, torch.stack(errors).sum() / active.sum().clamp_min(1)
 
 
+def waveform_target(raw, mask):
+    # Only visible samples set the per-channel scale of this 30 s token.
+    count = (~mask).sum(dim=1, keepdim=True)
+    mean = raw.masked_fill(mask, 0).sum(dim=1, keepdim=True) / count
+    centered = raw - mean
+    std = (centered.masked_fill(mask, 0).square().sum(dim=1, keepdim=True) / count).sqrt()
+    return centered / std.masked_fill(std < 1e-6, 1)
+
+
+def waveform_difference_error(prediction, target, mask):
+    # Include both edges of the gap, even if a low-rate channel has just one masked sample.
+    error = (prediction - target).masked_fill(~mask, 0)
+    return error.diff(dim=1).abs()[mask[:, 1:] | mask[:, :-1]]
+
+
+def waveform_loss(prediction, target, mask, difference_weight):
+    amplitude = F.smooth_l1_loss(prediction[mask], target[mask])
+    difference = waveform_difference_error(prediction, target, mask).mean()
+    return amplitude + difference_weight * difference
+
+
 @dataclass
 class ContrastiveSample:
     anchor_view: torch.Tensor
