@@ -1,4 +1,5 @@
 from dataclasses import replace
+from functools import partial
 
 import torch
 from torch import nn
@@ -6,6 +7,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from sleep2world.backbones.roformer import RoFormerConfig, RoFormerEncoderModel, RoFormerModelOutput
+from sleep2world.backbones.roformer.model import init_roformer_weights
 from sleep2world.backbones.roformer.modeling_roformer import (
     RoFormerLayer,
     RoFormerSelfAttention,
@@ -51,17 +53,20 @@ class SlotFusion(nn.Module):
         nn.init.normal_(self.query, std=width**-0.5)
         self.channel_embedding = nn.Embedding(len(channels), width)
         self.time_embedding = nn.Embedding(hierarchy.observation_tokens, width)
+        nn.init.normal_(self.channel_embedding.weight, std=0.02)
+        nn.init.normal_(self.time_embedding.weight, std=0.02)
         self.input_norm = nn.LayerNorm(width)
         self.attention = nn.MultiheadAttention(width, config.num_attention_heads // slots, batch_first=True)
         self.output_norm = nn.LayerNorm(width)
 
     def forward(self, observations, channel_mask):
-        # Each query can read every time anchor of every visible channel of this token.
+        # Identity guides attention without adding a fixed signal to the pooled values.
         identity = self.channel_embedding.weight[:, None] + self.time_embedding.weight
-        values = self.input_norm(observations + identity).flatten(1, 2)
+        values = self.input_norm(observations)
+        keys = (values + identity).flatten(1, 2)
         mask = ~channel_mask[:, :, None].expand(-1, -1, observations.size(2)).flatten(1)
         queries = self.query.expand(len(observations), -1, -1)
-        pooled, _ = self.attention(queries, values, values, key_padding_mask=mask, need_weights=False)
+        pooled, _ = self.attention(queries, keys, values.flatten(1, 2), key_padding_mask=mask, need_weights=False)
         return self.output_norm(pooled + queries)
 
 
@@ -104,6 +109,7 @@ class FactorizedEncoder(nn.Module):
             config.max_position_embeddings, width // config.num_attention_heads
         )
         self.layers = nn.ModuleList(_FactorizedLayer(config) for _ in range(config.num_hidden_layers))
+        self.apply(partial(init_roformer_weights, std=config.initializer_range))
 
     def forward(self, inputs_embeds, position_ids, attention_mask):
         x = self.input_norm(inputs_embeds.unflatten(-1, (self.slots, -1)))

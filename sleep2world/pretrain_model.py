@@ -217,7 +217,7 @@ class Sleep2worldEncoder(nn.Module):
             if hidden is None:
                 hidden = encoded.new_zeros(*positions.shape, encoded.size(-1))
             hidden[rows, :width] = encoded
-        return hidden, local_loss, observation_loss, fused
+        return hidden, local_loss, observation_loss
 
 
 class Sleep2worldPretrainModel(Sleep2worldEncoder):

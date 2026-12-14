@@ -33,9 +33,9 @@ For downstream use, set the optional positive integer `model.backbone.chunk_toke
 
 ## Hierarchical pretraining
 
-The [hierarchical example](../configs/sleep2world/sleep2world_hierarchical_pretrain.yaml) uses the same pretraining entrypoint. Its optional `model.backbone.hierarchy` block selects a different encoder and requires the hierarchical views and all five loss blocks. Keep the same hierarchy and channel definitions for downstream initialization. The original flat configs and checkpoints keep their existing architecture.
+The [hierarchical example](../configs/sleep2world/sleep2world_hierarchical_pretrain.yaml) and [hierarchical Large](../configs/sleep2world/sleep2world_hierarchical_large_pretrain.yaml) use the same pretraining entrypoint. The optional `model.backbone.hierarchy` block selects a different encoder and requires the hierarchical views and all five loss blocks. Keep the same hierarchy and channel definitions for downstream initialization. The original flat configs and checkpoints keep their existing architecture.
 
-Within each 30-second token a channel-specific CNN maps raw samples to 120 frames of width 128 (250 ms per frame). Convolutions span 2, 4 and 8 seconds. Each of eight observations pools its own 15 frames. Four learned queries read the visible observations with their channel and time identities. The encoder alternates temporal attention within each slot and attention across the four slots at each time. The four 256-dimensional slots have no assigned physiological meaning. They concatenate to give the usual 1024-dimensional predictor and downstream input.
+Within each 30-second token a channel-specific CNN maps raw samples to 120 frames of width 128 (250 ms per frame). Convolutions span 2, 4 and 8 seconds. Each of eight observations pools its own 15 frames. Four learned queries attend to the visible observations. Channel and time embeddings enter the keys only. Values contain the normalized observations. The encoder alternates temporal attention within each slot and attention across the four slots at each time. The four slots have no assigned physiological meaning. Their concatenation gives the predictor and downstream input, with 1024 dimensions in the smaller example and 3072 in Large. Large uses 48 heads in total, 12 per slot, and has 244.4 million student parameters.
 
 All five terms contribute from the first update. The EMA targets use clean signals and full temporal attention. The four views have distinct roles.
 
@@ -43,7 +43,7 @@ All five terms contribute from the first update. The EMA targets use clean signa
 | --- | ---: | --- |
 | Local | 0.25 | In V1, zero a contiguous 1–8 frames in each 30-second token before convolution. Average smooth L1 over the hidden frames and their feature coordinates against clean EMA local features. |
 | Observation | 0.25 | In V1, decode each observation independently to the 15 clean EMA frames in its interval. Average smooth L1 over all those features. |
-| Alignment | 0.10 | Apply InfoNCE to the fused slots before temporal attention. Match the masked local subset V1 to the clean all-channel history V2 at shared times. Only V1 and V2 supply negatives. |
+| Alignment | 0.10 | Apply InfoNCE to the final temporal states at shared times in the all-channel history V2 and fixed-channel history V3. Only these histories supply anchors, positives, negatives and projection BatchNorm statistics. |
 | State | 1.00 | Reconstruct missing 30-second states from V0, a bidirectional whole-night view with masked blocks and a sampled channel group. |
 | Future | 1.00 | V2 and V3 share a cutoff, history length and targets. V3 uses only `data.views.fixed_channels`, here breath and heartbeat. Predict up to 60 future states from the clean histories. |
 

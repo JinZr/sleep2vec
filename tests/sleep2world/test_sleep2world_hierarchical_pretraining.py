@@ -1,6 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from pytorch_lightning.loggers import WandbLogger
@@ -12,7 +12,7 @@ from sleep2world.codebook import load_frozen_encoder
 from sleep2world.config import FinetuneModelConfig, load_pretrain_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
-from sleep2world.losses import hierarchical_prediction_losses
+from sleep2world.losses import hierarchical_prediction_losses, token_info_nce
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
 
@@ -97,6 +97,32 @@ def test_disjoint_future_bands_contribute_equally_and_ignore_padding():
     torch.testing.assert_close(prediction.grad.flatten(), torch.tensor([1.0, 0.5, 1 / 6, 1 / 6, 1 / 6, 0.0]))
 
 
+def test_alignment_projects_only_encoded_history_tokens_and_trains_temporal_attention(example):
+    module, batch, _, _ = example
+    model = module.model
+    with (
+        patch.object(model, "predict_views", wraps=model.predict_views) as predict,
+        patch.object(model.proj_head, "forward", wraps=model.proj_head.forward) as project,
+        patch("sleep2world.sleep2world_modelling.token_info_nce", wraps=token_info_nce) as nce,
+    ):
+        module.shared_step(batch, 0, "train")
+    hidden, views = predict.call_args.args
+    histories = views["view_type"] >= 2
+    visible = torch.arange(hidden.size(1)) < views["visible_len"][:, None]
+    project.assert_called_once()
+    assert torch.equal(project.call_args.args[0], hidden[histories[:, None] & visible])
+
+    _, sample, _ = nce.call_args.args
+    assert histories[sample.negative_view[sample.negative_valid]].all()
+    alignment, _ = token_info_nce(*nce.call_args.args)
+    weight = model.encoder.layers[0].temporal.attention.self_attention.value.weight
+    hidden_grad, weight_grad = torch.autograd.grad(alignment, (hidden, weight))
+    assert not hidden_grad[~histories].any()
+    for kind in (2, 3):
+        assert hidden_grad[views["view_type"] == kind].abs().sum() > 0
+    assert weight_grad.abs().sum() > 0
+
+
 def test_joint_losses_gradient_diagnostic_and_wandb(example):
     module, batch, logged, logger = example
     loss = module.training_step(batch, 0)
@@ -136,8 +162,8 @@ def test_joint_losses_gradient_diagnostic_and_wandb(example):
         module.on_validation_epoch_end()
     types = batch["views"]["view_type"]
     assert pairs["correct"].numel() > 0
-    assert (types[pairs["anchor_view"]] + types[pairs["positive_view"]] == 3).all()
-    assert set(types[pairs["anchor_view"]].tolist()) == {1, 2}
+    assert (types[pairs["anchor_view"]] + types[pairs["positive_view"]] == 5).all()
+    assert set(types[pairs["anchor_view"]].tolist()) == {2, 3}
     assert all(logged[f"val_{term}_loss"] > 0 for term in terms)
     for suffix in ("", "_chunk1"):
         assert 0 <= logged[f"val_probe_stage5{suffix}_macro_f1"] <= 1

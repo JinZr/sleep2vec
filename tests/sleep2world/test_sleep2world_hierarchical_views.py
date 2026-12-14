@@ -19,9 +19,15 @@ from sleep2world.data.views import ViewGenerator
 CONFIG = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_hierarchical_pretrain.yaml"
 
 
-def test_hierarchy_joint_objectives_and_probe_channels():
-    cfg = load_pretrain_config(CONFIG)
+@pytest.mark.parametrize(
+    "path,slot_width", [(CONFIG, 256), (CONFIG.with_name("sleep2world_hierarchical_large_pretrain.yaml"), 768)]
+)
+def test_hierarchy_joint_objectives_and_probe_channels(path, slot_width):
+    cfg = load_pretrain_config(path)
     hierarchy = cfg.model.backbone.hierarchy
+    assert hierarchy.num_slots == 4
+    assert cfg.model.backbone.hidden_size == 4 * slot_width == 64 * cfg.model.backbone.num_attention_heads
+    assert {ch.tokenizer.out_dim for ch in cfg.model.channels} == {slot_width}
     assert cfg.data.views.fixed_channels == cfg.probe.input_channels == ["breath", "heartbeat"]
     assert cfg.data.views.frames_per_token == hierarchy.frames_per_token == 120
     assert cfg.probe.chunk_tokens == 1 and cfg.probe.events == ["arousal_coarse", "ah_event"]

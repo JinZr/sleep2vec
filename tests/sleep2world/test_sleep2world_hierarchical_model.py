@@ -60,6 +60,35 @@ def model_and_batch(tmp_path):
 
 
 @torch.no_grad()
+def test_slot_identities_steer_attention_only_through_keys(model_and_batch):
+    model, _ = model_and_batch
+    fusion = model.fusion
+    observations = torch.randn(2, 3, 2, 8)
+    mask = torch.tensor([[True, True, True], [True, False, True]])
+    with patch.object(fusion.attention, "forward", wraps=fusion.attention.forward) as attention:
+        fusion(observations, mask)
+    _, keys, values = attention.call_args.args
+    identity = fusion.channel_embedding.weight[:, None] + fusion.time_embedding.weight
+    normalized = fusion.input_norm(observations)
+    torch.testing.assert_close(values, normalized.flatten(1, 2))
+    torch.testing.assert_close(keys, (normalized + identity).flatten(1, 2))
+
+
+@torch.no_grad()
+def test_hierarchical_initialization_preserves_temporal_variation(model_and_batch):
+    model, batch = model_and_batch
+    for table in (model.fusion.channel_embedding, model.fusion.time_embedding):
+        assert table.weight.std().item() == pytest.approx(0.02, abs=0.012)
+    layers = [m for m in model.encoder.layers.modules() if isinstance(m, torch.nn.Linear)]
+    assert all(not layer.bias.any() for layer in layers)
+    weights = torch.cat([layer.weight.flatten() for layer in layers])
+    assert weights.std().item() == pytest.approx(model.encoder.config.initializer_range, rel=0.1)
+    hidden = model.encode_night(batch)
+    for night, length in zip(hidden, batch["length"], strict=True):
+        assert night[:length].std(0, unbiased=False).mean() > 0.05
+
+
+@torch.no_grad()
 def test_views_never_read_masked_tokens_future_or_excluded_channels(model_and_batch):
     model, batch = model_and_batch
     views = batch["views"]
@@ -89,7 +118,14 @@ def test_local_mask_is_applied_before_convolution_and_clean_teacher_targets_are_
     views = batch["views"]
     # Include a multi-sample frame and the same channels in both nights to exercise compact offsets.
     views["channel_mask"][1] = batch["available_channel_mask"][0]
-    hidden, local, observation, fused = model.encode_hierarchical_views(batch, teacher)
+
+    def encode(samples):
+        with patch.object(model, "encode_inputs", wraps=model.encode_inputs) as encoder:
+            outputs = model.encode_hierarchical_views(samples, teacher)
+        # The encoder receives the whole night, masked local tokens, then the two histories.
+        return (*outputs, encoder.call_args_list[1].args[0])
+
+    hidden, local, observation, fused_local = encode(batch)
     with torch.no_grad():
         modified = deepcopy(batch)
         names = list(batch["tokens"])
@@ -115,13 +151,13 @@ def test_local_mask_is_applied_before_convolution_and_clean_teacher_targets_are_
                     )
         torch.testing.assert_close(local, torch.cat(expected_local).mean())
         torch.testing.assert_close(observation, torch.cat(expected_observations).mean())
-        hidden2, local2, observation2, fused2 = model.encode_hierarchical_views(modified, teacher)
-        assert torch.equal(fused[1::4], fused2[1::4])
+        hidden2, local2, observation2, fused_local2 = encode(modified)
+        assert torch.equal(fused_local, fused_local2)
         assert torch.equal(hidden[1::4], hidden2[1::4])
         assert local != local2 and observation != observation2
     (gradient,) = torch.autograd.grad(local, model.tokenizer_mapping["heartbeat"].filters[0].weight, retain_graph=True)
     assert gradient.abs().sum() > 0
-    (local + observation + hidden[..., 0].sum() + fused[..., 0].sum()).backward()
+    (local + observation + hidden[..., 0].sum()).backward()
     for parameter in (
         model.local_head.weight,
         model.observation_head.weight,
@@ -166,7 +202,7 @@ def test_hierarchical_autocast_masked_and_unmasked_views(model_and_batch):
     model, batch = model_and_batch
     teacher = deepcopy(model)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        hidden, local, observation, _ = model.encode_hierarchical_views(batch, teacher)
+        hidden, local, observation = model.encode_hierarchical_views(batch, teacher)
         predictions = model.predict_views(hidden, batch["views"])
         assert torch.isfinite(model.encode_night(batch)).all()
         assert torch.isfinite(predictions).all()

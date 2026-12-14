@@ -2,11 +2,28 @@ from __future__ import annotations
 
 """Public standalone RoFormer encoder model."""
 
+from functools import partial
+
 import torch
 from torch import nn
 
 from .configuration import RoFormerConfig
 from .modeling_roformer import LayerKVCache, RoFormerEmbeddings, RoFormerEncoder
+
+
+def init_roformer_weights(module: nn.Module, *, std: float) -> None:
+    if isinstance(module, nn.Linear):
+        nn.init.normal_(module.weight, mean=0.0, std=std)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+    elif isinstance(module, nn.Embedding):
+        nn.init.normal_(module.weight, mean=0.0, std=std)
+        if module.padding_idx is not None:
+            with torch.no_grad():
+                module.weight[module.padding_idx].fill_(0)
+    elif isinstance(module, nn.LayerNorm):
+        nn.init.ones_(module.weight)
+        nn.init.zeros_(module.bias)
 
 
 class RoFormerEncoderModel(nn.Module):
@@ -20,21 +37,7 @@ class RoFormerEncoderModel(nn.Module):
             self.embeddings_project = nn.Linear(config.embedding_size, config.hidden_size)
         self.encoder = RoFormerEncoder(config)
 
-        self.apply(self._init_weights)
-
-    def _init_weights(self, module: nn.Module) -> None:
-        if isinstance(module, nn.Linear):
-            nn.init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
-            if module.bias is not None:
-                nn.init.zeros_(module.bias)
-        elif isinstance(module, nn.Embedding):
-            nn.init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
-            if module.padding_idx is not None:
-                with torch.no_grad():
-                    module.weight[module.padding_idx].fill_(0)
-        elif isinstance(module, nn.LayerNorm):
-            nn.init.ones_(module.weight)
-            nn.init.zeros_(module.bias)
+        self.apply(partial(init_roformer_weights, std=config.initializer_range))
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embeddings.word_embeddings

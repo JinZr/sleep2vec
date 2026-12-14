@@ -279,16 +279,15 @@ class Sleep2worldPretraining(pl.LightningModule):
             batch = {**batch, "views": views}
         lengths = views["visible_len"]
         if self.hierarchy:
-            hidden, local, observation, aligned = self.model.encode_hierarchical_views(batch, teacher)
-            # Only V1 and V2 participate, including in the negative pools and BatchNorm statistics.
-            align_rows = (views["view_type"] == 1) | (views["view_type"] == 2)
-            lengths = lengths.masked_fill(~align_rows, 0)
+            hidden, local, observation = self.model.encode_hierarchical_views(batch, teacher)
+            # Only the two clean histories (V2 and V3) enter InfoNCE, its negative pools and BatchNorm.
+            lengths = lengths.masked_fill(views["view_type"] < 2, 0)
         else:
-            aligned = hidden = self.model.encode_views(batch)
+            hidden = self.model.encode_views(batch)
         prediction = self.model.predict_views(hidden, views)
         visible_mask = torch.arange(hidden.shape[1], device=hidden.device) < lengths[:, None]
         # The projection head uses BatchNorm. Only real tokens contribute to its statistics.
-        projected = self.model.proj_head(aligned[visible_mask])
+        projected = self.model.proj_head(hidden[visible_mask])
         z = projected.new_zeros((*visible_mask.shape, projected.shape[-1]))
         z[visible_mask] = projected
         generator = None
