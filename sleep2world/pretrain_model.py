@@ -260,6 +260,22 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
                     }
                 )
 
+    def encode_alignment_history(self, batch):
+        views = batch["views"]
+        history = views["view_type"] >= 2
+        lengths = views["visible_len"][history]
+        positions = views["visible_pos"][history, : int(lengths.max())]
+        valid = torch.arange(positions.size(1), device=positions.device) < lengths[:, None]
+        channels = views["alignment_channel_mask"].flatten(0, 1)
+        inputs, _, _, _ = self._hierarchical_inputs(batch, views["night"][history], positions, valid, channels)
+        chunks = views["chunk_tokens"][history] if "chunk_tokens" in views else None
+        # Recompute the extra histories in backward instead of retaining a second set of temporal activations.
+        if torch.is_grad_enabled():
+            hidden = checkpoint(self.encode_inputs, inputs, positions, valid, chunks, use_reentrant=False)
+        else:
+            hidden = self.encode_inputs(inputs, positions, valid, chunks)
+        return hidden[valid]
+
     def predict_views(self, hidden, views):
         prediction = None
         for rows, pos, visible_len in _view_groups(views):

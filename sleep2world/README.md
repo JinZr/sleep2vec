@@ -59,6 +59,10 @@ With `num_slots: 1`, each token has one 1024-dimensional state. A standard 16-la
 
 Single-slot pretraining requires an explicit `data.views.disjoint_history_channels` boolean. When true, V2 uses all available channels except the fixed channels consumed by V3. Each night needs those fixed channels and at least one other channel. The four-slot recipes omit this option and use all available channels in V2. The full-attention EMA teacher still sees every available channel.
 
+The single-slot example enables `data.views.mixed_alignment_pairs` (optional, default `false`). This mode requires at least four available channels per night. Each night supplies one additional pair for alignment only, using the same history, absolute positions and attention chunks as V2 and V3. With equal probability the pair consists of two distinct single channels, one channel against all the others, or two disjoint groups of at least two channels each. The last option shuffles the channels and splits them at a position drawn uniformly from 2 through the available count minus 2. Both directions are eligible for sampling. The original alignment weight and anchor budget apply once across the batch. V2 and V3 still supply future predictions. Turning this option off restores V2/V3 alignment.
+
+With mixed pairs, `val_contrastive_acc` measures the sampled mix. W&B logs `val_alignment_acc/` and `val_alignment_count/` for `single_single`, `single_multi` and `multi_multi`. The original `val_pair_acc_matrix` still evaluates V2 against V3 at the same sampled times, so its scores can differ from the mixed objective.
+
 The required single-slot `loss.waveform` block adds a sixth term. Before fusion, each channel's linear head decodes the masked V1 observations at the native sample rate. The target uses the mean and population standard deviation of the visible samples in that channel's 30-second token, with unit scale for standard deviations below `1e-6`. Masking must leave at least one visible frame. The example adds `0.05 × (Smooth L1 + 0.25 × first-difference MAE)`. Smooth L1 uses beta 1 and only hidden samples. Differences cover adjacent samples touching the gap, using true visible endpoints and never crossing token boundaries. Training averages the per-channel losses over channels present in the local batch. Validation pools masked samples and edges across ranks before averaging the channels, excluding sampler padding from waveform statistics.
 
 The optional `eval_visualizations.waveform_reconstruction.enabled` switch enables three W&B images. The example enables all three. The first two show one deterministic validation example per observed channel, which can come from different nights.
@@ -94,9 +98,11 @@ The night-mean baseline predicts the same teacher state at every target position
 
 An unobserved horizon has undefined skill. If every horizon is unobserved, `val_pred_skill` is NaN. When persistence has zero error, a tie scores zero and a positive prediction error scores below zero, using float32 machine epsilon for that denominator.
 
-### Validation heatmap
+### Validation heatmaps
 
 To monitor contrastive alignment, set `eval_visualizations.contrastive_heatmap.enabled: true` (default `false`). After each validation epoch, the W&B heatmap `val_pair_acc_matrix` groups sampled anchors by the actual channels of their anchor view (rows) and positive view (columns). Each observed cell shows the fraction whose positive score strictly beats every valid negative score and the number of sampled anchors.
+
+Hierarchical runs can independently enable `eval_visualizations.single_channel_heatmap.enabled` (default `false`, enabled in the single-slot example). For `val_single_channel_acc_matrix`, the student encodes each available channel alone with full attention over the clean V2 history. For each channel pair the alignment sampler uses only real validation nights containing both channels. All candidates, including negatives, come from the column channel. A hit requires the same-time match to score strictly above all valid negatives. Counts exclude anchors without a negative. The diagonal and missing pairs show `n=0`. W&B also logs each observed direction as `val_single_channel_acc/<row>__<column>`. This diagnostic adds validation work only.
 
 ### Online sleep-staging probe
 

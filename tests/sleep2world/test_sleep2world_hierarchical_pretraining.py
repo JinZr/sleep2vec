@@ -1,4 +1,5 @@
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -13,6 +14,7 @@ from sleep2world.codebook import load_frozen_encoder
 from sleep2world.config import FinetuneModelConfig, load_pretrain_config
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
+from sleep2world.hierarchy_diagnostics import single_channel_alignment
 from sleep2world.losses import hierarchical_prediction_losses, token_info_nce, waveform_loss, waveform_target
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
 
@@ -24,7 +26,7 @@ def example(tmp_path, monkeypatch, request):
     source = Path(__file__).resolve().parents[2] / f"configs/sleep2world/sleep2world_{recipe}_pretrain.yaml"
     raw = yaml.safe_load(source.read_text())
     cfg = raw["model"]
-    cfg["channels"] = cfg["channels"][:3]
+    cfg["channels"] = cfg["channels"][: 4 if slots == 1 else 3]
     for i, ch in enumerate(cfg["channels"]):
         ch.update(input_dim=12 * (i + 1), tokenizer={"name": "multiscale_cnn", "out_dim": 16 // slots})
     cfg["backbone"].update(hidden_size=16, num_attention_heads=4, num_hidden_layers=1)
@@ -83,6 +85,139 @@ def example(tmp_path, monkeypatch, request):
         batch = collate_nights(samples, names, ViewGenerator(config.data.views, names), deterministic=True)
         module.on_train_epoch_start()
         yield module, batch, logged, logger
+
+
+@pytest.mark.parametrize("example", [1], indirect=True)
+def test_mixed_alignment_routes_gradients_without_replacing_prediction_channels(example):
+    module, batch, _, _ = example
+    module.eval()
+    model = module.model
+    views = batch["views"]
+    pairs = torch.tensor(
+        [[[1, 0, 0, 0], [0, 1, 0, 0]], [[0, 0, 1, 0], [1, 1, 0, 1]], [[1, 0, 1, 0], [0, 1, 0, 1]]],
+        dtype=torch.bool,
+    )
+    views["alignment_channel_mask"] = pairs
+    module._save_gradient_batch(batch)
+    assert torch.equal(module._gradient_batch["views"]["alignment_channel_mask"], pairs[:2])
+    with (
+        patch.object(model.proj_head, "forward", wraps=model.proj_head.forward) as project,
+        patch.object(model, "predict_views", wraps=model.predict_views) as predict,
+        patch("sleep2world.sleep2world_modelling.token_info_nce", wraps=token_info_nce) as nce,
+    ):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            _, metrics = module.shared_step(batch, 0, "train")
+    project.assert_called_once()
+    features = project.call_args.args[0]
+    hidden, used = predict.call_args.args
+    assert torch.equal(used["channel_mask"], views["channel_mask"])
+    assert torch.equal(used["channel_mask"][3::4], torch.tensor([[True, True, False, False]]).expand(3, -1))
+    histories = used["view_type"] >= 2
+    changed = used["channel_mask"].clone()
+    changed[histories] = pairs.flatten(0, 1)
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        reference = model.encode_views({**batch, "views": {**used, "channel_mask": changed}})
+        real = torch.arange(hidden.size(1)) < used["visible_len"][:, None]
+        torch.testing.assert_close(features, reference[histories[:, None] & real])
+    alignment, _ = token_info_nce(*nce.call_args.args)
+    torch.testing.assert_close(metrics["train_contrastive_loss"], alignment)
+    grad, prediction_grad = torch.autograd.grad(alignment, (features, hidden), allow_unused=True, retain_graph=True)
+    assert prediction_grad is None
+    for row in grad.split(used["visible_len"][histories].tolist()):
+        assert row.abs().sum() > 0
+    alignment.backward()
+    for tokenizer in model.tokenizer_mapping.values():
+        assert tokenizer.frame_projection.weight.grad.abs().sum() > 0
+
+
+@torch.no_grad()
+def test_single_channel_alignment_uses_real_nights_and_only_target_channel_negatives(example):
+    module, batch, _, _ = example
+    module.eval()
+    cfg = replace(module.loss_config.alignment, anchors_per_night=100)
+    rng = torch.get_rng_state()
+    stats = {k: v.clone() for k, v in module.model.proj_head.named_buffers()}
+    with (
+        patch.object(module.model, "encode_views", wraps=module.model.encode_views) as encode,
+        patch("sleep2world.hierarchy_diagnostics.token_info_nce", wraps=token_info_nce) as nce,
+    ):
+        wins, counts = single_channel_alignment(module.model, batch, 2, cfg, 13)
+    # The third row simulates DDP padding. The second night has no EEG.
+    isolated = encode.call_args.args[0]["views"]
+    assert "chunk_tokens" not in isolated
+    assert (isolated["channel_mask"].sum(1) == 1).all()
+    assert isolated["night"].tolist() == [0, 0, 0, 1, 1]
+    lengths = batch["views"]["visible_len"][2::4]
+    assert torch.equal(isolated["visible_len"], lengths[isolated["night"]])
+    assert torch.equal(
+        isolated["visible_pos"], batch["views"]["visible_pos"][2::4, : lengths[:2].max()][isolated["night"]]
+    )
+    first, both = int(lengths[0]), int(lengths[:2].sum())
+    assert counts.tolist() == [[0, both, first], [both, 0, first], [first, first, 0]]
+    for call in nce.call_args_list:
+        sample = call.args[1]
+        valid = sample.negative_valid
+        assert ((sample.negative_view % 2 == sample.positive_view[:, None] % 2) | ~valid).all()
+        assert (sample.positive_slot == sample.anchor_slot).all()
+        assert (sample.positive_view // 2 == sample.anchor_view // 2).all()
+    assert torch.equal(torch.get_rng_state(), rng)
+    for k, v in module.model.proj_head.named_buffers():
+        assert torch.equal(v, stats[k])
+    changed = deepcopy(batch)
+    changed["tokens"]["eeg_original"].normal_()
+    again = single_channel_alignment(module.model, changed, 2, cfg, 13)
+    assert again[0, 0, 1] == wins[0, 1] and again[0, 1, 0] == wins[1, 0]
+    short = replace(cfg, guard_band_tokens=1000)
+    assert not single_channel_alignment(module.model, batch, 1, short, 13).any()
+    assert not single_channel_alignment(module.model, batch, 0, cfg, 13).any()
+
+
+@pytest.mark.parametrize("example", [1], indirect=True)
+@torch.no_grad()
+def test_mixed_validation_keeps_fused_reference_and_isolated_plot_independent(example, monkeypatch):
+    module, batch, logged, logger = example
+    module.eval()
+    module.plot_waveforms = module.plot_hierarchy = module.event_timeline = False
+    module.probe = module.forecast_probe = None
+    module.probe_groups = []
+    module.on_validation_epoch_start()
+    module._val_sampler = SimpleNamespace(rank=1, dataset=range(5), num_replicas=2)
+    with patch("sleep2world.sleep2world_modelling.token_info_nce", wraps=token_info_nce) as nce:
+        original = module.validation_step(batch, 0)
+    for call in nce.call_args_list:
+        sample = call.args[1]
+        assert (batch["views"]["night"][sample.negative_view[sample.negative_valid]] < 2).all()
+    counts = module._channel_pairs[1]
+    assert (counts + counts.T)[~torch.eye(4, dtype=torch.bool)].eq(12).all()
+    assert module._alignment_counts[1].sum() == 12
+    local_wins, local_count = module._channel_pairs[:, 0, 1].tolist()
+
+    def reduce(value):
+        if value is module._channel_pairs:
+            value[:, 0, 1] += torch.tensor([1, 3])
+
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.is_torch_distributed_ready", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    module.on_validation_epoch_end()
+    assert logged["val_single_channel_acc/heartbeat__breath"].item() == pytest.approx(
+        (local_wins + 1) / (local_count + 3)
+    )
+    logger.log_image.assert_called_once()
+    assert logger.log_image.call_args.kwargs["key"] == "val_single_channel_acc_matrix"
+    mixed_loss = logged["val_loss"]
+    module.plot_single_channels = False
+    module.on_validation_epoch_start()
+    module._val_sampler = SimpleNamespace(rank=1, dataset=range(5), num_replicas=2)
+    without_plot = module.validation_step(batch, 0)
+    module.on_validation_epoch_end()
+    assert torch.equal(logged["val_loss"], mixed_loss)
+    module.mixed_alignment = False
+    module.on_validation_epoch_start()
+    module._val_sampler = SimpleNamespace(rank=1, dataset=range(5), num_replicas=2)
+    fused = module.validation_step(batch, 0)
+    for key in ("anchor_view", "positive_view", "correct"):
+        assert torch.equal(original[key], without_plot[key])
+        assert torch.equal(original[key], fused[key])
 
 
 def test_disjoint_future_bands_contribute_equally_and_ignore_padding():
@@ -193,6 +328,10 @@ def test_joint_losses_gradient_diagnostic_and_wandb(example):
     keys = {call.kwargs["key"] for call in logger.log_image.call_args_list}
     waveform_keys = {key for key in keys if key.startswith("val_waveform")}
     if module.hierarchy.num_slots == 1:
+        assert "val_single_channel_acc_matrix" in keys
+        assert "val_single_channel_acc/heartbeat__breath" in logged
+        assert "val_single_channel_acc/heartbeat__heartbeat" not in logged
+        assert sum(v for k, v in logged.items() if k.startswith("val_alignment_count/")) == len(pairs["correct"])
         assert waveform_keys == {"val_waveform_reconstruction", "val_waveform_zoom", "val_waveform_metrics"}
         assert gradients["train_grad_norm_waveform"] > 0
         assert -1 <= gradients["train_grad_cosine_local_waveform"] <= 1
@@ -202,6 +341,7 @@ def test_joint_losses_gradient_diagnostic_and_wandb(example):
                 assert torch.isfinite(logged[f"val_waveform_{name}_{metric}"])
     else:
         assert not waveform_keys
+        assert "val_single_channel_acc_matrix" not in keys
     assert {
         "train_hierarchy_gradients",
         "val_hierarchy",
@@ -325,7 +465,7 @@ def test_waveforms_decode_only_masked_inputs_and_balance_native_sampling_rates(e
 def test_waveform_validation_excludes_sampler_padding_even_without_images(example):
     module, batch, logged, logger = example
     module.eval()
-    module.plot_waveforms = module.plot_hierarchy = False
+    module.plot_waveforms = module.plot_hierarchy = module.plot_single_channels = False
     module.probe = module.forecast_probe = None
     module.probe_groups = []
     module.event_timeline = False

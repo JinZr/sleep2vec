@@ -7,8 +7,19 @@ from matplotlib.colors import PowerNorm
 import matplotlib.pyplot as plt
 import numpy as np
 
+from sleep2world.visualization.events import _rgb
 from sleep2world.visualization.heatmaps import add_axis_title_boxes, render_matrix_heatmap
 from sleep2world.visualization.theme import _OPENAI_BLUE_CMAP
+
+
+def render_single_channel_heatmap(totals, names):
+    wins, counts = totals.cpu().numpy()
+    accuracy = np.divide(wins, counts, where=counts > 0, out=np.full(counts.shape, np.nan))
+    fig = render_pair_acc_heatmap(accuracy, counts, names, title="Single-Channel Alignment (Top-1)")
+    try:
+        return _rgb(fig)
+    finally:
+        plt.close(fig)
 
 
 def render_pair_acc_heatmap(

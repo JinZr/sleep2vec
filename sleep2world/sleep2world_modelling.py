@@ -8,8 +8,14 @@ from sleep2world.averagings import build_model_averager
 from sleep2world.checkpoints import checkpoint_model_config, validate_pretrain_resume_checkpoint
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.forecast_probe import ForecastProbe
-from sleep2world.hierarchy_diagnostics import SlotDiagnostics, WaveformDiagnostics, gradient_metrics
+from sleep2world.hierarchy_diagnostics import (
+    SlotDiagnostics,
+    WaveformDiagnostics,
+    gradient_metrics,
+    single_channel_alignment,
+)
 from sleep2world.losses import (
+    ContrastiveSample,
     hierarchical_prediction_losses,
     latent_prediction_loss,
     sample_contrastive_pairs,
@@ -36,8 +42,10 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.model_config = config_bundle.model
         self.loss_config = config_bundle.loss
         self.hierarchy = self.model_config.backbone.hierarchy
+        self.mixed_alignment = self.hierarchy is not None and config_bundle.data.views.mixed_alignment_pairs
         self.prediction_cfg = self.loss_config.state if self.hierarchy else self.loss_config.prediction
         self.plot_hierarchy = config_bundle.eval_visualizations.hierarchy.enabled
+        self.plot_single_channels = config_bundle.eval_visualizations.single_channel_heatmap.enabled
         self.plot_waveforms = config_bundle.eval_visualizations.waveform_reconstruction.enabled
         self._gradient_batch = None
         self._last_diagnostic_step = 0
@@ -136,7 +144,9 @@ class Sleep2worldPretraining(pl.LightningModule):
                 if count
             },
             "views": {
-                key: value[: len(lengths) if key == "local_mask" else 4 * len(lengths)].to("cpu", copy=True)
+                key: value[: len(lengths) if key in ("local_mask", "alignment_channel_mask") else 4 * len(lengths)].to(
+                    "cpu", copy=True
+                )
                 for key, value in batch["views"].items()
             },
         }
@@ -251,6 +261,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                     timelines = self._select_timelines(batch, count)
                 if self.hierarchy:
                     self._slots.update(full_target[:count], batch["length"][:count])
+                    if self.plot_single_channels:
+                        self._channel_pairs += single_channel_alignment(
+                            self.model, batch, count, contrastive_cfg, (self.val_seed + batch_idx) % (2**64)
+                        )
                 self._val_nights_seen += len(full_target)
             raw_sigma = teacher_sigma(full_target, batch["length"])
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)
@@ -283,19 +297,23 @@ class Sleep2worldPretraining(pl.LightningModule):
         lengths = views["visible_len"]
         if self.hierarchy:
             hidden, local, observation, waveforms = self.model.encode_hierarchical_views(batch, teacher)
-            # Only the two clean histories (V2 and V3) enter InfoNCE, its negative pools and BatchNorm.
+            # Alignment always uses the clean history timelines, even when it draws its own channels.
             lengths = lengths.masked_fill(views["view_type"] < 2, 0)
         else:
             hidden = self.model.encode_views(batch)
         prediction = self.model.predict_views(hidden, views)
         visible_mask = torch.arange(hidden.shape[1], device=hidden.device) < lengths[:, None]
         # The projection head uses BatchNorm. Only real tokens contribute to its statistics.
-        projected = self.model.proj_head(hidden[visible_mask])
+        features = self.model.encode_alignment_history(batch) if self.mixed_alignment else hidden[visible_mask]
+        projected = self.model.proj_head(features)
         z = projected.new_zeros((*visible_mask.shape, projected.shape[-1]))
         z[visible_mask] = projected
         generator = None
         if prefix != "train":
             generator = torch.Generator().manual_seed((self.val_seed + batch_idx) % (2**64))
+        if self.hierarchy and prefix == "val":
+            # Remove sampler padding from the negative pool as well as the anchors.
+            lengths = lengths.masked_fill(night >= count, 0)
         sample = sample_contrastive_pairs(
             views["visible_pos"],
             lengths,
@@ -307,12 +325,26 @@ class Sleep2worldPretraining(pl.LightningModule):
             guard_band_tokens=contrastive_cfg.guard_band_tokens,
             generator=generator,
         )
-        if pair_results is None:
+        if self.hierarchy and prefix == "val":
+            eligible = sample.negative_valid.any(1)
+            sample = ContrastiveSample(**{key: value[eligible] for key, value in vars(sample).items()})
+        if pair_results is None and not (self.mixed_alignment and prefix == "val"):
             contrastive_loss, contrastive_acc = token_info_nce(z, sample, contrastive_cfg.temperature)
         else:
             contrastive_loss, contrastive_acc, correct = token_info_nce(
                 z, sample, contrastive_cfg.temperature, return_correct=True
             )
+        if self.mixed_alignment and prefix == "val":
+            # The number of multi-channel sides identifies single/single, single/multi and multi/multi.
+            kind = (views["alignment_channel_mask"].sum(-1) > 1).sum(-1)
+            pair_kinds = kind[night[sample.anchor_view]]
+            self._alignment_counts[0] += pair_kinds[correct].bincount(minlength=3)
+            self._alignment_counts[1] += pair_kinds.bincount(minlength=3)
+            if pair_results is not None:
+                # The original heatmap remains a V2 vs V3 reference on exactly the same time pairs.
+                z[visible_mask] = self.model.proj_head(hidden[visible_mask])
+                _, _, correct = token_info_nce(z, sample, contrastive_cfg.temperature, return_correct=True)
+        if pair_results is not None:
             pair_results.update(
                 anchor_view=sample.anchor_view, positive_view=sample.positive_view, correct=correct, valid_nights=count
             )
@@ -378,6 +410,11 @@ class Sleep2worldPretraining(pl.LightningModule):
         if self.hierarchy:
             slots = self.hierarchy.num_slots
             self._slots = SlotDiagnostics(slots, self.model_config.backbone.hidden_size // slots, self.device)
+            if self.mixed_alignment:
+                self._alignment_counts = torch.zeros(2, 3, dtype=torch.long, device=self.device)
+            if self.plot_single_channels:
+                channels = len(self.model_config.channels)
+                self._channel_pairs = torch.zeros(2, channels, channels, dtype=torch.long, device=self.device)
             self._component_names = (
                 "val_local_loss",
                 "val_observation_loss",
@@ -412,6 +449,8 @@ class Sleep2worldPretraining(pl.LightningModule):
         loss, metrics = self.shared_step(batch, batch_idx, "val", pair_results=pair_results)
         with torch.no_grad():
             if self.hierarchy:
+                if self.mixed_alignment:
+                    metrics.pop("val_contrastive_acc")
                 if self.loss_config.waveform is not None:
                     # Pool masked samples per channel across all ranks before averaging channels.
                     metrics.pop("val_waveform_loss")
@@ -463,6 +502,22 @@ class Sleep2worldPretraining(pl.LightningModule):
             values = self._component_totals[:-1] / self._component_totals[-1]
             metrics.update(zip(self._component_names, values, strict=True))
             metrics.update(self._slots.metrics())
+            if self.mixed_alignment:
+                if is_torch_distributed_ready():
+                    torch.distributed.all_reduce(self._alignment_counts)
+                wins, counts = self._alignment_counts
+                metrics["val_contrastive_acc"] = wins.sum() / counts.sum()
+                for i, name in enumerate(("single_single", "single_multi", "multi_multi")):
+                    metrics[f"val_alignment_count/{name}"] = counts[i].float()
+                    if counts[i]:
+                        metrics[f"val_alignment_acc/{name}"] = wins[i] / counts[i]
+            if self.plot_single_channels:
+                if is_torch_distributed_ready():
+                    torch.distributed.all_reduce(self._channel_pairs)
+                wins, counts = self._channel_pairs
+                names = list(self.model.tokenizer_mapping)
+                for a, b in counts.nonzero().tolist():
+                    metrics[f"val_single_channel_acc/{names[a]}__{names[b]}"] = wins[a, b] / counts[a, b]
             if self.loss_config.waveform is not None:
                 metrics.update(self._waveforms.metrics(self.loss_config.waveform.difference_weight))
                 metrics["val_loss"] = sum(
@@ -478,7 +533,9 @@ class Sleep2worldPretraining(pl.LightningModule):
                 torch.distributed.gather_object(self._timelines, gathered, dst=0)
                 if rank == 0:
                     self._timelines = {k: v for group in gathered for k, v in group.items()}
-        if (self.probe is not None or self.plot_hierarchy or self.plot_waveforms) and self.global_rank == 0:
+        if self.global_rank == 0 and (
+            self.probe is not None or self.plot_hierarchy or self.plot_waveforms or self.plot_single_channels
+        ):
             for logger in self.loggers:
                 if isinstance(logger, WandbLogger):
                     self._log_probe_images(logger, metrics)
@@ -488,6 +545,14 @@ class Sleep2worldPretraining(pl.LightningModule):
         from sleep2world.visualization.events import render_event_curves, render_event_timeline
 
         epoch = self.current_epoch
+        if self.plot_single_channels and self._channel_pairs[1].any():
+            from sleep2world.visualization.pair_acc import render_single_channel_heatmap
+
+            logger.log_image(
+                key="val_single_channel_acc_matrix",
+                images=[render_single_channel_heatmap(self._channel_pairs, list(self.model.tokenizer_mapping))],
+                step=self.global_step,
+            )
         if self.plot_hierarchy:
             from sleep2world.visualization.hierarchy import render_hierarchy
 

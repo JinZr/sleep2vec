@@ -5,6 +5,7 @@
 # Fixed by contract:
 #   The EMA teacher sees all available signals. Each night must include every probe.input_channels signal.
 #   V3 uses data.views.fixed_channels. V2 needs at least one other signal. Labels are only used for monitoring.
+#   Mixed alignment needs at least four available channels per night for disjoint multi-channel pairs.
 # Example starting values:
 #   Each 30 s token contains 120 frames pooled into eight observations per channel.
 #   One 1024-dimensional slot represents each token. Future bands cover steps 1–4, 5–20 and 21–60.
@@ -84,6 +85,7 @@ data:
     context_tokens: [60, 240]
     fixed_channels: [breath, heartbeat]
     disjoint_history_channels: true
+    mixed_alignment_pairs: true
     future_tokens: [4, 20, 60]
     channel_groups:
       wearable: [ppg, actigraphy, spo2, heartbeat]
@@ -135,6 +137,7 @@ probe:
     val_targets_per_night: 32
 eval_visualizations:
   contrastive_heatmap: {enabled: true}
+  single_channel_heatmap: {enabled: true}
   probe_feature_planes: {enabled: true}
   probe_event_curves: {enabled: true}
   probe_event_timeline: {enabled: true}

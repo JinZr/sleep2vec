@@ -34,8 +34,10 @@ def test_hierarchy_joint_objectives_and_probe_channels(path, slot_width):
     assert cfg.probe.chunk_tokens == 1 and cfg.probe.events == ["arousal_coarse", "ah_event"]
     assert cfg.probe.forecast.lead_tokens == [1, 4, 20, 60]
     assert not cfg.data.views.disjoint_history_channels
+    assert not cfg.data.views.mixed_alignment_pairs
     assert all(
-        plot.enabled == (name != "waveform_reconstruction") for name, plot in vars(cfg.eval_visualizations).items()
+        plot.enabled == (name not in {"waveform_reconstruction", "single_channel_heatmap"})
+        for name, plot in vars(cfg.eval_visualizations).items()
     )
     assert _build_model_config(checkpoint_model_config(cfg.model)) == cfg.model
     assert cfg.loss.waveform is None
@@ -64,6 +66,7 @@ def test_single_slot_adds_waveform_and_changes_whole_night_masking():
         whole_night_hidden_ratio=[0.30, 0.50],
         hidden_block_tokens=[2, 10],
         disjoint_history_channels=True,
+        mixed_alignment_pairs=True,
     )
     assert cfg.loss.waveform.weight == 0.05
     assert cfg.loss.waveform.difference_weight == 0.25
@@ -84,6 +87,8 @@ def test_single_slot_adds_waveform_and_changes_whole_night_masking():
         ("data.views.future_tokens", [20, 4, 60], "future_tokens"),
         ("data.views.fixed_channels", ["absent"], "fixed_channels"),
         ("data.views.fixed_channels", None, "fixed_channels"),
+        ("data.views.mixed_alignment_pairs", "false", "mixed_alignment_pairs"),
+        ("data.views.mixed_alignment_pairs", 1, "mixed_alignment_pairs"),
         ("data.views.frames_per_token", 120, "frames_per_token"),
         ("data.views.num_crops", 3, "num_crops"),
         ("loss.future", None, "loss.future"),
@@ -128,6 +133,7 @@ def _assert_rejected(tmp_path, source, key, value, error):
         ("loss.waveform.difference_weight", -0.1),
         ("loss.waveform.difference_weight", None),
         ("eval_visualizations.waveform_reconstruction.enabled", "true"),
+        ("eval_visualizations.single_channel_heatmap.enabled", "false"),
     ],
 )
 def test_single_slot_requires_explicit_history_and_waveform_settings(tmp_path, key, value):
@@ -135,7 +141,7 @@ def test_single_slot_requires_explicit_history_and_waveform_settings(tmp_path, k
 
 
 def test_disjoint_histories_share_time_and_partition_actual_channels():
-    cfg = load_pretrain_config(SINGLE_SLOT).data.views
+    cfg = replace(load_pretrain_config(SINGLE_SLOT).data.views, mixed_alignment_pairs=False)
     names = ["breath", "eeg_original", "heartbeat", "spo2"]
     available = torch.tensor([[True, False, True, True], [True, True, True, True]])
     lengths = torch.tensor([300, 137])
@@ -163,6 +169,65 @@ def test_disjoint_histories_share_time_and_partition_actual_channels():
         generate(cfg)
 
 
+def test_mixed_alignment_requires_four_configured_and_available_channels(tmp_path):
+    raw = yaml.safe_load(SINGLE_SLOT.read_text())
+    raw["model"]["channels"] = raw["model"]["channels"][:3]
+    raw["data"]["views"]["channel_groups"] = {"all": [c["name"] for c in raw["model"]["channels"]]}
+    path = tmp_path / "three.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="mixed_alignment_pairs.*four model.channels"):
+        load_pretrain_config(path)
+    cfg = load_pretrain_config(SINGLE_SLOT).data.views
+    generator = ViewGenerator(cfg, ["heartbeat", "eeg_original", "breath", "spo2"])
+    available = torch.tensor([[True, True, True, True], [True, False, True, True]])
+    with pytest.raises(ValueError, match="mixed_alignment_pairs.*four available channels"):
+        generator.generate(torch.tensor([100, 150]), available, [torch.Generator(), torch.Generator()])
+
+
+def test_mixed_alignment_preserves_all_prediction_views_and_night_determinism():
+    cfg = load_pretrain_config(SINGLE_SLOT).data.views
+    names = ["heartbeat", "eeg_original", "breath", "spo2", "ppg"]
+    lengths = torch.tensor([210, 337])
+    available = torch.tensor([[True, True, True, True, True], [True, True, True, False, True]])
+    mixed = ViewGenerator(cfg, names)
+    original = ViewGenerator(replace(cfg, mixed_alignment_pairs=False), names)
+    for seed in range(10):
+        views = mixed.generate(lengths, available, [torch.Generator().manual_seed(seed + i) for i in range(2)])
+        before = original.generate(lengths, available, [torch.Generator().manual_seed(seed + i) for i in range(2)])
+        pair = views.pop("alignment_channel_mask")
+        assert views.keys() == before.keys()
+        for name, value in before.items():
+            assert torch.equal(views[name], value)
+        alone = mixed.generate(lengths[1:], available[1:], [torch.Generator().manual_seed(seed + 1)])
+        assert torch.equal(pair[1], alone["alignment_channel_mask"][0])
+
+
+def test_mixed_alignment_balances_pair_types_and_uses_only_disjoint_available_channels():
+    cfg = load_pretrain_config(SINGLE_SLOT).data.views
+    names = ["heartbeat", "breath", "spo2", "eeg_original", "ppg", "ecg_original", "emg_original"]
+    available = torch.tensor([[True, True, True, True, False, True, True]] * 1800)
+    generators = [torch.Generator().manual_seed(i) for i in range(len(available))]
+    views = ViewGenerator(cfg, names).generate(torch.full((len(available),), 3), available, generators)
+    pair = views["alignment_channel_mask"]
+    assert pair.dtype == torch.bool
+    left, right = pair.unbind(1)
+    assert not (left & right).any()
+    assert not ((left | right) & ~available).any()
+    a, b = left.sum(1), right.sum(1)
+    singles = (a == 1) & (b == 1)
+    one_many = (a == 1) & (b > 1)
+    many_many = (a > 1) & (b > 1)
+    assert (singles | one_many | many_many).all()
+    assert torch.equal((left | right)[~singles], available[~singles])
+    for kind in (singles, one_many, many_many):
+        assert abs(kind.float().mean() - 1 / 3) < 0.05
+    for size in (2, 3, 4):
+        assert abs((a[many_many] == size).float().mean() - 1 / 3) < 0.08
+    for side in (left, right):
+        frequencies = side[singles].float().mean(0)
+        assert (frequencies[available[0]] - 1 / 6).abs().max() < 0.06
+
+
 def test_hierarchical_encoder_config_is_shared_with_finetuning(tmp_path):
     model = yaml.safe_load(CONFIG.read_text())["model"]
     model["backbone"].pop("chunk_attention")
@@ -183,10 +248,18 @@ def test_hierarchy_is_opt_in_and_does_not_change_standalone_predictor_inputs(tmp
     raw["probe"] = {"label_name": "stage5", "input_channels": ["heartbeat"]}
     path.write_text(yaml.safe_dump(raw))
     assert load_pretrain_config(path).probe.input_channels == ["heartbeat"]
-    raw["eval_visualizations"] = {"hierarchy": {"enabled": True}}
-    path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match="eval_visualizations.hierarchy"):
-        load_pretrain_config(path)
+    for plot in ("hierarchy", "single_channel_heatmap"):
+        raw["eval_visualizations"] = {plot: {"enabled": True}}
+        path.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValueError, match=f"eval_visualizations.{plot}"):
+            load_pretrain_config(path)
+    _assert_rejected(
+        tmp_path,
+        CONFIG.with_name("sleep2world_large_pretrain.yaml"),
+        "data.views.mixed_alignment_pairs",
+        True,
+        "mixed_alignment_pairs",
+    )
     raw = yaml.safe_load(CONFIG.with_name("sleep2world_predictor_ar_k256.yaml").read_text())
     raw["probe"]["input_channels"] = ["heartbeat"]
     path.write_text(yaml.safe_dump(raw))
@@ -219,6 +292,7 @@ def test_history_views_share_a_strict_cutoff_and_clean_future_bands():
     available = torch.tensor([[True, True, b % 2 == 0] for b in range(len(lengths))])
     for seed in range(5):
         views = generator.generate(lengths, available, [torch.Generator().manual_seed(seed + b) for b in range(5)])
+        assert "alignment_channel_mask" not in views
         assert views["view_type"].tolist() == [0, 1, 2, 3] * 5
         assert views["night"].tolist() == [b for b in range(5) for _ in range(4)]
         assert (views["visible_len"] > 0).all()

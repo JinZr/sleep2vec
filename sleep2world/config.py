@@ -282,10 +282,12 @@ class HierarchicalViewsConfig:
     fixed_channels: list[str]
     frames_per_token: int
     disjoint_history_channels: bool = False
+    mixed_alignment_pairs: bool = False
 
     def __post_init__(self):
-        if type(self.disjoint_history_channels) is not bool:
-            raise ValueError("data.views.disjoint_history_channels must be a boolean.")
+        for name in ("disjoint_history_channels", "mixed_alignment_pairs"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"data.views.{name} must be a boolean.")
         path = "data.views.whole_night_hidden_ratio"
         bounds = self.whole_night_hidden_ratio
         if not isinstance(bounds, list) or len(bounds) != 2:
@@ -450,6 +452,7 @@ class EvalVisualizationPlotConfig:
 @dataclass
 class EvalVisualizationsConfig:
     contrastive_heatmap: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
+    single_channel_heatmap: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     probe_feature_planes: EvalVisualizationPlotConfig = field(default_factory=lambda: EvalVisualizationPlotConfig(True))
     probe_event_curves: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     probe_event_timeline: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
@@ -540,6 +543,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
             frames_per_token=hierarchy.frames_per_token,
         )
         check_channels(views.fixed_channels, "data.views.fixed_channels")
+        if views.mixed_alignment_pairs and len(names) < 4:
+            raise ValueError("data.views.mixed_alignment_pairs requires at least four model.channels.")
         if views.disjoint_history_channels and set(views.fixed_channels) == names:
             raise ValueError(
                 "data.views.disjoint_history_channels requires channels outside data.views.fixed_channels."
@@ -592,6 +597,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     data_config = PretrainDataConfig(max_tokens=data["max_tokens"], views=views)
     if visualizations.hierarchy.enabled and hierarchy is None:
         raise ValueError("eval_visualizations.hierarchy.enabled requires model.backbone.hierarchy.")
+    if visualizations.single_channel_heatmap.enabled and hierarchy is None:
+        raise ValueError("eval_visualizations.single_channel_heatmap.enabled requires model.backbone.hierarchy.")
     if visualizations.waveform_reconstruction.enabled and "waveform" not in raw_loss:
         raise ValueError("eval_visualizations.waveform_reconstruction.enabled requires loss.waveform.")
     if probe is not None and "chunk_tokens" in root["probe"]:

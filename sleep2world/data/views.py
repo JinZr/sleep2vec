@@ -8,6 +8,19 @@ def _randint(low, high, generator):
     return torch.randint(low, high + 1, (), generator=generator).item()
 
 
+def _alignment_pair(present, num_channels, generator):
+    # Equal chances for one-to-one, one-to-many and many-to-many.
+    kind = _randint(0, 2, generator)
+    order = present[torch.randperm(len(present), generator=generator)]
+    if kind == 0:
+        order = order[:2]
+    split = _randint(2, len(order) - 2, generator) if kind == 2 else 1
+    masks = torch.zeros(2, num_channels, dtype=torch.bool)
+    masks[0, order[:split]] = True
+    masks[1, order[split:]] = True
+    return masks
+
+
 def draw_hidden_mask(length, ratio_bounds, block_tokens, generator, *, min_hidden):
     low, high = ratio_bounds
     ratio = low + (high - low) * torch.rand((), generator=generator).item()
@@ -65,6 +78,10 @@ class ViewGenerator:
         crop_ends = []
         hierarchical = isinstance(cfg, HierarchicalViewsConfig)
         if hierarchical:
+            if cfg.mixed_alignment_pairs and (available_channel_mask.sum(1) < 4).any():
+                raise ValueError(
+                    "data.views.mixed_alignment_pairs requires at least four available channels per night."
+                )
             if not available_channel_mask[:, self.fixed_mask].all():
                 raise ValueError(
                     f"Every hierarchical night must contain all data.views.fixed_channels: {cfg.fixed_channels}."
@@ -75,6 +92,7 @@ class ViewGenerator:
                     f"data.views.fixed_channels in every night: {cfg.fixed_channels}."
                 )
             local_masks = []
+            alignment_masks = []
         views_per_night = 4 if hierarchical else 1 + cfg.num_crops
 
         for n, available, generator in zip(length.tolist(), available_channel_mask, generators, strict=True):
@@ -105,6 +123,9 @@ class ViewGenerator:
                 cutoff = history[-1] + 1
                 crop_ends.extend((n, cutoff, cutoff, cutoff))
                 local_masks.append(local_mask)
+                if cfg.mixed_alignment_pairs:
+                    # Draw last so switching on alignment leaves all prediction views unchanged.
+                    alignment_masks.append(_alignment_pair(present, len(available), generator))
                 continue
             for view in range(views_per_night):
                 start, end = 0, n
@@ -149,4 +170,6 @@ class ViewGenerator:
         if hierarchical:
             views["local_mask"] = torch.stack(local_masks)
             views["view_type"] = view_type
+            if cfg.mixed_alignment_pairs:
+                views["alignment_channel_mask"] = torch.stack(alignment_masks)
         return views

@@ -4,9 +4,64 @@ import torch
 import torch.nn.functional as F
 
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
-from sleep2world.losses import waveform_difference_error
+from sleep2world.losses import sample_contrastive_pairs, token_info_nce, waveform_difference_error
 
 OBJECTIVES = ("local", "observation", "alignment", "state", "future")
+
+
+@torch.no_grad()
+def single_channel_alignment(model, batch, valid_nights, cfg, seed):
+    available = batch["available_channel_mask"][:valid_nights]
+    channels = available.size(1)
+    totals = torch.zeros(2, channels, channels, dtype=torch.long, device=available.device)
+    if not valid_nights:
+        return totals
+
+    # Reuse V2's clean history, not its channel mask. Keep the original packed batch offsets.
+    views = batch["views"]
+    history = views["view_type"] == 2
+    lengths = views["visible_len"][history][:valid_nights]
+    positions = views["visible_pos"][history][:valid_nights, : int(lengths.max())]
+    night, channel = available.nonzero(as_tuple=True)
+    single = dict(
+        night=night,
+        is_crop=torch.ones_like(night, dtype=torch.bool),
+        visible_pos=positions[night],
+        visible_len=lengths[night],
+        channel_mask=F.one_hot(channel, channels).bool(),
+    )
+    hidden = model.encode_views({**batch, "views": single})
+    row, slot = (torch.arange(positions.size(1), device=night.device) < lengths[night, None]).nonzero(as_tuple=True)
+    projected = model.proj_head(hidden[row, slot])
+    z = projected.new_zeros(valid_nights, channels, positions.size(1), projected.size(-1))
+    z[night[row], channel[row], slot] = projected
+
+    for a, b in combinations(range(channels), 2):
+        common = torch.where(available[:, a] & available[:, b])[0]
+        if not len(common):
+            continue
+        paired = common.repeat_interleave(2)
+        sample = sample_contrastive_pairs(
+            positions[paired],
+            lengths[paired],
+            paired,
+            torch.ones_like(paired, dtype=torch.bool),
+            anchors_per_night=cfg.anchors_per_night,
+            within_night_negatives=cfg.within_night_negatives,
+            cross_night_negatives=cfg.cross_night_negatives,
+            guard_band_tokens=cfg.guard_band_tokens,
+            generator=torch.Generator().manual_seed(seed),
+        )
+        # Both views have identical times. Keep each negative's night and slot but always query the target channel.
+        sample.negative_view = 2 * (sample.negative_view // 2) + sample.positive_view[:, None] % 2
+        pair = z[common[:, None], [a, b]].flatten(0, 1)
+        _, _, correct = token_info_nce(pair, sample, cfg.temperature, return_correct=True)
+        eligible = sample.negative_valid.any(1)
+        for side, (source, target) in enumerate(((a, b), (b, a))):
+            selected = eligible & (sample.anchor_view % 2 == side)
+            totals[0, source, target] = (correct & selected).sum()
+            totals[1, source, target] = selected.sum()
+    return totals
 
 
 class SlotDiagnostics:
