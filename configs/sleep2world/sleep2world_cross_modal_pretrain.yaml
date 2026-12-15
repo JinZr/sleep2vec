@@ -3,7 +3,7 @@
 # Run with:
 #   Use sleep2world.pretrain with a fresh version name and a whole-night preset or index.
 # Fixed by contract:
-#   Each night needs at least two available channels. Probes score breath and heartbeat independently.
+#   Each probe night must contain breath, heartbeat and eeg_original. Each is encoded independently.
 # Example starting values:
 #   At 120 frames per token, each 20-frame pooling stride is five seconds. The teacher uses full attention.
 # Resulting checkpoint:
@@ -94,7 +94,7 @@ model_averaging:
     use_for_eval: false
 probe:
   label_name: stage5
-  input_channels: [breath, heartbeat]
+  input_channels: [breath, heartbeat, eeg_original]
   chunk_tokens: 1
   events: [arousal_coarse, ah_event]
   forecast:

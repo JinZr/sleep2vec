@@ -2166,7 +2166,7 @@ def cross_modal(bundle):
     path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_cross_modal_pretrain.yaml"
     cfg = load_pretrain_config(path)
     cfg.model = replace(bundle.model, cross_modal=True)
-    cfg.model.channels.append(replace(cfg.model.channels[0], name="eeg"))
+    cfg.model.channels.append(replace(cfg.model.channels[0], name="eeg_original"))
     cfg.data.views = replace(
         cfg.data.views,
         num_crops=2,
@@ -2184,7 +2184,7 @@ def cross_modal(bundle):
 
 def test_cross_modal_pairs_share_times_and_exclude_same_channel_positives(cross_modal):
     cfg = replace(cross_modal, probe=None)
-    samples = _samples(cfg, available=[["heartbeat", "breath", "eeg"], ["breath", "eeg"]])
+    samples = _samples(cfg, available=[["heartbeat", "breath", "eeg_original"], ["breath", "eeg_original"]])
     batch = _batch(cfg, samples)
     views = batch["views"]
     reversed_views = _batch(cfg, samples[::-1])["views"]
@@ -2211,7 +2211,7 @@ def test_cross_modal_pairs_share_times_and_exclude_same_channel_positives(cross_
 
 def test_cross_modal_loss_matches_separate_channel_forwards_and_target_scales(cross_modal):
     cfg = replace(cross_modal, probe=None)
-    samples = _samples(cfg, available=[["heartbeat", "breath", "eeg"], ["breath", "eeg"]])
+    samples = _samples(cfg, available=[["heartbeat", "breath", "eeg_original"], ["breath", "eeg_original"]])
     batch = _batch(cfg, samples)
     views = batch["views"]
     module = Sleep2worldPretraining(SimpleNamespace(), cfg).eval()
@@ -2328,7 +2328,7 @@ def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_mo
     model.on_validation_epoch_end()
     assert not any(k.startswith("val_probe_") for k in logged)
     keys = {call.kwargs["key"] for call in logger.log_image.call_args_list}
-    for name in ("breath", "heartbeat"):
+    for name in cross_modal.probe.input_channels:
         selected = [{**s, "tokens": {name: s["tokens"][name]}} for s in samples]
         single = collate_nights(selected, list(model.model.tokenizer_mapping))
         for stage, events in model.channel_probes[name]:
@@ -2383,15 +2383,17 @@ def test_clinical_targets_include_transient_stage_changes_and_censor_incomplete_
 
 
 @pytest.mark.parametrize("attention", ["full", "causal"])
+@pytest.mark.parametrize("source_name", ["breath", "heartbeat", "eeg_original"])
 @torch.no_grad()
-def test_clinical_forecast_uses_only_history_and_predicts_all_ten_tokens(cross_modal, attention):
+def test_clinical_forecast_uses_only_history_and_predicts_all_ten_tokens(cross_modal, attention, source_name):
     cross_modal.probe.forecast = ForecastProbeConfig(10, [10], attention, 1, 1)
     probe = ClinicalForecastProbe(cross_modal.probe, 0)
     teacher = Sleep2worldPretrainModel(cross_modal.model).eval()
     samples = _samples(cross_modal, lengths=(21, 21))
     night = torch.arange(2)
     target = torch.full_like(night, 20)
-    source = torch.ones(2, 1, dtype=torch.long)
+    names = list(teacher.tokenizer_mapping)
+    source = torch.full((2, 1), names.index(source_name), dtype=torch.long)
     inputs = teacher.night_inputs(_batch(cross_modal, samples), single_channels=source)[0]
     actual = probe._features(teacher, inputs, night, target)
     visible = torch.arange(1, 11).expand(2, -1)
@@ -2399,15 +2401,16 @@ def test_clinical_forecast_uses_only_history_and_predicts_all_ten_tokens(cross_m
         inputs[:, 1:11], visible, torch.ones_like(visible, dtype=torch.bool), 1 if attention == "causal" else None
     )
     assert torch.equal(actual[None], hidden[:, -1])
-    for index, dest in enumerate(["heartbeat", "breath"]):
+    for index, dest in enumerate(names):
         lengths = torch.full_like(night, 10)
         block = teacher.predictor(
             hidden, visible, lengths, visible + 10, lengths, target_channel=torch.full_like(night, index)
         )
         assert torch.equal(actual[dest], block.mean(1))
     for sample in samples:
-        sample["tokens"]["breath"][11:].normal_()
-        sample["tokens"]["heartbeat"].normal_()
+        for name, tokens in sample["tokens"].items():
+            start = 11 if name == source_name else 0
+            tokens[start:].normal_()
     perturbed = teacher.night_inputs(_batch(cross_modal, samples), single_channels=source)[0]
     after = probe._features(teacher, perturbed, night, target)
     for key in actual:
@@ -2445,8 +2448,8 @@ def test_clinical_forecast_scores_and_images_use_frozen_training_heads(cross_mod
     model.on_validation_epoch_end()
     assert not probe.stats
     assert all(torch.equal(weights[k], v) for k, v in probe.weights.items())
-    for src in ("breath", "heartbeat"):
-        for method in ("copy", "to_breath", "to_heartbeat"):
+    for src in cross_modal.probe.input_channels:
+        for method in ("copy", "to_breath", "to_heartbeat", "to_eeg_original"):
             duration = f"val_forecast_respiratory_duration_5min_{src}_"
             assert logged[duration + "windows"] == 30
             assert logged[duration + method + "_mae_seconds"] == pytest.approx(4)
@@ -2492,7 +2495,7 @@ def test_cross_modal_cnn_reuses_student_views_for_both_predictions_under_autocas
     batch = _batch(cfg, _samples(cfg, available=[{"breath", "heartbeat"}] * 2))
     enc = Mock(wraps=model.model.encode_views)
     monkeypatch.setattr(model.model, "encode_views", enc)
-    unused = model.model.tokenizer_mapping["eeg"]
+    unused = model.model.tokenizer_mapping["eeg_original"]
     monkeypatch.setattr(unused, "forward", Mock(side_effect=AssertionError))
     with torch.autocast("cpu", dtype=torch.bfloat16):
         loss, _ = model.shared_step(batch, 0, "train")

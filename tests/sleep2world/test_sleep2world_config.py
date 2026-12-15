@@ -906,7 +906,7 @@ def test_cross_modal_recipe_keeps_temporal_sampling_and_requires_unambiguous_cha
     assert cfg.model.channels == baseline.model.channels
     assert cfg.model.predictor == baseline.model.predictor
     assert cfg.loss == baseline.loss
-    assert cfg.probe.input_channels == ["breath", "heartbeat"]
+    assert cfg.probe.input_channels == ["breath", "heartbeat", "eeg_original"]
     assert vars(cfg.probe.forecast) == {**FORECAST_PROBE, "lead_tokens": [10]}
     assert cfg.eval_visualizations.probe_forecast.enabled
     assert vars(cfg.data.views) == {
