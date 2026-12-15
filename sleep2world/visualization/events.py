@@ -78,7 +78,7 @@ def render_event_timeline(epoch, index, stage_names, stages, traces):
             theme.style_axes(ax, show_grid=False)
             ax.grid(axis="x", color=theme._GRID_COLOR, linewidth=0.9)
             ax.tick_params(labelsize=9, pad=4)
-        length = len(next(iter(traces.values()))[0])
+        duration = next(iter(traces.values()))[0].size
         if stages is not None:
             edges = np.arange(len(stages) + 1) / 120
             order = [0, len(stage_names) - 1, *range(1, len(stage_names) - 1)]
@@ -87,9 +87,9 @@ def render_event_timeline(epoch, index, stage_names, stages, traces):
             axes[0].set_yticks(range(len(order)), [stage_names[i] for i in order])
             axes[0].set_ylim(len(order) - 0.65, -0.35)
             axes[0].set_ylabel("Stage", fontsize=10)
-        axes[-1].set_xlim(0, length / 120)
+        axes[-1].set_xlim(0, duration / 3600)
         axes[-1].set_xlabel("Hours from recording start", fontsize=11)
-        seconds = np.arange(length * 30 + 1) / 3600
+        seconds = np.arange(duration + 1) / 3600
         row = int(stages is not None)
         for name, (truth, series) in traces.items():
             ax = axes[row]
@@ -98,7 +98,7 @@ def render_event_timeline(epoch, index, stage_names, stages, traces):
             ax.set_ylim(0, 1)
             ax.spines["left"].set_visible(False)
             ax.tick_params(length=0)
-            valid = (truth >= 0).all(axis=1).repeat(30)
+            valid = (truth >= 0).all(axis=1).repeat(truth.shape[1])
             ax.stairs(~valid, seconds, fill=True, color=theme._GRID_COLOR)
             ax.stairs((truth.ravel() == 1) & valid, seconds, fill=True, color="#D85957", lw=0.5, edgecolor="#D85957")
             if not valid.any():

@@ -29,6 +29,25 @@ One predictor adds the requested target channel’s embedding to each mask token
 
 With `model.cross_modal`, an enabled probe requires `probe.input_channels`. Each listed channel must be present in every probe night. The example fits independent offline and causal probes for `breath`, `heartbeat` and `eeg_original`. Its [five-minute forecast probes](#cross-modal-five-minute-probes) score all nine ordered routes, including three same-channel forecasts. Each source has its own Copy baseline. For downstream initialization use the encoder alone. The downstream forecast/infill predictors lack a target-channel input, and single-channel training leaves the channel attention keys untrained, so a fused downstream readout needs its own validation.
 
+### Ten-second cross-modal training
+
+The [10-second recipe](../configs/sleep2world/sleep2world_cross_modal_10s_pretrain.yaml) sets `model.backbone.token_seconds: 10`. Omitting this field keeps the 30-second model. The NPZ, preset, channel `input_dim` and `data.max_tokens` stay in 30-second units. Collation splits each signal row into three consecutive tokens. Each token goes through the CNN independently, with 40 frames and two ordered five-second observations. RoFormer advances by ten seconds. Its position capacity must cover three times `data.max_tokens`.
+
+Training samples a random interval of `data.train_window_tokens` (1,080 tokens or three hours), aligned to a 30-second boundary, keeping shorter nights intact. Validation keeps the full capped night. The teacher uses full attention over the supplied interval. All view lengths, guard bands and attention chunks count model tokens. The four loss blocks below and the training window are required for this recipe.
+
+| Term | Example weight | Supervision |
+| --- | ---: | --- |
+| `masked` | 0.25 | Hide 15–20% of the reference view in separated 10–60 second blocks. Regress the hidden teacher vectors with mean squared error. |
+| `future` | 1.0 | Use three clean histories of 30–120 minutes. Each samples one complete future of 3, 6, 12 or 30 tokens. Average smooth L1 over the entire block, then average the represented horizons equally. |
+| `contrastive` | 0.25 | Match opposite channels at shared visible times. The within-night guard band covers five minutes. |
+| `waveform` | 0.05 | In a separate CNN pass, hide 1–3 seconds inside each visible reference token and reconstruct only that channel. Use smooth L1 on amplitude and on first differences, including the gap boundaries. Average channels equally. |
+
+Both latent terms average same-channel and cross-channel predictions equally. Both divide residuals by the target teacher's per-channel, per-dimension temporal standard deviation over the supplied interval, floored at `loss.future.sigma_floor`. Monitor `teacher_sigma_mean` and `teacher_sigma_floor_frac`. At step 1 and every 250 steps, rank zero measures the four weighted losses' gradient norms on shared tokenizer parameters using two fixed training nights in eval mode.
+
+Only visible samples set the local waveform mean and scale. The waveform head uses the corrupted token alone. The clean forecast history never sees this corruption. Enable `eval_visualizations.waveform_reconstruction.enabled` for W&B views of full tokens, gap close-ups and validation metrics per channel.
+
+The stage probe and matching encoder-only finetuning average consecutive triples before reading 30-second labels. The event probes read ten one-second labels per token. Five-minute prediction probes use 180 history tokens and 30 forecast tokens, with cutoffs on 30-second boundaries. The standalone codebook and predictor workflows still require 30-second checkpoints.
+
 ## Backbone change
 
 The RoFormer accepts optional absolute `position_ids` of shape `[batch, length]`. Each row can retain different time steps while preserving their original rotary positions. Omitting the IDs uses the original consecutive positions.

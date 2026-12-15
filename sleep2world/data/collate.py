@@ -3,8 +3,41 @@ import zlib
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from sleep2world.config import TenSecondViewsConfig
 
-def collate_nights(samples, channel_names, view_generator=None, *, deterministic: bool = False) -> dict:
+
+def split_ten_second_tokens(batch):
+    # The packed rows are whole 30-second epochs, even for channels missing from some nights.
+    return {
+        **batch,
+        "length": batch["length"] * 3,
+        "tokens": {name: signal.reshape(len(signal) * 3, -1) for name, signal in batch["tokens"].items()},
+    }
+
+
+def _training_window(sample, length):
+    if sample["length"] <= length:
+        return sample
+    start = torch.randint(sample["length"] - length + 1, ()).item()
+    window = slice(start, start + length)
+    result = {
+        "id": sample["id"],
+        "length": length,
+        "tokens": {name: signal[window] for name, signal in sample["tokens"].items()},
+    }
+    if "probe_labels" in sample:
+        result["probe_labels"] = sample["probe_labels"][window]
+    if "probe_events" in sample:
+        result["probe_events"] = {name: events[window] for name, events in sample["probe_events"].items()}
+    return result
+
+
+def collate_nights(
+    samples, channel_names, view_generator=None, *, deterministic: bool = False, train_window_tokens=None
+) -> dict:
+    ten_seconds = view_generator is not None and isinstance(view_generator.cfg, TenSecondViewsConfig)
+    if ten_seconds and not deterministic and train_window_tokens is not None:
+        samples = [_training_window(s, train_window_tokens // 3) for s in samples]
     ids = [sample["id"] for sample in samples]
     length = torch.tensor([sample["length"] for sample in samples], dtype=torch.long)
     tokens = {}
@@ -30,6 +63,12 @@ def collate_nights(samples, channel_names, view_generator=None, *, deterministic
             name: pad_sequence([s["probe_events"][name] for s in samples], batch_first=True, padding_value=-1)
             for name in samples[0]["probe_events"]
         }
+    if ten_seconds:
+        batch = split_ten_second_tokens(batch)
+        if "probe_events" in batch:
+            batch["probe_events"] = {
+                name: events.reshape(len(samples), -1, 10) for name, events in batch["probe_events"].items()
+            }
     if view_generator is None and "labels" in samples[0]:
         labels = [sample["labels"] for sample in samples]
         batch["labels"] = (
@@ -51,5 +90,5 @@ def collate_nights(samples, channel_names, view_generator=None, *, deterministic
             else:
                 seed = torch.empty((), dtype=torch.long).random_().item()
             generators.append(torch.Generator().manual_seed(seed))
-        batch["views"] = view_generator.generate(length, available, generators)
+        batch["views"] = view_generator.generate(batch["length"], available, generators)
     return batch

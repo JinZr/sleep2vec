@@ -1,11 +1,16 @@
 from dataclasses import replace
+from pathlib import Path
+import pickle
 import zlib
 
+import numpy as np
 import pytest
 import torch
 
-from sleep2world.config import ViewsConfig
+from sleep2world.config import ViewsConfig, load_pretrain_config
 from sleep2world.data.collate import collate_nights
+from sleep2world.data.loaders import build_pretrain_dataloaders
+from sleep2world.data.night_dataset import SampleIndex
 from sleep2world.data.views import ViewGenerator
 
 CHANNELS = ["ppg", "ecg", "breath"]
@@ -157,3 +162,112 @@ def test_validation_views_follow_night_across_batches(views_cfg):
         ):
             n = solo[count][i]
             assert torch.equal(solo[key][i, :n], mixed[key][v + i, :n])
+
+
+@pytest.fixture
+def ten_second_cfg():
+    path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_cross_modal_10s_pretrain.yaml"
+    return load_pretrain_config(path).data.views
+
+
+def test_ten_second_windows_align_signals_stages_and_events(tmp_path, ten_second_cfg):
+    records = []
+    for name, length in [("long", 17), ("short", 2)]:
+        path = tmp_path / f"{name}.npz"
+        channels = CHANNELS if name == "long" else CHANNELS[1:]
+        signals = {ch: np.arange(length * 30 * (i + 1)) for i, ch in enumerate(CHANNELS) if ch in channels}
+        np.savez(path, **signals, stage5=np.arange(length) % 5, ah_event=(np.arange(length * 30) % 13 == 0))
+        for split in ["train", "val"]:
+            records.append(SampleIndex(name, str(path), 0, length, {"available_channels": channels}, {"split": split}))
+    preset = tmp_path / "nights.pkl"
+    preset.write_bytes(pickle.dumps(records))
+    train, val = build_pretrain_dataloaders(
+        channel_names=CHANNELS,
+        channel_input_dims={"ppg": 30, "ecg": 60, "breath": 90},
+        channel_aliases={},
+        max_tokens=17,
+        views_cfg=ten_second_cfg,
+        train_window_tokens=15,
+        index=None,
+        preset_path=preset,
+        probe_label_name="stage5",
+        probe_events=("ah_event",),
+        batch_size=2,
+        num_workers=0,
+        val_num_workers=0,
+    )
+    starts = set()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(12345)
+        for loader in [train] * 5 + [val]:
+            batch = next(iter(loader))
+            long, short = batch["id"].index("long"), batch["id"].index("short")
+            width = 5 if loader is train else 17
+            assert batch["length"][[long, short]].tolist() == [width * 3, 6]
+            start = int(batch["tokens"]["ppg"][0, 0])
+            assert start % 30 == 0 and start + width * 30 <= 17 * 30
+            if loader is train:
+                starts.add(start)
+            else:
+                assert start == 0
+            seconds = torch.arange(start, start + width * 30)
+            assert torch.equal(batch["tokens"]["ppg"], seconds.view(-1, 10))
+            for channel, rate in [("ecg", 2), ("breath", 3)]:
+                parts = [torch.arange(60 * rate), torch.arange(start * rate, (start + width * 30) * rate)]
+                assert torch.equal(
+                    batch["tokens"][channel], torch.cat(parts if short == 0 else parts[::-1]).view(-1, rate * 10)
+                )
+            assert torch.equal(batch["probe_labels"][long], seconds[::30] // 30 % 5)
+            assert torch.equal(batch["probe_events"]["ah_event"][long], (seconds % 13 == 0).view(-1, 10))
+            assert (batch["probe_labels"][short, 2:] == -1).all()
+            assert (batch["probe_events"]["ah_event"][short, 6:] == -1).all()
+    assert len(starts) > 1
+
+
+def test_ten_second_masks_and_full_future_blocks(ten_second_cfg):
+    generator = ViewGenerator(ten_second_cfg, CHANNELS)
+    lengths = torch.tensor([3, 6, 33, 1080])
+    available = torch.ones(len(lengths), len(CHANNELS), dtype=torch.bool)
+    seen = set()
+    for seed in range(12):
+        views = generator.generate(lengths, available, [torch.Generator().manual_seed(seed + b) for b in range(4)])
+        for b, n in enumerate(lengths.tolist()):
+            gaps = views["waveform_mask"][b, :n]
+            assert not views["waveform_mask"][b, n:].any()
+            assert ((gaps.sum(1) >= 1) & (gaps.sum(1) <= 3)).all()
+            assert (torch.diff(gaps.int(), dim=1, prepend=torch.zeros(n, 1, dtype=torch.int)) == 1).sum(1).eq(1).all()
+            rows = torch.where(views["night"] == b)[0]
+            row = rows[0]
+            hidden = views["target_pos"][row, : views["target_len"][row]]
+            if n >= 6:
+                assert 0.15 <= len(hidden) / n <= 0.20
+            else:
+                assert len(hidden) == 1
+            assert not (hidden[6:] - hidden[:-6] == 6).any()
+            for row in rows[2::2]:
+                start, end = views["crop_start"][row], views["crop_end"][row]
+                assert torch.equal(views["visible_pos"][row, : views["visible_len"][row]], torch.arange(start, end))
+                k = int(views["target_len"][row])
+                if n == 3:
+                    assert k == 0
+                    continue
+                seen.add(k)
+                assert k in ten_second_cfg.future_tokens and 0 <= start < end <= n - k
+                assert views["target_horizon"][row, :k].tolist() == [k] * k
+                assert torch.equal(views["target_pos"][row, :k], torch.arange(end, end + k))
+    assert seen == set(ten_second_cfg.future_tokens)
+
+
+def test_ten_second_waveform_masks_follow_night_without_changing_temporal_views(ten_second_cfg):
+    night, other = [
+        {"id": i, "length": n, "tokens": {ch: torch.ones(n, 6) for ch in CHANNELS}} for i, n in enumerate([13, 25])
+    ]
+    generator = ViewGenerator(ten_second_cfg, CHANNELS)
+    solo = collate_nights([night], CHANNELS, generator, deterministic=True)["views"]
+    mixed = collate_nights([other, night], CHANNELS, generator, deterministic=True)["views"]
+    assert torch.equal(solo["waveform_mask"][0], mixed["waveform_mask"][1, :39])
+    shorter = ViewGenerator(replace(ten_second_cfg, waveform_mask_seconds=[1, 1]), CHANNELS)
+    changed = collate_nights([night], CHANNELS, shorter, deterministic=True)["views"]
+    assert (changed["waveform_mask"].sum(-1) == 1).all()
+    assert not torch.equal(solo["waveform_mask"], changed["waveform_mask"])
+    assert all(torch.equal(value, changed[key]) for key, value in solo.items() if key != "waveform_mask")

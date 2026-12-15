@@ -207,7 +207,7 @@ class SundialTokenizer2(BaseTokenizer):
 
 
 class MultiscaleFrames(nn.Module):
-    """Convolve within one 30-second token, preserving a common frame clock across sample rates."""
+    """Convolve within one token, preserving a common frame clock across sample rates."""
 
     def __init__(self, input_dim, frames_per_token, dim, observation_tokens):
         super().__init__()
@@ -261,7 +261,7 @@ class MultiscalePoolTokenizer(BaseTokenizer):
         return self.norm(self.projection(pooled.flatten(1)))
 
     def forward(self, x):
-        # Bound frame activations across the packed nights. Each row is an independent 30-second token.
+        # Bound frame activations across the packed nights. Each row is an independent token.
         parts = []
         for raw in x.flatten(0, 1).split(self._tokens_per_block):
             if torch.is_grad_enabled():

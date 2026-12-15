@@ -1,7 +1,9 @@
+import math
+
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from sleep2world.config import HierarchicalViewsConfig, MaskedViewsConfig, ViewsConfig
+from sleep2world.config import HierarchicalViewsConfig, MaskedViewsConfig, TenSecondViewsConfig, ViewsConfig
 
 
 def _randint(low, high, generator):
@@ -33,6 +35,32 @@ def draw_hidden_mask(length, ratio_bounds, block_tokens, generator, *, min_hidde
         start = _randint(0, length - width, generator)
         hidden[start : start + width] = True
         count = hidden.sum().item()
+    return hidden
+
+
+def _short_hidden_mask(length, cfg, generator):
+    lo, hi = cfg.whole_night_hidden_ratio
+    upper = min(length - 1, max(1, math.floor(hi * length)))
+    lower = min(upper, max(1, math.ceil(lo * length)))
+    remaining = _randint(lower, upper, generator)
+    visible = length - remaining
+    blocks = []
+    shortest, longest = cfg.hidden_block_tokens
+    while remaining:
+        # Leave enough insertion points for all remaining blocks, even at high mask ratios.
+        minimum = max(shortest, remaining - (visible - len(blocks)) * longest)
+        width = min(remaining, _randint(minimum, longest, generator))
+        blocks.append(width)
+        remaining -= width
+
+    # Insert at distinct boundaries in the visible sequence so adjacent gaps cannot merge.
+    boundaries = torch.randperm(visible + 1, generator=generator)[: len(blocks)]
+    hidden = torch.zeros(length, dtype=torch.bool)
+    offset = 0
+    for boundary, width in zip(boundaries.sort().values.tolist(), blocks, strict=True):
+        start = boundary + offset
+        hidden[start : start + width] = True
+        offset += width
     return hidden
 
 
@@ -79,6 +107,8 @@ class ViewGenerator:
         crop_starts = []
         crop_ends = []
         hierarchical = isinstance(cfg, HierarchicalViewsConfig)
+        ten_seconds = isinstance(cfg, TenSecondViewsConfig)
+        waveform_masks = []
         paired = self.channel_groups is None
         if paired and (available_channel_mask.sum(1) < 2).any():
             raise ValueError("model.cross_modal requires at least two available channels per night.")
@@ -136,16 +166,22 @@ class ViewGenerator:
                     # Draw last so switching on alignment leaves all prediction views unchanged.
                     alignment_masks.append(_alignment_pair(present, len(available), generator))
                 continue
+            if ten_seconds:
+                # Reserve the complete future first. A very short night may only support infill.
+                horizons = [k for k in cfg.future_tokens if k < n]
             for view in range(views_per_night):
                 start, end = 0, n
                 horizon = 0
                 ratio_bounds = cfg.whole_night_hidden_ratio
                 if view > 0:
-                    width = min(_randint(*cfg.crop_tokens, generator), n)
+                    if ten_seconds and horizons:
+                        horizon = horizons[_randint(0, len(horizons) - 1, generator)]
+                    width = min(_randint(*cfg.crop_tokens, generator), n - horizon)
                     if torch.rand((), generator=generator).item() >= cfg.crop_start_at_zero_ratio:
-                        start = _randint(0, n - width, generator)
+                        start = _randint(0, n - horizon - width, generator)
                     end = start + width
-                    horizon = cfg.future_tokens[_randint(0, len(cfg.future_tokens) - 1, generator)]
+                    if not ten_seconds:
+                        horizon = cfg.future_tokens[_randint(0, len(cfg.future_tokens) - 1, generator)]
                     ratio_bounds = cfg.crop_hidden_ratio
 
                 if not paired:
@@ -155,7 +191,12 @@ class ViewGenerator:
                     else:
                         channels = groups[_randint(0, len(groups) - 1, generator)]
                     channel_masks.append(channels)
-                hidden = draw_hidden_mask(end - start, ratio_bounds, cfg.hidden_block_tokens, generator, min_hidden=0)
+                if ten_seconds and view == 0:
+                    hidden = _short_hidden_mask(n, cfg, generator)
+                else:
+                    hidden = draw_hidden_mask(
+                        end - start, ratio_bounds, cfg.hidden_block_tokens, generator, min_hidden=0
+                    )
                 hidden_pos = torch.where(hidden)[0] + start
                 future_pos = torch.arange(end, min(end + horizon, n))
                 visible_positions.append(torch.where(~hidden)[0] + start)
@@ -163,6 +204,13 @@ class ViewGenerator:
                 target_horizons.append(torch.cat((torch.zeros_like(hidden_pos), torch.full_like(future_pos, horizon))))
                 crop_starts.append(start)
                 crop_ends.append(end)
+            if ten_seconds:
+                # Sample last so local waveform gaps do not change any temporal view.
+                lo, hi = cfg.waveform_mask_seconds
+                sizes = torch.randint(lo, hi + 1, (n, 1), generator=generator)
+                starts = (torch.rand(n, 1, generator=generator) * (10 - sizes + 1)).long()
+                seconds = torch.arange(10)
+                waveform_masks.append((seconds >= starts) & (seconds < starts + sizes))
 
         view_type = torch.arange(views_per_night).repeat(len(length))
         views = {
@@ -186,6 +234,8 @@ class ViewGenerator:
             views["channel_mask"] = pair.flatten()[stream, None] == torch.arange(available_channel_mask.size(1))
         else:
             views["channel_mask"] = torch.stack(channel_masks)
+        if ten_seconds:
+            views["waveform_mask"] = pad_sequence(waveform_masks, batch_first=True)
         if hierarchical:
             views["local_mask"] = torch.stack(local_masks)
             views["view_type"] = view_type

@@ -109,12 +109,15 @@ class BackboneConfig:
     chunk_attention: ChunkAttentionConfig | None = None
     chunk_tokens: int | None = None
     hierarchy: HierarchyConfig | None = None
+    token_seconds: int = 30
 
     def __post_init__(self):
         if self.name != "roformer":
             raise ValueError("model.backbone.name must be roformer.")
         if self.attention_backend not in ("eager", "sdpa"):
             raise ValueError("model.backbone.attention_backend must be eager or sdpa.")
+        if type(self.token_seconds) is not int or self.token_seconds not in (10, 30):
+            raise ValueError("model.backbone.token_seconds must be 10 or 30.")
 
 
 def _build_backbone_config(raw, *, pretrain):
@@ -136,6 +139,14 @@ def _build_backbone_config(raw, *, pretrain):
         if "embedding_size" in cfg.config_overrides:
             raise ValueError("model.backbone.config_overrides.embedding_size conflicts with the hierarchy slot width.")
     return cfg
+
+
+def _check_position_capacity(backbone, max_tokens):
+    if backbone.token_seconds == 10:
+        capacity = backbone.config_overrides.get("max_position_embeddings")
+        _positive_int(capacity, "model.backbone.config_overrides.max_position_embeddings")
+        if capacity < max_tokens * 3:
+            raise ValueError("max_position_embeddings must cover three 10-second tokens per 30-second data epoch.")
 
 
 @dataclass
@@ -187,6 +198,23 @@ def channel_feature_dim(channels: list[ChannelConfig]) -> int:
 def validate_model_config(model_cfg: ModelConfig | FinetuneModelConfig) -> int:
     width = channel_feature_dim(model_cfg.channels)
     hierarchy = model_cfg.backbone.hierarchy
+    if model_cfg.backbone.token_seconds == 10:
+        if isinstance(model_cfg, ModelConfig) and not model_cfg.cross_modal:
+            raise ValueError("model.backbone.token_seconds=10 requires cross-modal pretraining.")
+        if isinstance(model_cfg, FinetuneModelConfig) and (model_cfg.infill or model_cfg.forecast or hierarchy):
+            raise ValueError("10-second finetuning does not support model.infill, model.forecast or hierarchy.")
+        for channel in model_cfg.channels:
+            _positive_int(channel.input_dim, f"{channel.name}.input_dim")
+            if channel.input_dim % 120:
+                raise ValueError(f"{channel.name}.input_dim must contain a multiple of 120 samples per 30 seconds.")
+            tokenizer = channel.tokenizer
+            if tokenizer.name != "multiscale_cnn_pool":
+                raise ValueError("10-second tokens require multiscale_cnn_pool.")
+            _positive_int(tokenizer.kwargs.get("local_dim"), f"{channel.name}.tokenizer.kwargs.local_dim")
+            for name, expected in (("frames_per_token", 40), ("observation_tokens", 2)):
+                value = tokenizer.kwargs.get(name)
+                if type(value) is not int or value != expected:
+                    raise ValueError(f"10-second tokens require tokenizer.kwargs.{name}={expected}.")
     if hierarchy is None:
         if any(channel.tokenizer.name == "multiscale_cnn" for channel in model_cfg.channels):
             raise ValueError("multiscale_cnn requires model.backbone.hierarchy.")
@@ -273,6 +301,27 @@ class MaskedViewsConfig:
 
 
 @dataclass
+class TenSecondViewsConfig(MaskedViewsConfig):
+    waveform_mask_seconds: list[int]
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.hidden_block_tokens[0] != 1:
+            raise ValueError("10-second masking requires data.views.hidden_block_tokens to start at 1.")
+        low, high = self.whole_night_hidden_ratio
+        longest = self.hidden_block_tokens[1]
+        if low <= 0 or high > longest / (longest + 1):
+            raise ValueError("data.views.whole_night_hidden_ratio must be positive and leave gaps between blocks.")
+        _context_bounds(self.waveform_mask_seconds, "data.views.waveform_mask_seconds")
+        if self.waveform_mask_seconds[1] >= 10:
+            raise ValueError("data.views.waveform_mask_seconds must leave visible waveform samples.")
+        if self.crop_hidden_ratio != [0, 0]:
+            raise ValueError("10-second prediction requires data.views.crop_hidden_ratio=[0, 0].")
+        if len(set(self.future_tokens)) != len(self.future_tokens):
+            raise ValueError("data.views.future_tokens must not contain duplicates.")
+
+
+@dataclass
 class ViewsConfig(MaskedViewsConfig):
     single_channel_view_ratio: float
     channel_groups: dict[str, list[str]]
@@ -328,9 +377,14 @@ class HierarchicalViewsConfig:
 class PretrainDataConfig:
     max_tokens: int
     views: MaskedViewsConfig | HierarchicalViewsConfig
+    train_window_tokens: int | None = None
 
     def __post_init__(self):
         _positive_int(self.max_tokens, "data.max_tokens")
+        if isinstance(self.views, TenSecondViewsConfig):
+            _positive_int(self.train_window_tokens, "data.train_window_tokens")
+            if self.train_window_tokens % 3 or self.train_window_tokens > self.max_tokens * 3:
+                raise ValueError("data.train_window_tokens must cover whole 30-second epochs and fit data.max_tokens.")
 
 
 @dataclass
@@ -383,6 +437,17 @@ class WaveformLossConfig:
         _positive_number(self.weight, "loss.waveform.weight")
         if type(self.difference_weight) not in (int, float) or not self.difference_weight >= 0:
             raise ValueError("loss.waveform.difference_weight must be non-negative.")
+
+
+@dataclass
+class TenSecondLossConfig:
+    masked: LossWeightConfig
+    future: PredictionLossConfig
+    contrastive: ContrastiveLossConfig
+    waveform: WaveformLossConfig
+
+    def __post_init__(self):
+        _positive_number(self.masked.weight, "loss.masked.weight")
 
 
 @dataclass
@@ -489,12 +554,18 @@ class ClinicalProbeConfig:
     attention: str
     train_targets_per_night: int
     val_targets_per_night: int
+    token_seconds: int = 30
 
     def __post_init__(self):
         _check_forecast_sampling(self, clinical=True)
         _positive_int(self.window_tokens, "probe.predictor.window_tokens")
-        if self.window_tokens != 10 or self.context_tokens < 10:
-            raise ValueError("Cross-modal probe.predictor requires window_tokens: 10 and context_tokens >= 10.")
+        window = 300 // self.token_seconds
+        if self.window_tokens != window or self.context_tokens < window:
+            raise ValueError(
+                f"Cross-modal probe.predictor requires window_tokens: {window} and context_tokens >= {window}."
+            )
+        if self.context_tokens * self.token_seconds % 30:
+            raise ValueError("probe.predictor.context_tokens must cover whole 30-second epochs.")
 
     @property
     def max_lead(self):
@@ -519,7 +590,7 @@ class ProbeConfig:
         return ("stage5" if stage else None), events
 
 
-def _parse_probe(raw, cross_modal, max_tokens):
+def _parse_probe(raw, model, data):
     probe = _construct(ProbeConfig, raw, "probe")
     if "teacher" in raw:
         probe.teacher = _construct(TeacherProbeConfig, raw["teacher"], "probe.teacher")
@@ -527,10 +598,15 @@ def _parse_probe(raw, cross_modal, max_tokens):
         if "chunk_tokens" in raw["teacher"]:
             _positive_int(probe.teacher.chunk_tokens, "probe.teacher.chunk_tokens")
     if "predictor" in raw:
-        cfg = ClinicalProbeConfig if cross_modal else ForecastProbeConfig
-        probe.predictor = _construct(cfg, raw["predictor"], "probe.predictor")
-        if probe.predictor.context_tokens + probe.predictor.max_lead > max_tokens:
-            raise ValueError("probe.predictor.context_tokens plus the longest lead must not exceed data.max_tokens.")
+        if model.cross_modal:
+            probe.predictor = _construct(
+                ClinicalProbeConfig, raw["predictor"], "probe.predictor", token_seconds=model.backbone.token_seconds
+            )
+        else:
+            probe.predictor = _construct(ForecastProbeConfig, raw["predictor"], "probe.predictor")
+        limit = "train_window_tokens" if data.train_window_tokens is not None else "max_tokens"
+        if probe.predictor.context_tokens + probe.predictor.max_lead > getattr(data, limit):
+            raise ValueError(f"probe.predictor.context_tokens plus the longest lead must not exceed data.{limit}.")
     if probe.teacher is None and probe.predictor is None:
         raise ValueError("probe requires teacher or predictor.")
     return probe
@@ -556,7 +632,7 @@ class EvalVisualizationsConfig:
 @dataclass
 class PretrainConfigBundle:
     model: ModelConfig
-    loss: LossConfig | HierarchicalLossConfig
+    loss: LossConfig | TenSecondLossConfig | HierarchicalLossConfig
     data: PretrainDataConfig
     averaging: ModelAveragingConfig
     probe: ProbeConfig | None = field(default=None, kw_only=True)
@@ -613,11 +689,22 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         ):
             raise ValueError(f"{path} must be a non-empty list of distinct model.channels names.")
 
-    data = _keys(root["data"], "data", ("max_tokens", "views"))
     hierarchy = model.backbone.hierarchy
-    if hierarchy is None:
-        if model.cross_modal and "adapt" in root:
-            raise ValueError("adapt does not support model.cross_modal.")
+    if model.cross_modal and "adapt" in root:
+        raise ValueError("adapt does not support model.cross_modal.")
+    ten_seconds = model.backbone.token_seconds == 10
+    required_data = ("max_tokens", "views", "train_window_tokens") if ten_seconds else ("max_tokens", "views")
+    data = _keys(root["data"], "data", required_data)
+    if ten_seconds:
+        views = _construct(TenSecondViewsConfig, data["views"], "data.views")
+        raw_loss = _keys(root["loss"], "loss", ("masked", "future", "contrastive", "waveform"))
+        loss = TenSecondLossConfig(
+            masked=_construct(LossWeightConfig, raw_loss["masked"], "loss.masked"),
+            future=_construct(PredictionLossConfig, raw_loss["future"], "loss.future", _path="loss.future"),
+            contrastive=_construct(ContrastiveLossConfig, raw_loss["contrastive"], "loss.contrastive"),
+            waveform=_construct(WaveformLossConfig, raw_loss["waveform"], "loss.waveform"),
+        )
+    elif hierarchy is None:
         views = _construct(MaskedViewsConfig if model.cross_modal else ViewsConfig, data["views"], "data.views")
         raw_loss = _keys(root["loss"], "loss", ("prediction", "contrastive"))
         loss = LossConfig(
@@ -685,14 +772,15 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         plot.enabled = options.get("enabled", plot.enabled)
         if type(plot.enabled) is not bool:
             raise ValueError(f"{path}.enabled must be a boolean.")
-    data_config = PretrainDataConfig(max_tokens=data["max_tokens"], views=views)
+    data_config = PretrainDataConfig(data["max_tokens"], views, data.get("train_window_tokens"))
+    _check_position_capacity(model.backbone, data_config.max_tokens)
     if visualizations.hierarchy.enabled and hierarchy is None:
         raise ValueError("eval_visualizations.hierarchy.enabled requires model.backbone.hierarchy.")
     if visualizations.single_channel_heatmap.enabled and hierarchy is None:
         raise ValueError("eval_visualizations.single_channel_heatmap.enabled requires model.backbone.hierarchy.")
     if visualizations.waveform_reconstruction.enabled and "waveform" not in raw_loss:
         raise ValueError("eval_visualizations.waveform_reconstruction.enabled requires loss.waveform.")
-    probe = _parse_probe(root["probe"], model.cross_modal, data_config.max_tokens) if "probe" in root else None
+    probe = _parse_probe(root["probe"], model, data_config) if "probe" in root else None
     if probe is not None and "input_channels" in root["probe"]:
         check_channels(probe.input_channels, "probe.input_channels")
     if model.cross_modal and probe is not None and probe.input_channels is None:
@@ -1152,6 +1240,7 @@ def load_finetune_config(path: str | Path) -> FinetuneConfigBundle:
     )
     validate_model_config(model)
     data = _construct(FinetuneDataConfig, root["data"], "data")
+    _check_position_capacity(model.backbone, data.max_tokens)
     unknown = set(data.input_channels) - {ch.name for ch in model.channels}
     if unknown:
         raise ValueError(f"data.input_channels must be a subset of model.channels. Unknown: {sorted(unknown)}.")

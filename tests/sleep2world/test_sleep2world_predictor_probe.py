@@ -7,8 +7,68 @@ import torch
 import torch.nn.functional as F
 
 from sleep2world.codebook import Codebook
-from sleep2world.config import load_predictor_config
+from sleep2world.config import ClinicalProbeConfig, load_predictor_config
+from sleep2world.forecast_probe import clinical_targets, sample_targets
 from sleep2world.predictor_probe import PredictorProbe, _dynamics, _night_ranking
+from sleep2world.probe import EventProbe
+from sleep2world.visualization import events
+
+
+@pytest.mark.parametrize("train_epoch", [None, 3])
+def test_ten_second_probe_samples_same_physical_cutoffs_as_thirty_seconds(train_epoch):
+    ids = ["short", "exact", "long"]
+    lengths = torch.tensor([69, 70, 120])
+    targets = []
+    for seconds, stride in [(30, 1), (10, 3)]:
+        cfg = ClinicalProbeConfig(["stage_transition"], 60 * stride, 10 * stride, "full", 4, 32, seconds)
+        short, exact, long = sample_targets(ids, lengths * stride, cfg, val_seed=12, train_epoch=train_epoch)
+        assert short.numel() == 0
+        assert exact.tolist() == [70 * stride - 1]
+        targets.append((long + 1) * seconds)
+    assert torch.equal(*targets)
+    assert (targets[1] % 30 == 0).all()
+
+
+def test_ten_second_probe_uses_stage_epochs_and_second_level_event_boundaries():
+    tasks = ["stage_transition", "respiratory_onset", "respiratory_duration", "respiratory_burden"]
+    cfg = ClinicalProbeConfig(tasks, 180, 30, "full", 4, 32, token_seconds=10)
+    stages = torch.full((4, 71), 2)
+    stages[0, 60] = stages[1, 69] = stages[2, 70] = 1
+    stages[3, 59] = -1
+    # History ends at 1800 s. The clear interval starts at 1500 s and the target ends at 2100 s.
+    y = torch.zeros(4, 2130, dtype=torch.int8)
+    y[0, 1499] = y[0, 1800:1811] = y[0, 2099] = 1
+    y[1, 1500] = y[1, 2099:2107] = 1
+    y[2, 2100] = 1
+    y[3, 1800] = -1
+    batch = {"probe_labels": stages, "probe_events": {"ah_event": y.view(4, 213, 10)}}
+    labels = clinical_targets(batch, torch.arange(4), torch.full((4,), 209), cfg)
+    assert labels["stage_transition"].tolist() == [1, 1, 0, -1]
+    assert labels["respiratory_onset"].tolist() == [1, -1, 0, -1]
+    assert labels["respiratory_duration"].tolist() == [11, 8, -1, -1]
+    assert labels["respiratory_burden"].tolist() == [12, 1, 0, -1]
+
+
+def test_ten_second_event_probe_preserves_scored_seconds_and_stage_timeline(monkeypatch):
+    x = torch.eye(6)[None]
+    y = torch.zeros(1, 6, 10, dtype=torch.int8)
+    y[0, 1, 2] = -1
+    y[0, 5, 9] = 1
+    traces = {}
+    probe = EventProbe("ah_event", token_seconds=10, feature_planes=True)
+    probe.reset("cpu", 6)
+    probe.accumulate(x, y)
+    probe.fit()
+    probe.score(x, y, timelines={0: (6, traces)})
+    assert probe.metrics()["val_probe_ah_event_auprc"] == 1
+    assert probe.scored_tokens == 5
+    _, series = traces["ah_event"]
+    assert np.nanargmax(series[None]) == 59
+    assert np.flatnonzero(np.isnan(series[None])).tolist() == list(range(10, 20))
+    monkeypatch.setattr(events, "_rgb", lambda fig: fig)
+    fig = events.render_event_timeline(0, 0, ["W", "N1", "N2", "N3", "REM"], np.array([0, 2]), traces)
+    assert fig.axes[0].get_xlim() == pytest.approx((0, 60 / 3600))
+    np.testing.assert_allclose(fig.axes[-1].lines[-1].get_xdata(), np.arange(60) / 3600)
 
 
 def _probe(codes=False, plots=False, ar=False):

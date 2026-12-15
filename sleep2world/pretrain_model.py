@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -5,6 +7,7 @@ from torch.utils.checkpoint import checkpoint
 
 from sleep2world.builders import build_encoder_factory, build_projection, build_tokenizers_and_dim
 from sleep2world.config import BackboneConfig, ChannelConfig, ModelConfig
+from sleep2world.losses import waveform_target
 from sleep2world.modules.channel_fusion import ChannelSetFusion
 from sleep2world.modules.hierarchy import FactorizedEncoder, MultiscaleTokenizer, SlotFusion
 from sleep2world.modules.predictor import LatentPredictor
@@ -38,6 +41,9 @@ class Sleep2worldEncoder(nn.Module):
             width = backbone_config.hidden_size // self.hierarchy.num_slots
             self.embedding_projection = nn.Linear(width, width)
             return
+        if backbone_config.token_seconds == 10:
+            # Channel dimensions describe the original 30 s records. Convolve each third independently.
+            channels = [replace(channel, input_dim=channel.input_dim // 3) for channel in channels]
         tokenizers, feature_dim = build_tokenizers_and_dim(channels, device="cpu")
         self.tokenizer_mapping = nn.ModuleDict(tokenizers)
         self.fusion = ChannelSetFusion(feature_dim, len(tokenizers))
@@ -273,6 +279,10 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
             self.encoder.config.max_position_embeddings,
             num_target_channels=len(model_config.channels) if model_config.cross_modal else None,
         )
+        if model_config.backbone.token_seconds == 10:
+            self.waveform_heads = nn.ModuleDict(
+                {ch.name: nn.Linear(ch.tokenizer.out_dim, ch.input_dim // 3) for ch in model_config.channels}
+            )
         if self.hierarchy is not None:
             dim = self.hierarchy.local_dim
             group = self.hierarchy.frames_per_token // self.hierarchy.observation_tokens
@@ -285,6 +295,26 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
                         for ch in model_config.channels
                     }
                 )
+
+    def local_waveforms(self, batch):
+        # Use a separate, corrupted CNN pass so forecast histories always see the clean signal.
+        views = batch["views"]
+        whole = ~views["is_crop"]
+        positions = views["visible_pos"][whole]
+        channels = views["pair_channels"].flatten()
+        starts = self._channel_starts(batch)
+        valid = torch.arange(positions.size(1), device=positions.device) < views["visible_len"][whole, None]
+        for i, (name, decoder) in enumerate(self.waveform_heads.items()):
+            rows, slots = (valid & (channels[:, None] == i)).nonzero(as_tuple=True)
+            if not rows.numel():
+                continue
+            nights = views["night"][whole][rows]
+            times = positions[rows, slots]
+            raw = batch["tokens"][name][starts[nights, i] + times]
+            mask = views["waveform_mask"][nights, times].repeat_interleave(raw.size(1) // 10, dim=1)
+            target = waveform_target(raw, mask)
+            encoded = self.tokenizer_mapping[name](target.masked_fill(mask, 0).unsqueeze(0))
+            yield name, decoder(encoded.squeeze(0)).float(), target, mask, nights
 
     def encode_alignment_history(self, batch):
         views = batch["views"]

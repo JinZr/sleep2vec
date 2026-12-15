@@ -53,6 +53,7 @@ def build_pretrain_dataloaders(
     new_channels=None,
     probe_label_name=None,
     probe_events=(),
+    train_window_tokens=None,
 ) -> tuple[DataLoader, DataLoader]:
     dataset_args = dict(
         channel_names=channel_names,
@@ -79,7 +80,7 @@ def build_pretrain_dataloaders(
         prefetch_factor=1 if num_workers > 0 else None,
         persistent_workers=num_workers > 0,
         worker_init_fn=_seed_worker,
-        collate_fn=partial(collate, deterministic=False),
+        collate_fn=partial(collate, deterministic=False, train_window_tokens=train_window_tokens),
     )
     val_loader = DataLoader(
         NightDataset(split="val", **dataset_args),

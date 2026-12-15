@@ -5,10 +5,40 @@ import torch
 from sleep2world.losses import (
     ContrastiveSample,
     latent_prediction_loss,
+    masked_and_future_losses,
     sample_contrastive_pairs,
     teacher_sigma,
     token_info_nce,
+    waveform_loss,
 )
+
+
+def test_ten_second_completion_scales_mse_and_forecast_gives_equal_weight_to_active_horizons():
+    # The constant second teacher coordinate needs the floor. Ignore both kinds of padding.
+    teacher = torch.tensor([[[-2.0, 0.0], [2.0, 0.0], [1000.0, 1000.0]]])
+    sigma = teacher_sigma(teacher, torch.tensor([2]))[:, None].clamp_min(0.05)
+    prediction = torch.tensor([[[2.0, 0.1], [2.0, 0.05], [4.0, 0.1], [4.0, 0.1], [1000, 1000]]])
+    horizon = torch.tensor([[0, 1, 2, 2, 0]])
+    valid = torch.tensor([[True, True, True, True, False]])
+    masked, future, blocks = masked_and_future_losses(
+        prediction, torch.zeros_like(prediction), sigma, valid, horizon, [1, 2, 3], 1.0
+    )
+    torch.testing.assert_close(masked, torch.tensor(2.5))
+    assert set(blocks) == {1, 2}
+    torch.testing.assert_close(future, torch.tensor((0.5 + 1.5) / 2))
+    _, future, blocks = masked_and_future_losses(
+        prediction, torch.zeros_like(prediction), sigma, valid & (horizon == 0), horizon, [1, 2], 1.0
+    )
+    assert not blocks and future == 0
+
+
+def test_ten_second_waveform_smooth_l1_includes_both_boundaries_and_ignores_visible_predictions():
+    mask = torch.tensor([[False, True, True, False]])
+    pred = torch.tensor([[100.0, 0.5, 2.0, -100.0]])
+    loss = waveform_loss(pred, torch.zeros_like(pred), mask, 0.5, smooth_difference=True)
+    # Amplitude errors 0.5 and 2, first differences 0.5, 1.5 and -2.
+    expected = (0.125 + 1.5) / 2 + 0.5 * (0.125 + 1 + 1.5) / 3
+    torch.testing.assert_close(loss, torch.tensor(expected))
 
 
 def test_per_night_population_spread_and_masked_prediction_loss():

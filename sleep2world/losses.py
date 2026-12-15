@@ -17,6 +17,20 @@ def latent_prediction_loss(prediction, target, sigma, mask, beta):
     return F.smooth_l1_loss(residual, torch.zeros_like(residual), beta=beta)
 
 
+def masked_and_future_losses(prediction, target, sigma, mask, horizon, horizons, beta):
+    residual = (prediction[mask].float() - target[mask].float()) / sigma.expand_as(prediction)[mask]
+    blocks = horizon[mask]
+    masked = residual[blocks == 0]
+    mse = masked.square().mean() if masked.numel() else masked.sum()
+    # Average complete blocks within each sampled horizon, then give each active horizon one vote.
+    future = {}
+    for k in horizons:
+        errors = residual[blocks == k]
+        if errors.numel():
+            future[k] = F.smooth_l1_loss(errors, torch.zeros_like(errors), beta=beta)
+    return mse, torch.stack(list(future.values())).mean() if future else residual[:0].sum(), future
+
+
 def hierarchical_prediction_losses(prediction, target, sigma, mask, beta, horizon, bands):
     state = latent_prediction_loss(prediction, target, sigma, mask & (horizon == 0), beta)
     # Each lead belongs to one band. Short nights may have no targets in the later bands.
@@ -27,7 +41,7 @@ def hierarchical_prediction_losses(prediction, target, sigma, mask, beta, horizo
 
 
 def waveform_target(raw, mask):
-    # Only visible samples set the per-channel scale of this 30 s token.
+    # Only visible samples set the per-channel scale of this token.
     count = (~mask).sum(dim=1, keepdim=True)
     mean = raw.masked_fill(mask, 0).sum(dim=1, keepdim=True) / count
     centered = raw - mean
@@ -41,10 +55,12 @@ def waveform_difference_error(prediction, target, mask):
     return error.diff(dim=1).abs()[mask[:, 1:] | mask[:, :-1]]
 
 
-def waveform_loss(prediction, target, mask, difference_weight):
+def waveform_loss(prediction, target, mask, difference_weight, *, smooth_difference=False):
     amplitude = F.smooth_l1_loss(prediction[mask], target[mask])
-    difference = waveform_difference_error(prediction, target, mask).mean()
-    return amplitude + difference_weight * difference
+    difference = waveform_difference_error(prediction, target, mask)
+    if smooth_difference:
+        difference = F.smooth_l1_loss(difference, torch.zeros_like(difference))
+    return amplitude + difference_weight * difference.mean()
 
 
 @dataclass

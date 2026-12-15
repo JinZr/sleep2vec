@@ -17,6 +17,7 @@ from sleep2world.config import (
 from utils.check_configs import check_config_file
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
+TEN_SECOND_PATH = CONFIG_PATH.with_name("sleep2world_cross_modal_10s_pretrain.yaml")
 CODEBOOK_PATH = CONFIG_PATH.with_name("sleep2world_large_codebook.yaml")
 PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_continuous.yaml")
 AR_PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_ar_k256.yaml")
@@ -929,6 +930,7 @@ def test_cross_modal_recipe_keeps_temporal_sampling_and_requires_unambiguous_cha
         **{k: v for k, v in FORECAST_PROBE.items() if k != "lead_tokens"},
         "tasks": ["stage_transition", "respiratory_onset", "respiratory_duration", "respiratory_burden"],
         "window_tokens": 10,
+        "token_seconds": 30,
     }
     assert cfg.eval_visualizations.probe_forecast.enabled
     assert vars(cfg.data.views) == {
@@ -974,3 +976,91 @@ def test_clinical_forecast_requires_five_minute_windows_and_labels(tmp_path, set
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="probe.predictor"):
         load_pretrain_config(path)
+
+
+def test_ten_second_recipe_preserves_recording_schema_and_probe_duration():
+    check_config_file(TEN_SECOND_PATH)
+    cfg = load_pretrain_config(TEN_SECOND_PATH)
+    old = load_pretrain_config(CONFIG_PATH.with_name("sleep2world_cross_modal_pretrain.yaml"))
+    assert cfg.model.cross_modal
+    assert cfg.data.max_tokens == old.data.max_tokens == 1535
+    assert [(c.name, c.input_dim) for c in cfg.model.channels] == [(c.name, c.input_dim) for c in old.model.channels]
+    seconds = cfg.model.backbone.token_seconds
+    assert seconds == cfg.probe.predictor.token_seconds == 10
+    assert cfg.data.train_window_tokens * seconds == 3 * 3600
+    assert cfg.probe.predictor.context_tokens * seconds == 1800
+    assert cfg.probe.predictor.window_tokens * seconds == 300
+    assert cfg.probe.label_sources() == old.probe.label_sources()
+    views = cfg.data.views
+    assert [n * seconds for n in views.future_tokens] == [30, 60, 120, 300]
+    assert views.whole_night_hidden_ratio == [0.15, 0.2] and views.hidden_block_tokens == [1, 6]
+    assert views.crop_hidden_ratio == [0, 0] and views.waveform_mask_seconds == [1, 3]
+    assert cfg.loss.contrastive.guard_band_tokens * seconds == 300
+    assert cfg.loss.future.weight == 1 and cfg.loss.masked.weight == cfg.loss.contrastive.weight == 0.25
+    assert cfg.loss.waveform.weight == 0.05 and cfg.eval_visualizations.waveform_reconstruction.enabled
+
+
+@pytest.mark.parametrize(
+    "setting,value,error",
+    [
+        ("model.backbone.token_seconds", 5, "token_seconds"),
+        ("model.backbone.config_overrides.max_position_embeddings", 4604, "max_position_embeddings"),
+        ("model.cross_modal", False, "cross-modal pretraining"),
+        ("data.train_window_tokens", 1081, "train_window_tokens"),
+        ("data.train_window_tokens", 4608, "train_window_tokens"),
+        ("data.train_window_tokens", 207, "probe.predictor.*train_window_tokens"),
+        ("data.views.hidden_block_tokens", [2, 6], "hidden_block_tokens"),
+        ("data.views.whole_night_hidden_ratio", [0, 0.2], "whole_night_hidden_ratio"),
+        ("data.views.whole_night_hidden_ratio", [0.2, 0.9], "whole_night_hidden_ratio"),
+        ("data.views.waveform_mask_seconds", [1, 10], "waveform_mask_seconds"),
+        ("data.views.crop_hidden_ratio", [0, 0.25], "crop_hidden_ratio"),
+        ("loss.masked.weight", 0, "loss.masked.weight"),
+        ("loss.future.smooth_l1_beta", 0, "loss.future.smooth_l1_beta"),
+        ("loss.prediction", {}, "Unknown key loss.prediction"),
+        ("probe.predictor.window_tokens", 10, "window_tokens"),
+        ("probe.predictor.context_tokens", 181, "context_tokens"),
+        ("probe.predictor.token_seconds", 10, "Unknown key probe.predictor.token_seconds"),
+    ],
+)
+def test_ten_second_pretrain_rejects_inconsistent_timing_and_loss(tmp_path, setting, value, error):
+    raw = yaml.safe_load(TEN_SECOND_PATH.read_text())
+    block = raw
+    *parents, name = setting.split(".")
+    for key in parents:
+        block = block[key]
+    block[name] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=error):
+        load_pretrain_config(path)
+
+
+def test_ten_second_offline_finetune_checks_tokenizer_and_backbone(tmp_path):
+    pretrain = yaml.safe_load(TEN_SECOND_PATH.read_text())["model"]
+    backbone = pretrain["backbone"]
+    del backbone["chunk_attention"]
+    cfg = yaml.safe_load(FINETUNE_PATH.read_text())
+    cfg["model"].update(backbone=backbone, channels=pretrain["channels"])
+    path = tmp_path / "finetune.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    assert load_finetune_config(path).model.backbone.token_seconds == 10
+    channel = cfg["model"]["channels"][0]
+    channel["input_dim"] = 60
+    path.write_text(yaml.safe_dump(cfg))
+    with pytest.raises(ValueError, match="input_dim"):
+        load_finetune_config(path)
+    channel["input_dim"] = 120
+    kwargs = channel["tokenizer"]["kwargs"]
+    for key, invalid in (("observation_tokens", 6), ("frames_per_token", 120), ("local_dim", 0)):
+        original = kwargs[key]
+        kwargs[key] = invalid
+        path.write_text(yaml.safe_dump(cfg))
+        with pytest.raises(ValueError, match=key):
+            load_finetune_config(path)
+        kwargs[key] = original
+    for source in (FORECAST_PATH, INFILL_PATH):
+        cfg = yaml.safe_load(source.read_text())
+        cfg["model"]["backbone"] = backbone
+        path.write_text(yaml.safe_dump(cfg))
+        with pytest.raises(ValueError, match="10-second finetuning"):
+            load_finetune_config(path)

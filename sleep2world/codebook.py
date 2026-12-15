@@ -22,6 +22,8 @@ def load_frozen_encoder(path):
     checkpoint = load_checkpoint(path, "cpu")
     state, _ = extract_pretrain_init_state_dict(checkpoint, prefixes=("ema_model.",))
     model = _build_model_config(checkpoint["model_config"])
+    if model.backbone.token_seconds != 30:
+        raise ValueError("Frozen codebook and standalone predictor workflows require 30-second encoder tokens.")
     encoder = Sleep2worldEncoder(model.channels, model.backbone)
     encoder.load_state_dict(
         {k: v for k, v in state.items() if not k.startswith(ENCODER_EXCLUDED_PREFIXES)}, strict=True

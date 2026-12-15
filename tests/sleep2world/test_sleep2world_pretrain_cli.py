@@ -229,6 +229,10 @@ def test_wandb_hides_details_without_filtering_metric_history():
     logger = pretrain.PretrainWandbLogger(experiment=run)
     overview = {
         "train_loss",
+        "val_future_loss",
+        "val_masked_loss",
+        "val_waveform_loss",
+        "train_grad_norm_waveform",
         "val_self_pred_loss",
         "val_cross_pred_loss",
         "val_pred_skill",
@@ -252,6 +256,7 @@ def test_wandb_hides_details_without_filtering_metric_history():
     metrics["breath/val_probe_event_timeline"] = [Mock()]
     metrics["val_forecast_stage_transition"] = [Mock()]
     sections = {
+        "train_grad_norm_waveform": "Gradients/train_grad_norm_waveform",
         "val_pred_skill": "Predictor/val_pred_skill",
         "val_teacher_sigma_mean": "Teacher/val_teacher_sigma_mean",
         "breath/val_probe_stage5_macro_f1": "Teacher/breath_val_probe_stage5_macro_f1",

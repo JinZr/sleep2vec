@@ -100,7 +100,7 @@ class SlotDiagnostics:
 
 
 def _interpolate_gap(target, mask):
-    # V1 has a single contiguous gap. At a token edge hold the only visible endpoint.
+    # At a token edge hold the only visible endpoint.
     start = mask.long().argmax(dim=1, keepdim=True)
     end = start + mask.sum(dim=1, keepdim=True)
     left = torch.where(start == 0, end, start - 1)
@@ -111,8 +111,9 @@ def _interpolate_gap(target, mask):
 
 
 class WaveformDiagnostics:
-    def __init__(self, channels, device, *, plot):
-        self.totals = {name: torch.zeros(10, dtype=torch.float64, device=device) for name in channels}
+    def __init__(self, channels, device, *, plot, smooth_difference=False):
+        self.totals = {name: torch.zeros(11, dtype=torch.float64, device=device) for name in channels}
+        self.smooth_difference = smooth_difference
         self.plot = plot
         self.examples = {}
 
@@ -137,6 +138,7 @@ class WaveformDiagnostics:
                 pred.square().sum(),
                 truth.sum(),
                 truth.square().sum(),
+                F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="sum"),
             )
         )
 
@@ -155,10 +157,10 @@ class WaveformDiagnostics:
         metrics = {}
         losses = []
         for name, row in zip(self.totals, totals, strict=True):
-            n, smooth, error, linear_error, edges, diff, p, pp, t, tt = row
+            n, smooth, error, linear_error, edges, diff, p, pp, t, tt, smooth_diff = row
             if n == 0:
                 continue
-            losses.append(smooth / n + difference_weight * diff / edges)
+            losses.append(smooth / n + difference_weight * (smooth_diff if self.smooth_difference else diff) / edges)
             prefix = f"val_waveform_{name}_"
             metrics[prefix + "mae"] = error / n
             metrics[prefix + "diff_mae"] = diff / edges

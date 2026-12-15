@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from sleep2world.common import get_probe_stage_names, remap_stage_labels
-from sleep2world.config import split_probe_tasks
+from sleep2world.config import ClinicalProbeConfig, split_probe_tasks
 from sleep2world.distributed import get_rank_world_size
 from sleep2world.probe import fit_ridge
 
@@ -16,6 +16,8 @@ TEACHER_LAGS = (1, 4, 20, 60)
 def sample_targets(ids, lengths, config, *, val_seed, train_epoch):
     # Draw before looking at any labels. Every lead and readout shares these target positions.
     first = config.context_tokens + config.max_lead - 1
+    # Clinical cutoffs and targets both end on complete 30-second stage epochs.
+    stride = 30 // config.token_seconds if isinstance(config, ClinicalProbeConfig) else 1
     training = train_epoch is not None
     limit = config.train_targets_per_night if training else config.val_targets_per_night
     seed = torch.initial_seed() if training else val_seed
@@ -23,8 +25,8 @@ def sample_targets(ids, lengths, config, *, val_seed, train_epoch):
     for night_id, length in zip(ids, lengths.tolist(), strict=True):
         salt = zlib.crc32(f"forecast/{train_epoch}/{night_id}".encode())
         generator = torch.Generator().manual_seed((seed + salt) % (2**64))
-        slots = torch.randperm(max(0, length - first), generator=generator)[:limit]
-        indices.append(slots.sort().values + first)
+        slots = torch.randperm(len(range(first, length, stride)), generator=generator)[:limit]
+        indices.append(slots.sort().values * stride + first)
     return indices
 
 
@@ -303,7 +305,8 @@ def clinical_targets(batch, night, target, config):
     labels = {}
     cutoff = target - config.window_tokens
     if "stage_transition" in tasks:
-        positions = cutoff[:, None] + torch.arange(config.window_tokens + 1, device=target.device)
+        stride = 30 // config.token_seconds
+        positions = cutoff[:, None] // stride + torch.arange(config.window_tokens // stride + 1, device=target.device)
         stages = batch["probe_labels"][night[:, None], positions]
         changed = (stages[:, 1:] != stages[:, :-1]).any(1)
         labels["stage_transition"] = changed.long().masked_fill((stages < 0).any(1), -1)
@@ -311,7 +314,7 @@ def clinical_targets(batch, night, target, config):
         return labels
 
     events = batch["probe_events"]["ah_event"].flatten(1)
-    start = (cutoff + 1) * 30
+    start = (cutoff + 1) * config.token_seconds
     seconds = start[:, None] + torch.arange(300, device=target.device)
     future = events[night[:, None], seconds]
     valid = (future >= 0).all(1)

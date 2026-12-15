@@ -97,6 +97,8 @@ def validate_checkpoint_channels(checkpoint, model_config) -> None:
 
 def checkpoint_model_config(model_config):
     stored = asdict(model_config)
+    if stored["backbone"]["token_seconds"] == 30:
+        del stored["backbone"]["token_seconds"]
     if not stored.get("cross_modal"):
         stored.pop("cross_modal", None)
     for key in ("chunk_attention", "chunk_tokens", "hierarchy"):
@@ -107,7 +109,13 @@ def checkpoint_model_config(model_config):
 
 def _checkpoint_backbone(checkpoint):
     # Earlier checkpoints had a flat, full-attention backbone.
-    return {"chunk_attention": None, "chunk_tokens": None, "hierarchy": None, **checkpoint["model_config"]["backbone"]}
+    return {
+        "chunk_attention": None,
+        "chunk_tokens": None,
+        "hierarchy": None,
+        "token_seconds": 30,
+        **checkpoint["model_config"]["backbone"],
+    }
 
 
 def validate_pretrain_resume_checkpoint(checkpoint, model_config) -> None:

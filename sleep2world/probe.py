@@ -18,7 +18,7 @@ def _scored_nights(features, labels):
     for night, targets in zip(features, labels):
         valid = targets >= 0
         if targets.ndim == 2:
-            # The 30 per-second readouts share a Gram matrix on fully scored tokens.
+            # Per-second readouts share a Gram matrix on fully scored tokens.
             valid = valid.all(dim=-1)
         scored = targets[valid]
         if scored.numel():
@@ -205,15 +205,16 @@ class _FeaturePlanes:
 
 
 class EventProbe(_FeaturePlanes):
-    def __init__(self, label_name, *, chunk_tokens=None, feature_planes=False, curves=False):
+    def __init__(self, label_name, *, token_seconds=30, chunk_tokens=None, feature_planes=False, curves=False):
         self.label_name = label_name
+        self.token_seconds = token_seconds
         self.chunk_tokens = chunk_tokens
         self.feature_planes = feature_planes
         self.curves = curves
 
     def reset(self, device, hidden_size):
         self.gram = torch.zeros(hidden_size + 1, hidden_size + 1, device=device, dtype=torch.float64)
-        self.sums = self.gram.new_zeros(30, hidden_size + 1)
+        self.sums = self.gram.new_zeros(self.token_seconds, hidden_size + 1)
         self.records = []
         if self.feature_planes:
             self.class_sums = self.gram.new_zeros(2, hidden_size + 1)
@@ -274,7 +275,7 @@ class EventProbe(_FeaturePlanes):
         self.scored_tokens = 0
         if rank == 0 and records:
             truth, scores = (np.concatenate(parts).ravel() for parts in zip(*records))
-            self.scored_tokens = truth.size // 30
+            self.scored_tokens = truth.size // self.token_seconds
             if truth.min() != truth.max():
                 values[0] = average_precision_score(truth, scores)
                 values[1] = roc_auc_score(truth, scores)

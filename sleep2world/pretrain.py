@@ -29,6 +29,9 @@ class PretrainWandbLogger(WandbLogger):
         "val_pred_loss",
         "val_self_pred_loss",
         "val_cross_pred_loss",
+        "val_masked_loss",
+        "val_future_loss",
+        "val_waveform_loss",
         "val_contrastive_acc",
         "val_teacher_sigma_mean",
         "val_teacher_sigma_floor_frac",
@@ -53,8 +56,15 @@ class PretrainWandbLogger(WandbLogger):
                 key = "Predictor/" + raw.replace("/", "_")
             elif name.startswith(("val_probe_", "train_teacher_", "val_teacher_")):
                 key = "Teacher/" + raw.replace("/", "_")
+            elif name.startswith("train_grad_norm_"):
+                key = "Gradients/" + raw
             grouped[key] = value
-            if key in self._hidden or raw in self._overview or not isinstance(value, (float, int, torch.Tensor)):
+            if (
+                key.startswith("Gradients/")
+                or key in self._hidden
+                or raw in self._overview
+                or not isinstance(value, (float, int, torch.Tensor))
+            ):
                 continue
             if not name.startswith(("train_", "val_")):
                 continue
@@ -108,6 +118,7 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         channel_input_dims=args.channel_input_dims,
         channel_aliases=args.channel_aliases,
         max_tokens=config.data.max_tokens,
+        train_window_tokens=config.data.train_window_tokens,
         views_cfg=config.data.views,
         index=args.pretrain_data_index,
         preset_path=args.pretrain_preset_path,

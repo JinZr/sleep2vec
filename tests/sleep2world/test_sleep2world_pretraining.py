@@ -2626,3 +2626,176 @@ def test_cross_modal_cnn_reuses_student_views_for_both_predictions_under_autocas
         assert grad.isfinite().all() and grad.abs().sum() > 0
     for p in unused.parameters():
         assert p.grad is None
+
+
+@pytest.fixture
+def ten_seconds(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_cross_modal_10s_pretrain.yaml"
+    raw = yaml.safe_load(source.read_text())
+    model = raw["model"]
+    model["channels"] = model["channels"][:3]
+    model["channels"][2]["input_dim"] = 240
+    for ch in model["channels"]:
+        ch["tokenizer"]["out_dim"] = 8
+        ch["tokenizer"]["kwargs"]["local_dim"] = 8
+    model["backbone"].update(
+        hidden_size=12,
+        num_hidden_layers=1,
+        num_attention_heads=3,
+        config_overrides={"max_position_embeddings": 120, "intermediate_size": 24},
+    )
+    model["projection"].update(hidden_dim=12, out_dim=6)
+    model["predictor"].update(hidden_size=8, num_hidden_layers=1, num_attention_heads=2, intermediate_size=16)
+    raw["data"].update(max_tokens=40, train_window_tokens=90)
+    raw["data"]["views"].update(crop_tokens=[10, 10], crop_start_at_zero_ratio=1)
+    raw["probe"]["predictor"].update(context_tokens=30, train_targets_per_night=32)
+    raw["loss"]["contrastive"].update(
+        anchors_per_night=4, within_night_negatives=2, cross_night_negatives=3, guard_band_tokens=1
+    )
+    path = tmp_path / "short.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return load_pretrain_config(path)
+
+
+def _ten_second_batch(bundle):
+    names = [ch.name for ch in bundle.model.channels]
+    samples = _samples(bundle, lengths=(32, 31, 32))
+    for sample in samples:
+        length = sample["length"]
+        sample["probe_labels"] = torch.arange(length) // 7
+        events = torch.zeros(length, 30, dtype=torch.int8)
+        events[21, 6:22] = 1
+        sample["probe_events"] = {"ah_event": events, "arousal_coarse": events.roll(3, dims=0)}
+    return collate_nights(samples, names, ViewGenerator(bundle.data.views, names), deterministic=True)
+
+
+def test_ten_second_local_waveforms_and_forecasts_cannot_read_hidden_samples(ten_seconds):
+    batch = _ten_second_batch(ten_seconds)
+    model = Sleep2worldPretrainModel(ten_seconds.model).eval()
+    views = batch["views"]
+    original = list(model.local_waveforms(batch))
+    changed = deepcopy(batch)
+    for raw in changed["tokens"].values():
+        masks = views["waveform_mask"]
+        gaps = masks[torch.arange(masks.size(1)) < batch["length"][:, None]]
+        raw[gaps.repeat_interleave(raw.size(1) // 10, dim=1)] += 50
+    for before, after in zip(original, model.local_waveforms(changed), strict=True):
+        assert torch.equal(before[1], after[1])
+        assert not torch.equal(before[2], after[2])
+    # The first future token shares a raw 30-second epoch with the last history token.
+    crops = views["is_crop"]
+    assert (views["crop_end"][crops] == 10).all()
+    changed = deepcopy(batch)
+    for raw in changed["tokens"].values():
+        raw[10 : int(batch["length"][0])] += 50
+
+    def predictions(data):
+        hidden = model.encode_views(data)
+        return (
+            model.predict_views(hidden, views)[crops],
+            model.predict_views(hidden.unflatten(0, (-1, 2)).flip(1).flatten(0, 1), views)[crops],
+        )
+
+    with torch.no_grad():
+        for before, after in zip(predictions(batch), predictions(changed), strict=True):
+            assert torch.equal(before, after)
+
+
+def test_ten_second_objectives_reach_shared_cnn_and_checkpoint_pools_to_stage_epochs(ten_seconds, tmp_path):
+    ten_seconds.probe = None
+    module = Sleep2worldPretraining(SimpleNamespace(), ten_seconds).eval()
+    batch = _ten_second_batch(ten_seconds)
+    module._save_gradient_batch(batch)
+    _, gradients = module.shared_step(module._gradient_batch, 0, "diagnostic")
+    for name in ("masked", "future", "contrastive", "waveform"):
+        value = gradients[f"train_grad_norm_{name}"]
+        assert torch.isfinite(value) and value > 0
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss, logs = module.shared_step(batch, 0, "train")
+    terms = vars(ten_seconds.loss)
+    torch.testing.assert_close(loss, sum(t.weight * logs[f"train_{k}_loss"] for k, t in terms.items()))
+    loss.backward()
+    assert all(p.grad is None for p in module.ema_model.parameters())
+    for part in (module.model.encoder, module.model.predictor, module.model.waveform_heads):
+        assert any(p.grad is not None and torch.isfinite(p.grad).all() and p.grad.norm() > 0 for p in part.parameters())
+
+    config = ten_seconds.model
+    head = HeadConfig("classification", None, 0.0, TemporalAggConfig("mean"))
+    checkpoint = {"model_config": checkpoint_model_config(config), "state_dict": module.state_dict()}
+    path = tmp_path / "teacher.ckpt"
+    torch.save(checkpoint, path)
+    downstream = Sleep2worldDownstreamModel(
+        FinetuneModelConfig(config.channels, replace(config.backbone, chunk_attention=None), head),
+        output_dim=5,
+        is_seq=True,
+    ).eval()
+    downstream.load_pretrained_backbone(path)
+    samples = _samples(ten_seconds, lengths=(32, 31, 32))
+    raw = collate_nights(samples, list(module.model.tokenizer_mapping))
+    expected = module.ema_model.encode_night(batch).unflatten(1, (-1, 3)).mean(2)
+    torch.testing.assert_close(downstream(raw), downstream.head(expected))
+
+
+@torch.no_grad()
+def test_ten_second_validation_reports_aligned_probes_horizons_and_waveforms(ten_seconds, monkeypatch):
+    module = Sleep2worldPretraining(SimpleNamespace(), ten_seconds).eval()
+    batch = _ten_second_batch(ten_seconds)
+    logger = Mock(spec=WandbLogger)
+    module.trainer = SimpleNamespace(
+        val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=9
+    )
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    module.on_train_epoch_start()
+    module.shared_step(batch, 0, "train")
+    module.on_validation_epoch_start()
+    module.validation_step(batch, 0)
+    module.on_validation_epoch_end()
+    for channel, groups in module.channel_probes.items():
+        index = list(module.model.tokenizer_mapping).index(channel)
+        inputs = module.ema_model.night_inputs(batch, single_channels=torch.full((3, 1), index))
+        for chunk, group in groups.items():
+            features = module.ema_model.encode_inputs(*inputs, chunk_tokens=chunk)
+            expected = StageProbe("stage5", feature_planes=False)
+            expected.reset("cpu", features.size(-1))
+            expected.accumulate(features.unflatten(1, (-1, 3)).mean(2), batch["probe_labels"])
+            torch.testing.assert_close(group["stage5"].gram, expected.gram)
+            for task in ("ah_event", "arousal_coarse"):
+                assert group[task].scored_tokens == batch["length"].sum()
+        for dest in module.channel_probes:
+            assert logged[f"val_forecast_respiratory_duration_5min_{channel}_to_{dest}_mae_seconds"] < 1e-5
+    images = {c.kwargs["key"] for c in logger.log_image.call_args_list}
+    assert {"val_waveform_reconstruction", "val_waveform_zoom", "val_waveform_metrics"} <= images
+    assert "breath/val_probe_event_timeline" in images and "val_forecast_respiratory_onset" in images
+    losses = torch.stack([logged[f"val_pred_loss_h{k}"] for k in module.horizons])
+    torch.testing.assert_close(logged["val_future_loss"], losses[losses.isfinite()].mean())
+    weighted = sum(t.weight * logged[f"val_{k}_loss"] for k, t in vars(ten_seconds.loss).items())
+    torch.testing.assert_close(logged["val_loss"], weighted)
+
+
+@torch.no_grad()
+def test_ten_second_validation_ignores_distributed_padding_in_losses_and_teacher_scale(ten_seconds, monkeypatch):
+    ten_seconds.probe = None
+    ten_seconds.eval_visualizations.probe_event_timeline.enabled = False
+    batch = _ten_second_batch(ten_seconds)
+    module = Sleep2worldPretraining(SimpleNamespace(), ten_seconds).eval()
+    sampler = DistributedSampler(range(5), num_replicas=2, rank=1, shuffle=False)
+    module.trainer = SimpleNamespace(
+        val_dataloaders=SimpleNamespace(sampler=sampler), loggers=[], global_rank=1, current_epoch=0
+    )
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+
+    def validate():
+        module.on_validation_epoch_start()
+        module.validation_step(batch, 0)
+        module.on_validation_epoch_end()
+        real = batch["views"]["night"] < 2
+        expected = (batch["views"]["target_horizon"][real] > 0).sum()
+        assert module._val_horizon_totals[:, -1].sum() == expected
+        return {k: logged[k] for k in ("val_loss", "val_future_loss", "val_waveform_loss", "val_teacher_sigma_mean")}
+
+    expected = validate()
+    for raw in batch["tokens"].values():
+        raw[-batch["length"][-1] :] = 0
+    torch.testing.assert_close(validate(), expected)

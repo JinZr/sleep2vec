@@ -76,22 +76,22 @@ def render_gradients(epoch, metrics):
         return _rgb(fig)
 
 
-def render_waveforms(epoch, examples, *, zoom=False):
+def render_waveforms(epoch, examples, *, zoom=False, token_seconds=30):
     with mpl.rc_context():
         theme.use_openai_like_theme()
         fig = Figure(figsize=(12, 1.5 + 1.35 * len(examples)), layout="constrained")
-        view = "Masked intervals" if zoom else "30 s overview"
+        view = "Masked intervals" if zoom else f"{token_seconds} s overview"
         fig.suptitle(f"Epoch {epoch}   ·   Waveform reconstruction   ·   {view}", fontsize=15, fontweight="bold")
         axes = fig.subplots(len(examples), 1, squeeze=False, sharex=not zoom)[:, 0]
         for ax, (name, (target, prediction, mask)) in zip(axes, examples.items(), strict=True):
             theme.style_axes(ax, show_grid=True)
             ax.set_ylabel(name, rotation=0, ha="right", va="center", fontsize=10)
             ax.tick_params(labelsize=9, pad=3)
-            dt = 30 / len(target)
+            dt = token_seconds / len(target)
             time = (np.arange(len(target)) + 0.5) * dt
             gap = np.flatnonzero(mask)
             start, end = gap[0] * dt, (gap[-1] + 1) * dt
-            left, right = (max(0, start - 1), min(30, end + 1)) if zoom else (0, 30)
+            left, right = (max(0, start - 1), min(token_seconds, end + 1)) if zoom else (0, token_seconds)
             visible = (time >= left) & (time < right)
             ax.set_xlim(left, right)
             ax.margins(y=0.15)
