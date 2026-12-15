@@ -7,6 +7,51 @@ from sleep2world.visualization import theme
 from sleep2world.visualization.events import _TEAL, _TITLES, _rgb
 
 
+def render_clinical_forecast(epoch, probe, metrics, task):
+    titles = {
+        "stage_transition": "Any stage transition",
+        "respiratory_onset": "Apnea / hypopnea onset after 5 clear minutes",
+        "respiratory_duration": "First new event · Complete duration",
+        "respiratory_burden": "Total event seconds",
+    }
+    ranking = task in ("stage_transition", "respiratory_onset")
+    measures = (
+        [("night_auprc", "Mean within-night AUPRC")] if ranking else [("mae_seconds", "MAE (s) · lower is better")]
+    )
+    if task == "respiratory_onset":
+        measures.append(("pooled_specificity_at_90_sensitivity", "Pooled specificity at ≥90% sensitivity"))
+    routes = [(src, dst) for src in probe.channels for dst in probe.channels]
+    prefix = f"val_forecast_{task}_5min_"
+    with mpl.rc_context():
+        theme.use_openai_like_theme()
+        fig = Figure(figsize=(7 * len(measures) + 2, 2.0 + 0.72 * len(routes)), layout="constrained")
+        axes = fig.subplots(1, len(measures), squeeze=False)[0]
+        fig.suptitle(f"Epoch {epoch}   ·   Next 5 min   ·   {titles[task]}", fontsize=14, fontweight="bold")
+        for ax, (metric, label) in zip(axes, measures, strict=True):
+            theme.style_axes(ax, show_grid=False)
+            ax.set_title(label, fontsize=11)
+            y = np.arange(len(routes))
+            ax.set_yticks(y, [f"{src} -> {dst}" for src, dst in routes], fontsize=10)
+            for method, offset, color in (("Forecast", -0.18, _TEAL), ("Copy", 0.18, "#9197AB")):
+                values = []
+                for src, dst in routes:
+                    key = f"to_{dst}" if method == "Forecast" else "copy"
+                    values.append(metrics[f"{prefix}{src}_{key}_{metric}"])
+                bars = ax.barh(y + offset, np.nan_to_num(values, nan=0), height=0.32, color=color, label=method)
+                labels = [f"{v:.3f}" if np.isfinite(v) else "N/A" for v in values]
+                ax.bar_label(bars, labels=labels, padding=4, fontsize=9)
+            ax.invert_yaxis()
+            ax.set_xlim(0, 1.15 if ranking else max(ax.get_xlim()[1] * 1.15, 1))
+        theme.add_openai_legend(axes[-1], loc="lower right", bbox_to_anchor=(1, 1.09), fontsize=9)
+        # Every route sees the same windows, including the same exclusions for missing labels.
+        key = prefix + probe.channels[0] + "_"
+        support = f"{metrics[key + 'windows']:,.0f} windows"
+        if ranking:
+            support += f"   ·   {metrics[key + 'eligible_nights']:.0f} nights with both classes for AUPRC"
+        fig.supxlabel(support, fontsize=10)
+        return _rgb(fig)
+
+
 def render_forecast(epoch, probe, metrics):
     leads = sorted(probe.cfg.lead_tokens)
     x = np.arange(len(leads))

@@ -219,13 +219,33 @@ def test_wandb_hides_details_without_filtering_metric_history():
         "breath/val_probe_stage5_accuracy",
         "heartbeat/val_probe_ah_event_auroc",
         "heartbeat/train_teacher_chunk1_effective_rank",
+        "val_forecast_stage_transition_5min_breath_to_heartbeat_night_auprc",
     }
     metrics = {name: i * 0.01 for i, name in enumerate(sorted(overview | details))}
     metrics["breath/val_probe_event_timeline"] = [Mock()]
+    metrics["val_forecast_stage_transition"] = [Mock()]
+    sections = {
+        "val_pred_skill": "Predictor/val_pred_skill",
+        "val_teacher_sigma_mean": "Teacher/val_teacher_sigma_mean",
+        "breath/val_probe_stage5_macro_f1": "Teacher/breath_val_probe_stage5_macro_f1",
+        "heartbeat/val_probe_ah_event_chunk1_auprc": "Teacher/heartbeat_val_probe_ah_event_chunk1_auprc",
+        "val_probe_stage5_forecast_lead4_macro_f1": "Predictor/val_probe_stage5_forecast_lead4_macro_f1",
+        "breath/val_probe_stage5_accuracy": "Teacher/breath_val_probe_stage5_accuracy",
+        "heartbeat/val_probe_ah_event_auroc": "Teacher/heartbeat_val_probe_ah_event_auroc",
+        "heartbeat/train_teacher_chunk1_effective_rank": "Teacher/heartbeat_train_teacher_chunk1_effective_rank",
+        "breath/val_probe_event_timeline": "Teacher/breath_val_probe_event_timeline",
+        "val_forecast_stage_transition": "Predictor/val_forecast_stage_transition",
+        "val_forecast_stage_transition_5min_breath_to_heartbeat_night_auprc": (
+            "Predictor/val_forecast_stage_transition_5min_breath_to_heartbeat_night_auprc"
+        ),
+    }
+    original = metrics.copy()
+    expected = {sections.get(key, key): value for key, value in metrics.items()}
     for step in (5, 10):
         logger.log_metrics(metrics, step=step)
-        run.log.assert_called_with({**metrics, "trainer/global_step": step})
+        run.log.assert_called_with({**expected, "trainer/global_step": step})
+        assert metrics == original
     assert run.define_metric.call_count == len(details)
-    assert {call.args[0] for call in run.define_metric.call_args_list} == details
+    assert {call.args[0] for call in run.define_metric.call_args_list} == {sections.get(key, key) for key in details}
     for call in run.define_metric.call_args_list:
         assert call.kwargs == dict(step_metric="trainer/global_step", step_sync=True, hidden=True)

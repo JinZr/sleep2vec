@@ -27,7 +27,7 @@ Each night supplies two distinct channels A and B drawn uniformly without replac
 
 One predictor adds the requested target channel’s embedding to each mask token. This adds 4,224 trainable parameters for 11 channels and a predictor width of 384. `pred_loss` averages `self_pred_loss` and `cross_pred_loss` equally. The supplied weights give each term 0.5 and InfoNCE 0.25. Positives use opposite channels at the same physical time, with at least one crop. The anchor budget applies once per night. The teacher scale, persistence and night mean all refer to the **target** channel. The horizon metrics average both prediction directions and both tasks.
 
-With `model.cross_modal`, an enabled probe requires `probe.input_channels`. Each listed channel must be present in every probe night. The example fits independent offline and causal probes for `breath` and `heartbeat`, with separate scalars and images under `breath/` and `heartbeat/`. These probes measure current states. The existing `probe.forecast` and downstream forecast/infill predictors lack a target-channel input. Use encoder-only downstream initialization. Single-channel training leaves the channel attention keys untrained, so a fused downstream readout needs its own validation.
+With `model.cross_modal`, an enabled probe requires `probe.input_channels`. Each listed channel must be present in every probe night. The example fits independent offline and causal probes for `breath` and `heartbeat`. Its [five-minute forecast probes](#cross-modal-five-minute-probes) also score each source against both target channels. For downstream initialization use the encoder alone. The downstream forecast/infill predictors lack a target-channel input, and single-channel training leaves the channel attention keys untrained, so a fused downstream readout needs its own validation.
 
 ## Backbone change
 
@@ -111,6 +111,8 @@ Pretraining and adaptation run for the full `--epochs` and keep a checkpoint aft
 
 For pretraining, W&B automatic plots prioritize total losses, validation prediction losses, both aggregate skills, teacher scale and floor fraction, contrastive accuracy, staging macro-F1 and event AUPRC. Per-pair scores, horizon details and secondary probe metrics remain in W&B history and the Lightning CSV. Add them to the workspace manually for diagnosis. Image logging follows `eval_visualizations`.
 
+W&B groups current-state probes and teacher diagnostics under `Teacher/`, and future probes and prediction skills under `Predictor/`. For example, the CSV column `breath/val_probe_stage5_macro_f1` appears in W&B as `Teacher/breath_val_probe_stage5_macro_f1`. Metric names below refer to Lightning and CSV. This grouping applies only to pretraining.
+
 For each sampled future horizon, validation compares the predictor with a persistence baseline that copies the teacher state at the crop's last time step. Both losses use the same teacher, targets, and per-night scale. Skill is one minus the ratio of their loss sums across all validation targets and ranks for that horizon. `val_pred_skill` averages the skills of horizons with observations. A positive skill means the predictor improves on persistence, a comparison that stays interpretable as the EMA target changes.
 
 The night-mean baseline predicts the same teacher state at every target position by averaging all valid tokens in that night. It is an oracle reference because it uses the whole night, including future tokens. A `val_pred_skill_vs_night_mean` near zero means the predictor gains little on average over that time-constant prediction, even when its skill against persistence is large.
@@ -169,9 +171,26 @@ Each switch controls images independently. Turning off all three keeps the scala
 
 Curves and timelines include the offline readout and the optional chunked readout. Only a chunk size of one is labelled causal.
 
+### Cross-modal five-minute probes
+
+In the [cross-modal recipe](../configs/sleep2world/sleep2world_cross_modal_pretrain.yaml), the optional `probe.forecast` block requires `stage5`, `ah_event`, `lead_tokens: [10]` and at least ten history tokens. It uses the five required sampling fields described below. Remove this block and `eval_visualizations.probe_forecast` to keep current-state probes alone.
+
+The recipe samples up to four training windows and 32 fixed validation windows per night, shared across all routes. The EMA encoder reads a single channel for 60 tokens (30 minutes), with full attention confined to that truncated history. The EMA predictor receives only this history, positions and the target channel ID. Each Forecast head reads the mean of all ten predicted vectors. Each Copy head reads the last encoded source token, shared across destinations. Independent ridge heads fit each epoch on training labels without gradients. Binary readouts are ranking scores, not calibrated risks.
+
+| Predictor panel | Label over the next five minutes | Validation metric |
+| --- | --- | --- |
+| Stage transition | Any change from the last observed stage through the next ten labels, including a change followed by a return | Mean within-night average precision |
+| Respiratory onset | Any positive `ah_event` second, conditional on 300 fully scored, event-free seconds before the cutoff | Mean within-night average precision and pooled specificity at ≥90% sensitivity |
+| Respiratory duration | Length of the first new contiguous run of positive seconds starting in the window, conditional on an observed start and end | MAE in seconds |
+| Respiratory burden | Count of positive seconds inside the window, including ongoing events and zero-event windows | MAE in seconds |
+
+Stage transitions require all eleven stage labels. Respiratory probes require a fully scored 300-second future raster. Duration follows the first new onset (0 to 1) until the next scored zero, even beyond the window. It excludes censored events and never bridges unscored gaps. It uses raw label runs without the AHI index's merging or duration filters. Burden predictions are bounded to 0–300 seconds and duration predictions to nonnegative values.
+
+Night averages include only nights with both classes. Specificity is a descriptive point on the pooled validation ROC, not a frozen alarm threshold. MAE pools eligible windows. The CSV includes support counts and route metrics such as `val_forecast_stage_transition_5min_breath_to_heartbeat_night_auprc` and `val_forecast_stage_transition_5min_breath_copy_night_auprc`. Enabling `eval_visualizations.probe_forecast` logs one comparison image per task per epoch across all routes. Disabling images retains the scalars.
+
 ### Online forecast probes
 
-Add the optional `probe.forecast` block to pretraining or adaptation to compare future staging and events on the same validation tokens. All five fields inside it are required. The W&B image is optional and defaults off.
+For models without `model.cross_modal`, add the optional `probe.forecast` block to pretraining or adaptation to compare future staging and events on the same validation tokens. All five fields inside it are required. The W&B image is optional and defaults off.
 
 ```yaml
 probe:

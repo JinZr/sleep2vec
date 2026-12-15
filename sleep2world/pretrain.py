@@ -42,17 +42,27 @@ class PretrainWandbLogger(WandbLogger):
 
     @rank_zero_only
     def log_metrics(self, metrics, step=None):
-        for key, value in metrics.items():
-            if key in self._hidden or key in self._overview or not isinstance(value, (float, int, torch.Tensor)):
+        grouped = {}
+        for raw, value in metrics.items():
+            name = raw.split("/", 1)[-1] if not raw.startswith(("train_", "val_")) else raw
+            # Keep one W&B section per role, without changing Lightning or CSV metric keys.
+            key = raw
+            if name.startswith(("val_forecast_", "val_pred_skill")) or (
+                name.startswith("val_probe_") and any(part in name for part in ("_forecast", "_lead", "_matched"))
+            ):
+                key = "Predictor/" + raw.replace("/", "_")
+            elif name.startswith(("val_probe_", "train_teacher_", "val_teacher_")):
+                key = "Teacher/" + raw.replace("/", "_")
+            grouped[key] = value
+            if key in self._hidden or raw in self._overview or not isinstance(value, (float, int, torch.Tensor)):
                 continue
-            name = key.split("/", 1)[-1] if not key.startswith(("train_", "val_")) else key
             if not name.startswith(("train_", "val_")):
                 continue
-            if name.startswith("val_probe_") and name.endswith(("_macro_f1", "_auprc")) and "lead" not in name:
+            if key.startswith("Teacher/") and name.endswith(("_macro_f1", "_auprc")):
                 continue
             self.experiment.define_metric(key, step_metric="trainer/global_step", step_sync=True, hidden=True)
             self._hidden.add(key)
-        super().log_metrics(metrics, step=step)
+        super().log_metrics(grouped, step=step)
 
 
 def sleep2world_pretrain(args, *, adapt_config=None):

@@ -38,7 +38,7 @@ from sleep2world.config import (
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.views import ViewGenerator
 from sleep2world.downstream_model import Sleep2worldDownstreamModel
-from sleep2world.forecast_probe import ForecastProbe, sample_targets
+from sleep2world.forecast_probe import ClinicalForecastProbe, ForecastProbe, clinical_targets, sample_targets
 from sleep2world.losses import (
     ContrastiveSample,
     latent_prediction_loss,
@@ -2305,6 +2305,8 @@ def test_cross_modal_target_channels_and_checkpoint_order(cross_modal, tmp_path)
 
 @torch.no_grad()
 def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_modal, monkeypatch):
+    cross_modal.probe.forecast = None
+    cross_modal.eval_visualizations.probe_forecast.enabled = False
     samples = _samples(cross_modal, lengths=(12, 10, 11))
     for sample in samples:
         sample["probe_labels"] = torch.arange(sample["length"]) % 5
@@ -2353,6 +2355,127 @@ def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_mo
     del samples[0]["tokens"]["heartbeat"]
     with pytest.raises(ValueError, match="heartbeat"):
         model.shared_step(_batch(cross_modal, samples), 0, "train")
+
+
+def test_clinical_targets_include_transient_stage_changes_and_censor_incomplete_events():
+    stages = torch.full((9, 21), 2)
+    stages[0, 12:14] = 1
+    stages[1, 10:] = 3
+    stages[2, 14] = -1
+    stages[3, 9] = -1
+    events = torch.zeros(9, 630, dtype=torch.int8)
+    events[0, 365:383] = events[0, 486:510] = 1
+    events[1, 588:611] = 1
+    events[2, 588:600] = 1
+    events[2, 600:] = -1
+    events[3, 295:310] = 1
+    events[3, 320:335] = 1
+    events[4, 0] = -1
+    events[5, 300:311] = 1
+    events[6, 599] = -1
+    events[7, 301:313] = events[7, 588:] = 1
+    batch = {"probe_labels": stages, "probe_events": {"ah_event": events.view(9, 21, 30)}}
+    y = clinical_targets(batch, torch.arange(9), torch.full((9,), 19))
+    assert y["stage_transition"].tolist() == [1, 1, -1, -1, 0, 0, 0, 0, 0]
+    assert y["respiratory_onset"].tolist() == [1, 1, 1, -1, -1, 1, -1, 1, 0]
+    assert y["respiratory_burden"].tolist() == [42, 12, 12, 25, 0, 11, -1, 24, 0]
+    assert y["respiratory_duration"].tolist() == [18, 23, -1, 15, -1, 11, -1, 12, -1]
+
+
+@pytest.mark.parametrize("attention", ["full", "causal"])
+@torch.no_grad()
+def test_clinical_forecast_uses_only_history_and_predicts_all_ten_tokens(cross_modal, attention):
+    cross_modal.probe.forecast = ForecastProbeConfig(10, [10], attention, 1, 1)
+    probe = ClinicalForecastProbe(cross_modal.probe, 0)
+    teacher = Sleep2worldPretrainModel(cross_modal.model).eval()
+    samples = _samples(cross_modal, lengths=(21, 21))
+    night = torch.arange(2)
+    target = torch.full_like(night, 20)
+    source = torch.ones(2, 1, dtype=torch.long)
+    inputs = teacher.night_inputs(_batch(cross_modal, samples), single_channels=source)[0]
+    actual = probe._features(teacher, inputs, night, target)
+    visible = torch.arange(1, 11).expand(2, -1)
+    hidden = teacher.encode_inputs(
+        inputs[:, 1:11], visible, torch.ones_like(visible, dtype=torch.bool), 1 if attention == "causal" else None
+    )
+    assert torch.equal(actual[None], hidden[:, -1])
+    for index, dest in enumerate(["heartbeat", "breath"]):
+        lengths = torch.full_like(night, 10)
+        block = teacher.predictor(
+            hidden, visible, lengths, visible + 10, lengths, target_channel=torch.full_like(night, index)
+        )
+        assert torch.equal(actual[dest], block.mean(1))
+    for sample in samples:
+        sample["tokens"]["breath"][11:].normal_()
+        sample["tokens"]["heartbeat"].normal_()
+    perturbed = teacher.night_inputs(_batch(cross_modal, samples), single_channels=source)[0]
+    after = probe._features(teacher, perturbed, night, target)
+    for key in actual:
+        assert torch.equal(actual[key], after[key])
+
+
+def test_clinical_forecast_scores_and_images_use_frozen_training_heads(cross_modal, monkeypatch):
+    cross_modal.probe.forecast = ForecastProbeConfig(10, [10], "full", 32, 32)
+    samples = _samples(cross_modal, lengths=(32, 32, 32))
+    for sample in samples:
+        sample["probe_labels"] = torch.full((32,), 2)
+        sample["probe_labels"][21:23] = 1
+        events = torch.zeros(32, 30, dtype=torch.int8)
+        events[21, :16] = 1
+        sample["probe_events"] = {"ah_event": events, "arousal_coarse": events.clone()}
+    batch = _batch(cross_modal, samples)
+    model = Sleep2worldPretraining(SimpleNamespace(), cross_modal).eval()
+    logger = Mock(spec=WandbLogger)
+    model.trainer = SimpleNamespace(
+        val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=2, global_step=9
+    )
+    logged = {}
+    monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
+    model.on_train_epoch_start()
+    model.shared_step(batch, 0, "train")
+    probe = model.forecast_probe
+    for (src, dest, task), (gram, sums) in probe.stats.items():
+        assert not gram.requires_grad and not sums.requires_grad
+        if task == "respiratory_duration":
+            assert gram[-1, -1] == 30 and sums[0, -1] == 480
+    model.on_validation_epoch_start()
+    weights = {key: w.clone() for key, w in probe.weights.items()}
+    batch["probe_events"]["ah_event"][:, 21, 16:20] = 1
+    model.validation_step(batch, 0)
+    model.on_validation_epoch_end()
+    assert not probe.stats
+    assert all(torch.equal(weights[k], v) for k, v in probe.weights.items())
+    for src in ("breath", "heartbeat"):
+        for method in ("copy", "to_breath", "to_heartbeat"):
+            duration = f"val_forecast_respiratory_duration_5min_{src}_"
+            assert logged[duration + "windows"] == 30
+            assert logged[duration + method + "_mae_seconds"] == pytest.approx(4)
+            for task in ("stage_transition", "respiratory_onset"):
+                prefix = f"val_forecast_{task}_5min_{src}_"
+                assert logged[prefix + "eligible_nights"] == 3
+                assert 0 <= logged[prefix + method + "_night_auprc"] <= 1
+    keys = [c.kwargs["key"] for c in logger.log_image.call_args_list if c.kwargs["key"].startswith("val_forecast_")]
+    assert keys == ["val_forecast_" + task for task in probe.tasks]
+
+
+def test_clinical_scoring_keeps_night_denominators_and_undefined_durations(cross_modal):
+    probe = ClinicalForecastProbe(cross_modal.probe, 0)
+    records = []
+    for src in probe.channels:
+        for values in ([1, 0], [0, 1], [0, 0]):
+            record = {}
+            for task in probe.tasks:
+                record[task] = np.array([-1, -1] if task == "respiratory_duration" else values)
+                for dest in [None, *probe.channels]:
+                    record[dest, task] = np.array([0.8, 0.3])
+            records.append((src, record))
+    metrics = probe._score_records(records)
+    prefix = "val_forecast_respiratory_onset_5min_breath_"
+    assert metrics[prefix + "windows"] == 6
+    assert metrics[prefix + "eligible_nights"] == 2
+    assert metrics[prefix + "copy_night_auprc"] == pytest.approx(0.75)
+    assert metrics[prefix + "to_heartbeat_pooled_specificity_at_90_sensitivity"] == 0
+    assert np.isnan(metrics["val_forecast_respiratory_duration_5min_breath_copy_mae_seconds"])
 
 
 def test_cross_modal_cnn_reuses_student_views_for_both_predictions_under_autocast(cross_modal, monkeypatch):

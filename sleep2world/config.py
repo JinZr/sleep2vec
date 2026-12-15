@@ -537,11 +537,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
 
     if probe is not None and "input_channels" in root["probe"]:
         check_channels(probe.input_channels, "probe.input_channels")
-    if model.cross_modal and probe is not None:
-        if probe.input_channels is None:
-            raise ValueError("model.cross_modal requires probe.input_channels for independent single-channel probes.")
-        if "forecast" in root["probe"]:
-            raise ValueError("probe.forecast has no target channel for model.cross_modal.")
+    if model.cross_modal and probe is not None and probe.input_channels is None:
+        raise ValueError("model.cross_modal requires probe.input_channels for independent single-channel probes.")
     data = _keys(root["data"], "data", ("max_tokens", "views"))
     hierarchy = model.backbone.hierarchy
     if hierarchy is None:
@@ -625,6 +622,13 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         _positive_int(probe.chunk_tokens, "probe.chunk_tokens")
     if probe is not None and "forecast" in root["probe"]:
         forecast = _construct(ForecastProbeConfig, root["probe"]["forecast"], "probe.forecast")
+        if model.cross_modal:
+            if probe.label_name != "stage5" or "ah_event" not in probe.events:
+                raise ValueError(
+                    "Cross-modal probe.forecast requires probe.label_name stage5 and ah_event in probe.events."
+                )
+            if forecast.lead_tokens != [10] or forecast.context_tokens < 10:
+                raise ValueError("Cross-modal probe.forecast requires lead_tokens: [10] and context_tokens >= 10.")
         if forecast.context_tokens + max(forecast.lead_tokens) > data_config.max_tokens:
             raise ValueError("probe.forecast.context_tokens plus the longest lead must not exceed data.max_tokens.")
         probe.forecast = forecast

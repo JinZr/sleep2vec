@@ -907,6 +907,8 @@ def test_cross_modal_recipe_keeps_temporal_sampling_and_requires_unambiguous_cha
     assert cfg.model.predictor == baseline.model.predictor
     assert cfg.loss == baseline.loss
     assert cfg.probe.input_channels == ["breath", "heartbeat"]
+    assert vars(cfg.probe.forecast) == {**FORECAST_PROBE, "lead_tokens": [10]}
+    assert cfg.eval_visualizations.probe_forecast.enabled
     assert vars(cfg.data.views) == {
         name: value
         for name, value in vars(baseline.data.views).items()
@@ -929,3 +931,20 @@ def test_cross_modal_recipe_keeps_temporal_sampling_and_requires_unambiguous_cha
     check.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="input_channels"):
         load_pretrain_config(check)
+
+
+@pytest.mark.parametrize(
+    "setting,value",
+    [("forecast.lead_tokens", [4, 20, 60]), ("forecast.context_tokens", 9), ("label_name", "stage4"), ("events", [])],
+)
+def test_clinical_forecast_requires_five_minute_windows_and_labels(tmp_path, setting, value):
+    raw = yaml.safe_load(CONFIG_PATH.with_name("sleep2world_cross_modal_pretrain.yaml").read_text())
+    block = raw["probe"]
+    *parents, name = setting.split(".")
+    for key in parents:
+        block = block[key]
+    block[name] = value
+    path = tmp_path / "clinical.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="probe.forecast"):
+        load_pretrain_config(path)

@@ -1,7 +1,7 @@
 import zlib
 
 import numpy as np
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 import torch
 import torch.nn.functional as F
 
@@ -27,7 +27,7 @@ def sample_targets(ids, lengths, config, *, val_seed, train_epoch):
     return indices
 
 
-def forecast_features(teacher, inputs, night, target, config, lead):
+def _forecast_history(teacher, inputs, night, target, config, lead):
     # Only token-local inputs are shared with the full-night pass. Re-encode each history independently.
     h = config.context_tokens
     chunk = 1 if config.attention == "causal" else None
@@ -37,8 +37,25 @@ def forecast_features(teacher, inputs, night, target, config, lead):
     hidden = teacher.encode_inputs(
         inputs[night[:, None], visible], visible, torch.ones_like(visible, dtype=torch.bool), chunk
     )
-    output = teacher.predictor(hidden, visible, torch.full_like(night, h), future, torch.full_like(night, lead))
+    return hidden, visible, torch.full_like(night, h), future, torch.full_like(night, lead)
+
+
+def forecast_features(teacher, inputs, night, target, config, lead):
+    history = _forecast_history(teacher, inputs, night, target, config, lead)
+    hidden = history[0]
+    output = teacher.predictor(*history)
     return hidden[:, -1].clone(), output
+
+
+def _forecast_windows(batch, count, config, val_seed, train_epoch):
+    length = batch["length"][:count]
+    selected = sample_targets(batch["id"][:count], length, config, val_seed=val_seed, train_epoch=train_epoch)
+    sizes = [len(row) for row in selected]
+    if not sum(sizes):
+        return None
+    target = torch.cat(selected).to(length.device)
+    night = torch.arange(count).repeat_interleave(torch.tensor(sizes)).to(length.device)
+    return night, target, sizes
 
 
 def _stage_metrics(y, pred, names):
@@ -166,14 +183,10 @@ class ForecastProbe:
         length = batch["length"][:count]
         if train_epoch is None:
             self._teacher_distances(full[:count], length, sigma[:count])
-        selected = sample_targets(
-            batch["id"][:count], length, self.cfg, val_seed=self.val_seed, train_epoch=train_epoch
-        )
-        sizes = [len(row) for row in selected]
-        if not sum(sizes):
+        windows = _forecast_windows(batch, count, self.cfg, self.val_seed, train_epoch)
+        if windows is None:
             return
-        target = torch.cat(selected).to(length.device)
-        night = torch.arange(count).repeat_interleave(torch.tensor(sizes)).to(length.device)
+        night, target, sizes = windows
         stages = batch["probe_labels"]
         labels = {self.stage: stages[night, target]}
         for name in self.events:
@@ -254,24 +267,159 @@ class ForecastProbe:
         return {key: float(value) for key, value in metrics.items()}
 
     def metrics(self):
-        rank, size = get_rank_world_size()
-        records = self.records
+        _, size = get_rank_world_size()
         if size > 1:
             for totals in (self.distances, self.moments):
                 torch.distributed.all_reduce(totals)
-            gathered = [None] * size if rank == 0 else None
-            torch.distributed.gather_object(records, gathered, dst=0)
-            if rank == 0:
-                records = [r for part in gathered for r in part]
-        results = [self._score_records(records) if rank == 0 and records else None]
-        if size > 1:
-            torch.distributed.broadcast_object_list(results, src=0)
-        metrics = results[0]
-        if metrics is None:
-            raise ValueError("probe.forecast: no validation night covers the context and longest lead.")
+        metrics = _forecast_metrics(self.records, self._score_records)
         for lag, (total, count) in zip(TEACHER_LAGS, self.distances):
             metrics[f"val_teacher_lag{lag}_distance"] = total / count
         for lead, (pred, target, covariance) in zip(self.cfg.lead_tokens, self.moments):
             metrics[f"val_forecast_lead{lead}_variance_ratio"] = pred / target
             metrics[f"val_forecast_lead{lead}_regression_slope"] = covariance / pred
         return metrics
+
+
+def _forecast_metrics(records, score_records):
+    rank, size = get_rank_world_size()
+    if size > 1:
+        gathered = [None] * size if rank == 0 else None
+        torch.distributed.gather_object(records, gathered, dst=0)
+        if rank == 0:
+            records = [r for part in gathered for r in part]
+    results = [score_records(records) if rank == 0 and records else None]
+    if size > 1:
+        torch.distributed.broadcast_object_list(results, src=0)
+    if results[0] is None:
+        raise ValueError("probe.forecast: no validation night covers the context and longest lead.")
+    return results[0]
+
+
+def clinical_targets(batch, night, target):
+    """Score the ten future tokens ending at target. Missing and censored labels use -1."""
+    cutoff = target - 10
+    stages = batch["probe_labels"][night[:, None], cutoff[:, None] + torch.arange(11, device=target.device)]
+    changed = (stages[:, 1:] != stages[:, :-1]).any(1)
+    events = batch["probe_events"]["ah_event"].flatten(1)
+    start = (cutoff + 1) * 30
+    seconds = start[:, None] + torch.arange(300, device=target.device)
+    past = events[night[:, None], seconds - 300]
+    future = events[night[:, None], seconds]
+    valid = (future >= 0).all(1)
+    clear = (past == 0).all(1)
+    burden = (future == 1).sum(1)
+
+    # Count a new run of ones only after a scored zero. Follow it beyond the window
+    # for the duration label, but never count those extra seconds towards burden.
+    previous = torch.cat((past[:, -1:], future[:, :-1]), dim=1)
+    starts = (previous == 0) & (future == 1)
+    first = start + starts.long().argmax(1)
+    padded = F.pad(events, (0, 1), value=-1)
+    index = torch.arange(padded.size(1), device=target.device)
+    stops = torch.where(padded != 1, index, padded.size(1)).flip(1).cummin(1).values.flip(1)
+    stop = stops[night, first]
+    complete = valid & (past[:, -1] >= 0) & starts.any(1) & (padded[night, stop] == 0)
+    return {
+        "stage_transition": changed.long().masked_fill((stages < 0).any(1), -1),
+        "respiratory_onset": (burden > 0).long().masked_fill(~(valid & clear), -1),
+        "respiratory_duration": (stop - first).masked_fill(~complete, -1),
+        "respiratory_burden": burden.masked_fill(~valid, -1),
+    }
+
+
+class ClinicalForecastProbe:
+    tasks = ("stage_transition", "respiratory_onset", "respiratory_duration", "respiratory_burden")
+
+    def __init__(self, probe_config, val_seed, *, plot=False):
+        self.cfg = probe_config.forecast
+        self.channels = probe_config.input_channels
+        self.val_seed = val_seed
+        self.plot = plot
+
+    def reset(self, device, hidden_size):
+        self.stats = {}
+        for source in self.channels:
+            for dest in [None, *self.channels]:
+                for task in self.tasks:
+                    gram = torch.zeros(hidden_size + 1, hidden_size + 1, device=device, dtype=torch.float64)
+                    self.stats[source, dest, task] = gram, gram.new_zeros(1, hidden_size + 1)
+
+    def fit(self):
+        self.weights = {key: fit_ridge(*stats, f"probe.forecast {key}") for key, stats in self.stats.items()}
+        self.stats.clear()
+        self.records = []
+
+    def _features(self, teacher, inputs, night, target):
+        parts = {dest: [] for dest in [None, *self.channels]}
+        names = list(teacher.tokenizer_mapping)
+        for rows, positions in zip(night.split(128), target.split(128), strict=True):
+            history = _forecast_history(teacher, inputs, rows, positions, self.cfg, 10)
+            parts[None].append(history[0][:, -1].clone())
+            for dest in self.channels:
+                channel = torch.full_like(rows, names.index(dest))
+                block = teacher.predictor(*history, target_channel=channel)
+                parts[dest].append(block.float().mean(1))
+        return {dest: torch.cat(rows) for dest, rows in parts.items()}
+
+    @torch.no_grad()
+    def update(self, teacher, inputs, batch, count, source, *, train_epoch):
+        windows = _forecast_windows(batch, count, self.cfg, self.val_seed, train_epoch)
+        if windows is None:
+            return
+        night, target, sizes = windows
+        labels = clinical_targets(batch, night, target)
+        values = dict(labels)
+        for dest, hidden in self._features(teacher, inputs, night, target).items():
+            x = F.pad(hidden.double(), (0, 1), value=1)
+            for task, y in labels.items():
+                key = source, dest, task
+                if train_epoch is not None:
+                    valid = y >= 0
+                    gram, sums = self.stats[key]
+                    rows = x[valid]
+                    gram.addmm_(rows.T, rows)
+                    sums.addmm_(y[valid].double()[None], rows)
+                else:
+                    values[dest, task] = (x @ self.weights[key])[:, 0]
+        if train_epoch is None:
+            arrays = {k: v.cpu().numpy() for k, v in values.items()}
+            offset = 0
+            for size in sizes:
+                if size:
+                    self.records.append((source, {k: v[offset : offset + size] for k, v in arrays.items()}))
+                    offset += size
+
+    def _score_records(self, records):
+        metrics = {}
+        for source in self.channels:
+            rows = [record for channel, record in records if channel == source]
+            data = {key: np.concatenate([r[key] for r in rows]) for key in rows[0]}
+            nights = np.repeat(np.arange(len(rows)), [len(r["stage_transition"]) for r in rows])
+            for task in self.tasks:
+                valid = data[task] >= 0
+                truth = data[task][valid]
+                prefix = f"val_forecast_{task}_5min_{source}_"
+                metrics[prefix + "windows"] = int(valid.sum())
+                scores = {"copy": data[None, task][valid]}
+                scores.update({f"to_{dest}": data[dest, task][valid] for dest in self.channels})
+                if task in ("stage_transition", "respiratory_onset"):
+                    metrics.update(_event_metrics(truth, scores, nights[valid], prefix, prefix))
+                    if task == "respiratory_onset":
+                        for name, score in scores.items():
+                            specificity = np.nan
+                            if len(np.unique(truth)) == 2:
+                                fpr, tpr, _ = roc_curve(truth, score, drop_intermediate=False)
+                                specificity = 1 - fpr[tpr >= 0.9][0]
+                            metrics[prefix + name + "_pooled_specificity_at_90_sensitivity"] = specificity
+                else:
+                    for name, score in scores.items():
+                        seconds = np.maximum(score, 0)
+                        if task == "respiratory_burden":
+                            seconds = seconds.clip(max=300)
+                        metrics[prefix + name + "_mae_seconds"] = (
+                            np.abs(seconds - truth).mean() if len(truth) else np.nan
+                        )
+        return {key: float(value) for key, value in metrics.items()}
+
+    def metrics(self):
+        return _forecast_metrics(self.records, self._score_records)

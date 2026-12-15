@@ -97,8 +97,15 @@ probe:
   input_channels: [breath, heartbeat]
   chunk_tokens: 1
   events: [arousal_coarse, ah_event]
+  forecast:
+    context_tokens: 60
+    lead_tokens: [10]
+    attention: full
+    train_targets_per_night: 4
+    val_targets_per_night: 32
 eval_visualizations:
   contrastive_heatmap: {enabled: true}
   probe_feature_planes: {enabled: true}
   probe_event_curves: {enabled: true}
   probe_event_timeline: {enabled: true}
+  probe_forecast: {enabled: true}

@@ -9,7 +9,7 @@ import yaml
 from sleep2world.averagings import build_model_averager
 from sleep2world.checkpoints import checkpoint_model_config, validate_pretrain_resume_checkpoint
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
-from sleep2world.forecast_probe import ForecastProbe
+from sleep2world.forecast_probe import ClinicalForecastProbe, ForecastProbe
 from sleep2world.hierarchy_diagnostics import (
     SlotDiagnostics,
     WaveformDiagnostics,
@@ -62,7 +62,8 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.probe_channels = config_bundle.probe.input_channels if config_bundle.probe is not None else None
         if config_bundle.probe is not None:
             if config_bundle.probe.forecast is not None:
-                self.forecast_probe = ForecastProbe(
+                probe_type = ClinicalForecastProbe if self.model_config.cross_modal else ForecastProbe
+                self.forecast_probe = probe_type(
                     config_bundle.probe, self.val_seed, plot=config_bundle.eval_visualizations.probe_forecast.enabled
                 )
             self.event_timeline = (
@@ -226,7 +227,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 batch = {**batch, "available_channel_mask": available & columns}
                 inputs = teacher.night_inputs(batch)
             full_target = teacher.encode_inputs(*inputs)
-            if self.forecast_probe is not None:
+            if self.forecast_probe is not None and not channel:
                 sigma = teacher_sigma(full_target, batch["length"]).clamp_min(self.prediction_cfg.sigma_floor)
 
         if channel and timelines is not None:
@@ -248,15 +249,13 @@ class Sleep2worldPretraining(pl.LightningModule):
                     probe.score(features[:count], labels[:count], timelines=timelines)
             del features
         if self.forecast_probe is not None:
-            self.forecast_probe.update(
-                teacher,
-                inputs[0],
-                full_target,
-                batch,
-                count,
-                sigma,
-                train_epoch=self.current_epoch if prefix == "train" else None,
-            )
+            train_epoch = self.current_epoch if prefix == "train" else None
+            if channel:
+                self.forecast_probe.update(teacher, inputs[0], batch, count, channel, train_epoch=train_epoch)
+            else:
+                self.forecast_probe.update(
+                    teacher, inputs[0], full_target, batch, count, sigma, train_epoch=train_epoch
+                )
 
     def shared_step(self, batch, batch_idx, prefix, *, pair_results=None):
         views = batch["views"]
@@ -613,6 +612,15 @@ class Sleep2worldPretraining(pl.LightningModule):
             )
         if self.probe is None:
             return
+        if self.forecast_probe is not None and self.forecast_probe.plot and self.model_config.cross_modal:
+            from sleep2world.visualization.forecast import render_clinical_forecast
+
+            for task in self.forecast_probe.tasks:
+                logger.log_image(
+                    key=f"val_forecast_{task}",
+                    images=[render_clinical_forecast(epoch, self.forecast_probe, metrics, task)],
+                    step=self.global_step,
+                )
         for channel, groups in self._probe_sets().items():
             values = metrics
             if channel:
@@ -632,7 +640,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             logger.log_image(key=key, images=images, step=self.global_step, **captions)
 
         stage, events = groups[0]
-        if self.forecast_probe is not None and self.forecast_probe.plot:
+        if not channel and self.forecast_probe is not None and self.forecast_probe.plot:
             from sleep2world.visualization.forecast import render_forecast
 
             log_probe(
