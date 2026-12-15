@@ -70,13 +70,40 @@ def test_pretraining_allows_data_scan(pretrain_run, monkeypatch, case):
 def test_pretrain_passes_event_probes_to_loaders(pretrain_run, tmp_path):
     args, _, loader = pretrain_run
     raw = yaml.safe_load(args.config.read_text())
-    raw["probe"] = {"label_name": "stage5", "events": ["arousal_coarse", "ah_event"], "chunk_tokens": 1}
+    raw["probe"] = {"teacher": {"tasks": ["stage5", "arousal_coarse", "ah_event"], "chunk_tokens": 1}}
     args.config = tmp_path / "events.yaml"
     args.config.write_text(yaml.safe_dump(raw))
     with pytest.raises(RuntimeError, match="reached data scan"):
         pretrain.sleep2world_pretrain(args)
     assert loader.call_args.kwargs["probe_label_name"] == "stage5"
     assert loader.call_args.kwargs["probe_events"] == ["arousal_coarse", "ah_event"]
+
+
+@pytest.mark.parametrize(
+    ("teacher", "predictor", "stage", "events"),
+    [
+        ([], ["stage_transition"], "stage5", []),
+        ([], ["respiratory_onset", "respiratory_duration", "respiratory_burden"], None, ["ah_event"]),
+        (["arousal_coarse"], ["respiratory_onset"], None, ["arousal_coarse", "ah_event"]),
+        (["stage3", "ah_event"], ["stage_transition", "respiratory_burden"], "stage5", ["ah_event"]),
+    ],
+)
+def test_pretrain_loads_only_the_union_of_selected_probe_labels(
+    pretrain_run, tmp_path, teacher, predictor, stage, events
+):
+    args, _, loader = pretrain_run
+    raw = yaml.safe_load(args.config.with_name("sleep2world_cross_modal_pretrain.yaml").read_text())
+    if teacher:
+        raw["probe"]["teacher"]["tasks"] = teacher
+    else:
+        del raw["probe"]["teacher"]
+    raw["probe"]["predictor"]["tasks"] = predictor
+    args.config = tmp_path / "clinical.yaml"
+    args.config.write_text(yaml.safe_dump(raw))
+    with pytest.raises(RuntimeError, match="reached data scan"):
+        pretrain.sleep2world_pretrain(args)
+    assert loader.call_args.kwargs["probe_label_name"] == stage
+    assert loader.call_args.kwargs["probe_events"] == events
 
 
 @pytest.fixture

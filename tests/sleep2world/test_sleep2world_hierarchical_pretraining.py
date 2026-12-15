@@ -46,7 +46,7 @@ def example(tmp_path, monkeypatch, request):
         future_tokens=[2, 4, 6],
         channel_groups={"pair": ["breath", "heartbeat"], "all": [c["name"] for c in cfg["channels"]]},
     )
-    raw["probe"]["forecast"].update(context_tokens=6, lead_tokens=[1, 2, 4, 6], val_targets_per_night=10)
+    raw["probe"]["predictor"].update(context_tokens=6, lead_tokens=[1, 2, 4, 6], val_targets_per_night=10)
     path = tmp_path / "synthetic.yaml"
     path.write_text(yaml.safe_dump(raw))
     config = load_pretrain_config(path)
@@ -211,8 +211,8 @@ def test_mixed_validation_keeps_fused_reference_and_isolated_plot_independent(ex
     module, batch, logged, logger = example
     module.eval()
     module.plot_waveforms = module.plot_hierarchy = module.event_timeline = False
-    module.probe = module.forecast_probe = None
-    module.probe_groups = []
+    module.channel_probes.clear()
+    module.forecast_probe = None
     module.on_validation_epoch_start()
     module._val_sampler = SimpleNamespace(rank=1, dataset=range(5), num_replicas=2)
     with patch("sleep2world.sleep2world_modelling.token_info_nce", wraps=token_info_nce) as nce:
@@ -319,13 +319,13 @@ def test_joint_losses_gradient_diagnostic_and_wandb(example):
 
     before = {name: p.grad.clone() for name, p in module.model.named_parameters() if p.grad is not None}
     bn = {name: x.clone() for name, x in module.model.proj_head.named_buffers()}
-    probe_stats = module.probe.gram.clone()
+    probe_stats = module.channel_probes[""][None]["stage5"].gram.clone()
     rng = torch.get_rng_state()
     for step in (249, 250, 250):
         module.trainer.global_step = step
         module.on_train_batch_end(None, batch, 0)
     assert module.model.training and torch.equal(torch.get_rng_state(), rng)
-    assert torch.equal(probe_stats, module.probe.gram)
+    assert torch.equal(probe_stats, module.channel_probes[""][None]["stage5"].gram)
     for name, buf in module.model.proj_head.named_buffers():
         assert torch.equal(bn[name], buf)
     for name, p in module.model.named_parameters():
@@ -397,7 +397,7 @@ def test_only_probes_ignore_other_signals(example):
     def read(b):
         module.on_train_epoch_start()
         module.shared_step(b, 0, "train")
-        stats = [probe.gram.clone() for stage, events in module.probe_groups for probe in (stage, *events)]
+        stats = [probe.gram.clone() for _, probe in module._probes()]
         stats.extend(gram.clone() for gram, _ in module.forecast_probe.stats.values())
         return module.ema_model.encode_night(b), stats
 
@@ -417,7 +417,8 @@ def test_monitoring_never_changes_the_joint_gradient(example):
     loss.backward()
     gradients = [p.grad for p in module.model.parameters()]
     module.zero_grad(set_to_none=True)
-    module.probe = module.forecast_probe = None
+    module.channel_probes.clear()
+    module.forecast_probe = None
     unlabelled = {key: val for key, val in batch.items() if not key.startswith("probe")}
     torch.set_rng_state(rng)
     other, _ = module.shared_step(unlabelled, 0, "train")
@@ -499,8 +500,8 @@ def test_waveform_validation_excludes_sampler_padding_even_without_images(exampl
     module, batch, logged, logger = example
     module.eval()
     module.plot_waveforms = module.plot_hierarchy = module.plot_single_channels = False
-    module.probe = module.forecast_probe = None
-    module.probe_groups = []
+    module.channel_probes.clear()
+    module.forecast_probe = None
     module.event_timeline = False
     module.on_validation_epoch_start()
     # Second rank sees two real nights and then a padded duplicate.

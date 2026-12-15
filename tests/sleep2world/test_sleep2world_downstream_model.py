@@ -133,7 +133,7 @@ def forecast_config(models):
 @torch.no_grad()
 def test_forecast_probe_matches_downstream_and_uses_only_the_history(models, forecast_config, attention, chunk):
     teacher = Sleep2worldPretrainModel(models[0]).eval()
-    config = ForecastProbeConfig(3, [1, 3], attention, 1, 1)
+    config = ForecastProbeConfig(3, [1, 3], attention, 1, 1, ["stage5"])
     first, second = (ch.name for ch in models[0].channels)
     batch = {
         "tokens": {first: torch.randn(8, 4), second: torch.randn(15, 4)},

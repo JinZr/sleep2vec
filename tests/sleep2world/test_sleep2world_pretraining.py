@@ -30,6 +30,7 @@ from sleep2world.config import (
     HeadConfig,
     ModelAveragingConfig,
     ProbeConfig,
+    TeacherProbeConfig,
     TemporalAggConfig,
     load_adapt_config,
     load_finetune_config,
@@ -930,7 +931,7 @@ def test_probe_refuses_epoch_without_scored_training_tokens():
     probe.reset("cpu", 2)
     probe.accumulate(x, torch.full_like(labels, -1))
     with pytest.raises(
-        ValueError, match=r"^probe\.label_name=stage3: no scored labels were seen in this training epoch\.$"
+        ValueError, match=r"^probe\.teacher\.tasks\.stage3: no scored labels were seen in this training epoch\.$"
     ):
         probe.fit()
 
@@ -985,7 +986,7 @@ def test_event_probe_pools_ranks_before_computing_auc(monkeypatch):
 def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatch):
     samples = _samples(bundle)
     for sample in samples:
-        sample["probe_labels"] = torch.arange(sample["length"]) % 3
+        sample["probe_labels"] = torch.tensor([0, 2, 4])[torch.arange(sample["length"]) % 3]
         events = torch.zeros(sample["length"], 30, dtype=torch.int8)
         events[::2, 5:12] = 1
         sample["probe_events"] = {"arousal_coarse": events, "ah_event": events.roll(1, dims=0)}
@@ -1019,7 +1020,8 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             model.on_validation_epoch_start()
             model.validation_step(batch, 0)
             model.on_validation_epoch_end()
-        if model.chunk_probe is None:
+        groups = model.channel_probes.get("", {})
+        if 2 not in groups:
             assert [call.kwargs for call in calls.call_args_list] == [{}, {}]
         else:
             expected_calls = [] if model.forecast_probe else [{}, {"chunk_tokens": 2}] * 2
@@ -1028,12 +1030,13 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             expected.reset("cpu", config.model.backbone.hidden_size)
             with torch.no_grad():
                 chunk_states = encode(batch, chunk_tokens=2)
-            expected.accumulate(chunk_states, batch["probe_labels"])
+            labels = batch["probe_labels"] // 2
+            expected.accumulate(chunk_states, labels)
             expected.fit()
-            expected.score(chunk_states, batch["probe_labels"])
-            assert not torch.equal(expected.gram, model.probe.gram)
-            assert torch.equal(expected.gram, model.chunk_probe.gram)
-            assert torch.equal(expected.confusion, model.chunk_probe.confusion)
+            expected.score(chunk_states, labels)
+            assert not torch.equal(expected.gram, groups[None]["stage3"].gram)
+            assert torch.equal(expected.gram, groups[2]["stage3"].gram)
+            assert torch.equal(expected.confusion, groups[2]["stage3"].confusion)
         assert logger.log_image.call_count == len(image_keys)
         assert {call.kwargs["key"] for call in logger.log_image.call_args_list} == set(image_keys)
         for call in logger.log_image.call_args_list:
@@ -1049,12 +1052,14 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
         torch.set_num_threads(1)
         with torch.random.fork_rng(devices=[]):
             reference = run(bundle)
-            probe_config = replace(bundle, probe=ProbeConfig(label_name="stage3"))
+            probe_config = replace(bundle, probe=ProbeConfig(teacher=TeacherProbeConfig(["stage3"])))
             stage_plane = "val_probe_stage3_feature_planes"
             actual = run(probe_config, [stage_plane])
-            chunk_probe = ProbeConfig(label_name="stage3", chunk_tokens=2)
+            chunk_probe = ProbeConfig(teacher=TeacherProbeConfig(["stage3"], chunk_tokens=2))
             chunked = run(replace(bundle, probe=chunk_probe), [stage_plane])
-            events_probe = replace(chunk_probe, events=["arousal_coarse", "ah_event"])
+            events_probe = ProbeConfig(
+                teacher=TeacherProbeConfig(["stage3", "arousal_coarse", "ah_event"], chunk_tokens=2)
+            )
             events_config = replace(bundle, probe=events_probe)
             with_events = run(
                 events_config,
@@ -1062,7 +1067,9 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
             )
             no_planes = EvalVisualizationsConfig(probe_feature_planes=EvalVisualizationPlotConfig(enabled=False))
             events_scalar_only = run(replace(events_config, eval_visualizations=no_planes))
-            forecast = replace(events_probe, forecast=ForecastProbeConfig(3, [1, 2], "full", 3, 6))
+            forecast = replace(
+                events_probe, predictor=ForecastProbeConfig(3, [1, 2], "full", 3, 6, events_probe.teacher.tasks)
+            )
             forecast_config = replace(bundle, probe=forecast, eval_visualizations=no_planes)
             matched = run(forecast_config)
             plotted = run(
@@ -1137,7 +1144,7 @@ def test_staging_probe_logs_metrics_without_changing_training(bundle, monkeypatc
 @torch.no_grad()
 def test_event_probes_fit_independently_and_ignore_distributed_padding(bundle, monkeypatch):
     config = replace(
-        bundle, probe=ProbeConfig(label_name="stage5", chunk_tokens=1, events=["arousal_coarse", "ah_event"])
+        bundle, probe=ProbeConfig(teacher=TeacherProbeConfig(["stage5", "arousal_coarse", "ah_event"], chunk_tokens=1))
     )
     model = Sleep2worldPretraining(SimpleNamespace(), config)
     logged = {}
@@ -1188,7 +1195,7 @@ def test_event_probes_fit_independently_and_ignore_distributed_padding(bundle, m
 
 @torch.no_grad()
 def test_staging_probe_counts_each_distributed_validation_night_once(bundle, monkeypatch):
-    config = replace(bundle, probe=ProbeConfig(label_name="stage5", chunk_tokens=2))
+    config = replace(bundle, probe=ProbeConfig(teacher=TeacherProbeConfig(["stage5"], chunk_tokens=2)))
     model = Sleep2worldPretraining(SimpleNamespace(), config).eval()
     monkeypatch.setattr(model, "log_dict", lambda *args, **kwargs: None)
     samples = _samples(bundle, lengths=[5] * 223)
@@ -1201,17 +1208,19 @@ def test_staging_probe_counts_each_distributed_validation_night_once(bundle, mon
         sample.update(id=i, probe_labels=(i // 5 + stages) % 5)
     monkeypatch.setattr(model.ema_model, "encode_night", lambda batch, chunk_tokens=None: features[batch["id"]])
     model.on_train_epoch_start()
-    model.probe.accumulate(features[:1], stages[None])
-    model.chunk_probe.accumulate(features[:1], stages[None])
+    offline = model.channel_probes[""][None]["stage5"]
+    chunked = model.channel_probes[""][2]["stage5"]
+    offline.accumulate(features[:1], stages[None])
+    chunked.accumulate(features[:1], stages[None])
 
     seen = []
-    score = model.probe.score
+    score = offline.score
 
     def record_and_score(x, labels):
         seen.extend(x[:, 0, 5].long().tolist())
         score(x, labels)
 
-    monkeypatch.setattr(model.probe, "score", record_and_score)
+    monkeypatch.setattr(offline, "score", record_and_score)
 
     def validate(sampler=None):
         loader = DataLoader(samples, batch_size=17, sampler=sampler, collate_fn=lambda rows: _batch(bundle, rows))
@@ -1219,8 +1228,8 @@ def test_staging_probe_counts_each_distributed_validation_night_once(bundle, mon
         model.on_validation_epoch_start()
         for batch_idx, batch in enumerate(loader):
             model.validation_step(batch, batch_idx)
-        assert torch.equal(model.chunk_probe.confusion, model.probe.confusion)
-        return model.probe.confusion.clone()
+        assert torch.equal(chunked.confusion, offline.confusion)
+        return offline.confusion.clone()
 
     reference = validate()
     assert seen == nights.tolist()
@@ -1954,6 +1963,7 @@ def test_event_curves_pool_seconds_and_skip_undefined_validation_epochs():
 
 
 def test_timeline_selection_matches_unshuffled_order_across_ranks(bundle):
+    bundle.probe = ProbeConfig(teacher=TeacherProbeConfig(["stage5", "arousal_coarse", "ah_event"]))
     model = Sleep2worldPretraining(SimpleNamespace(), bundle)
     samples = list(range(7))
 
@@ -1992,7 +2002,8 @@ def test_event_timeline_preserves_unscored_time_and_matches_pooled_scores():
     y[0, 1, 0] = -1
     y[0, 2, -1] = 1
     y[0, 3] = -1  # Batch padding follows the end of the third token.
-    timelines = {0: (np.array([0, 1, 2]), {}), 1: (np.array([-1, 2, 3]), {})}
+    timelines = {0: (3, {}), 1: (3, {})}
+    stages = [np.array([0, 1, 2]), np.array([-1, 2, 3])]
     for chunk in (None, 1):
         probe = EventProbe("ah_event", chunk_tokens=chunk)
         probe.reset("cpu", 1)
@@ -2007,13 +2018,15 @@ def test_event_timeline_preserves_unscored_time_and_matches_pooled_scores():
         assert np.flatnonzero(np.isnan(trace)).tolist() == list(range(30, 60))
         np.testing.assert_array_equal(trace[np.isfinite(trace)], probe.records[0][1].ravel())
     assert set(traces) == {None, 1}
-    images = [render_event_timeline(1, i, ["W", "N1", "N2", "N3", "REM"], *t) for i, t in timelines.items()]
+    images = [
+        render_event_timeline(1, i, ["W", "N1", "N2", "N3", "REM"], stages[i], t[1]) for i, t in timelines.items()
+    ]
     assert images[0].shape == images[1].shape  # W&B combines a night's panels into a fixed-size image list.
     assert not np.array_equal(images[0], images[1])
 
 
 def test_forecast_sampling_is_paired_stable_and_independent_of_loader_rng():
-    config = ForecastProbeConfig(60, [4, 20, 60], "full", 4, 32)
+    config = ForecastProbeConfig(60, [4, 20, 60], "full", 4, 32, ["stage5"])
     ids = ["long", "short", "exact"]
     lengths = torch.tensor([950, 119, 120])
     rng = torch.get_rng_state()
@@ -2033,10 +2046,10 @@ def test_forecast_sampling_is_paired_stable_and_independent_of_loader_rng():
 
 
 def test_forecast_probe_fits_matching_targets_excludes_missing_and_padding(bundle):
-    config = ProbeConfig("stage3", events=["ah_event"], forecast=ForecastProbeConfig(10, [1, 3], "full", 12, 12))
+    config = ProbeConfig(predictor=ForecastProbeConfig(10, [1, 3], "full", 12, 12, ["stage3", "ah_event"]))
     samples = _samples(bundle, lengths=[19, 19, 19])
     for sample in samples:
-        sample["probe_labels"] = torch.arange(19) % 3
+        sample["probe_labels"] = torch.tensor([0, 2, 4])[torch.arange(19) % 3]
         sample["probe_events"] = {"ah_event": torch.zeros(19, 30, dtype=torch.int8)}
     samples[0]["probe_events"]["ah_event"][13, 8] = 1
     samples[0]["probe_events"]["ah_event"][15, 4] = -1
@@ -2067,7 +2080,7 @@ def test_forecast_probe_fits_matching_targets_excludes_missing_and_padding(bundl
     expected = torch.linalg.solve(z.T @ z + ridge, z[1])
     torch.testing.assert_close(probe.weights["ah_event", "offline_matched"][:, 0], expected)
     frozen = {k: v.clone() for k, v in probe.weights.items()}
-    batch["probe_labels"][0, 13] = 2
+    batch["probe_labels"][0, 13] = 4
     with torch.autocast("cpu", dtype=torch.bfloat16):
         probe.update(*args, train_epoch=None)
     assert all(torch.equal(frozen[k], w) for k, w in probe.weights.items())
@@ -2096,9 +2109,7 @@ def test_forecast_probe_fits_matching_targets_excludes_missing_and_padding(bundl
 
 
 def test_forecast_metrics_pool_nights_and_reduce_empty_rank(monkeypatch):
-    probe = ForecastProbe(
-        ProbeConfig("stage3", events=["ah_event"], forecast=ForecastProbeConfig(2, [1], "full", 4, 4)), 0
-    )
+    probe = ForecastProbe(ProbeConfig(predictor=ForecastProbeConfig(2, [1], "full", 4, 4, ["stage3", "ah_event"])), 0)
     probe.reset("cpu", 1)
     for gram, _ in probe.stats.values():
         gram.copy_(torch.eye(2))
@@ -2135,7 +2146,7 @@ def test_forecast_metrics_pool_nights_and_reduce_empty_rank(monkeypatch):
 
 
 def test_forecast_diagnostics_center_per_night_and_ignore_padding():
-    probe = ForecastProbe(ProbeConfig("stage3", forecast=ForecastProbeConfig(2, [1], "full", 2, 2)), 0)
+    probe = ForecastProbe(ProbeConfig(predictor=ForecastProbeConfig(2, [1], "full", 2, 2, ["stage3"])), 0)
     probe.reset("cpu", 1)
     for gram, _ in probe.stats.values():
         gram.copy_(torch.eye(2))
@@ -2305,7 +2316,7 @@ def test_cross_modal_target_channels_and_checkpoint_order(cross_modal, tmp_path)
 
 @torch.no_grad()
 def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_modal, monkeypatch):
-    cross_modal.probe.forecast = None
+    cross_modal.probe.predictor = None
     cross_modal.eval_visualizations.probe_forecast.enabled = False
     samples = _samples(cross_modal, lengths=(12, 10, 11))
     for sample in samples:
@@ -2331,7 +2342,9 @@ def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_mo
     for name in cross_modal.probe.input_channels:
         selected = [{**s, "tokens": {name: s["tokens"][name]}} for s in samples]
         single = collate_nights(selected, list(model.model.tokenizer_mapping))
-        for stage, events in model.channel_probes[name]:
+        for group in model.channel_probes[name].values():
+            stage = group["stage5"]
+            events = [group[t] for t in ("ah_event", "arousal_coarse")]
             features = model.ema_model.encode_night(single, chunk_tokens=stage.chunk_tokens)
             expected = StageProbe("stage5", chunk_tokens=stage.chunk_tokens, feature_planes=False)
             expected.reset("cpu", features.size(-1))
@@ -2349,7 +2362,9 @@ def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_mo
                 assert f"{name}/val_probe_{event.label_name}_curves" in keys
         assert f"{name}/val_probe_event_timeline" in keys
         assert f"{name}/val_probe_stage5_feature_planes" in keys
-    assert not torch.equal(model.channel_probes["breath"][0][0].gram, model.channel_probes["heartbeat"][0][0].gram)
+    assert not torch.equal(
+        model.channel_probes["breath"][None]["stage5"].gram, model.channel_probes["heartbeat"][None]["stage5"].gram
+    )
     for call in logger.log_image.call_args_list:
         assert set(call.kwargs["caption"]) == {call.kwargs["key"].split("/")[0]}
     del samples[0]["tokens"]["heartbeat"]
@@ -2357,7 +2372,7 @@ def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_mo
         model.shared_step(_batch(cross_modal, samples), 0, "train")
 
 
-def test_clinical_targets_include_transient_stage_changes_and_censor_incomplete_events():
+def test_clinical_targets_include_transient_stage_changes_and_censor_incomplete_events(cross_modal):
     stages = torch.full((9, 21), 2)
     stages[0, 12:14] = 1
     stages[1, 10:] = 3
@@ -2375,7 +2390,7 @@ def test_clinical_targets_include_transient_stage_changes_and_censor_incomplete_
     events[6, 599] = -1
     events[7, 301:313] = events[7, 588:] = 1
     batch = {"probe_labels": stages, "probe_events": {"ah_event": events.view(9, 21, 30)}}
-    y = clinical_targets(batch, torch.arange(9), torch.full((9,), 19))
+    y = clinical_targets(batch, torch.arange(9), torch.full((9,), 19), cross_modal.probe.predictor)
     assert y["stage_transition"].tolist() == [1, 1, -1, -1, 0, 0, 0, 0, 0]
     assert y["respiratory_onset"].tolist() == [1, 1, 1, -1, -1, 1, -1, 1, 0]
     assert y["respiratory_burden"].tolist() == [42, 12, 12, 25, 0, 11, -1, 24, 0]
@@ -2386,7 +2401,13 @@ def test_clinical_targets_include_transient_stage_changes_and_censor_incomplete_
 @pytest.mark.parametrize("source_name", ["breath", "heartbeat", "eeg_original"])
 @torch.no_grad()
 def test_clinical_forecast_uses_only_history_and_predicts_all_ten_tokens(cross_modal, attention, source_name):
-    cross_modal.probe.forecast = ForecastProbeConfig(10, [10], attention, 1, 1)
+    cross_modal.probe.predictor = replace(
+        cross_modal.probe.predictor,
+        context_tokens=10,
+        attention=attention,
+        train_targets_per_night=1,
+        val_targets_per_night=1,
+    )
     probe = ClinicalForecastProbe(cross_modal.probe, 0)
     teacher = Sleep2worldPretrainModel(cross_modal.model).eval()
     samples = _samples(cross_modal, lengths=(21, 21))
@@ -2418,7 +2439,7 @@ def test_clinical_forecast_uses_only_history_and_predicts_all_ten_tokens(cross_m
 
 
 def test_clinical_forecast_scores_and_images_use_frozen_training_heads(cross_modal, monkeypatch):
-    cross_modal.probe.forecast = ForecastProbeConfig(10, [10], "full", 32, 32)
+    cross_modal.probe.predictor = replace(cross_modal.probe.predictor, context_tokens=10, train_targets_per_night=32)
     samples = _samples(cross_modal, lengths=(32, 32, 32))
     for sample in samples:
         sample["probe_labels"] = torch.full((32,), 2)
@@ -2459,6 +2480,102 @@ def test_clinical_forecast_scores_and_images_use_frozen_training_heads(cross_mod
                 assert 0 <= logged[prefix + method + "_night_auprc"] <= 1
     keys = [c.kwargs["key"] for c in logger.log_image.call_args_list if c.kwargs["key"].startswith("val_forecast_")]
     assert keys == ["val_forecast_" + task for task in probe.tasks]
+
+
+@pytest.mark.parametrize("task", ["stage_transition", "respiratory_burden"])
+@torch.no_grad()
+def test_clinical_predictor_only_scores_one_task_without_padding_or_unused_labels(cross_modal, monkeypatch, task):
+    cross_modal.probe.teacher = None
+    cross_modal.probe.predictor = replace(cross_modal.probe.predictor, context_tokens=10, tasks=[task])
+    samples = _samples(cross_modal, lengths=(24, 24, 24))
+    for sample in samples:
+        if task == "stage_transition":
+            sample["probe_labels"] = torch.arange(24) // 21
+        else:
+            sample["probe_events"] = {"ah_event": torch.zeros(24, 30, dtype=torch.int8)}
+    model = Sleep2worldPretraining(SimpleNamespace(), cross_modal).eval()
+    logger = Mock(spec=WandbLogger)
+    sampler = DistributedSampler(samples, num_replicas=2, rank=1, shuffle=False)
+    model.trainer = SimpleNamespace(
+        val_dataloaders=SimpleNamespace(sampler=sampler),
+        loggers=[logger],
+        global_rank=0,
+        current_epoch=0,
+        global_step=1,
+    )
+    logged = {}
+    monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
+    model.on_train_epoch_start()
+    model.shared_step(_batch(cross_modal, samples), 0, "train")
+    model.on_validation_epoch_start()
+    model.validation_step(_batch(cross_modal, [samples[i] for i in sampler]), 0)
+    model.on_validation_epoch_end()
+    assert not any("val_probe_" in key for key in logged)
+    assert {key[2] for key in model.forecast_probe.weights} == {task}
+    for src in cross_modal.probe.input_channels:
+        prefix = f"val_forecast_{task}_5min_{src}_"
+        assert logged[prefix + "windows"] == 5
+        if task == "stage_transition":
+            assert logged[prefix + "positive_fraction"] == pytest.approx(3 / 5)
+        else:
+            assert logged[prefix + "to_eeg_original_mae_seconds"] == 0
+    assert [c.kwargs["key"] for c in logger.log_image.call_args_list] == [f"val_forecast_{task}"]
+
+
+@torch.no_grad()
+def test_teacher_stage_merge_preserves_five_class_transition_targets(cross_modal):
+    cross_modal.probe.teacher = TeacherProbeConfig(["stage3"])
+    cross_modal.probe.predictor = replace(cross_modal.probe.predictor, context_tokens=10, tasks=["stage_transition"])
+    samples = _samples(cross_modal, lengths=(20, 20))
+    for sample in samples:
+        sample["probe_labels"] = torch.ones(20, dtype=torch.long)
+        sample["probe_labels"][10:] = 2  # N1 to N2 remains NREM in stage3.
+    batch = _batch(cross_modal, samples)
+    model = Sleep2worldPretraining(SimpleNamespace(), cross_modal).eval()
+    model.on_train_epoch_start()
+    model.shared_step(batch, 0, "train")
+    for groups in model.channel_probes.values():
+        assert groups[None]["stage3"].sums[:, -1].tolist() == [0, 40, 0]
+    for gram, sums in model.forecast_probe.stats.values():
+        assert gram[-1, -1] == sums[0, -1] == 2
+
+
+@torch.no_grad()
+def test_independent_event_tasks_without_staging_fit_and_render(bundle, monkeypatch):
+    bundle.probe = ProbeConfig(
+        teacher=TeacherProbeConfig(["arousal_coarse"], chunk_tokens=1),
+        predictor=ForecastProbeConfig(10, [2], "full", 16, 16, ["ah_event"]),
+    )
+    plots = bundle.eval_visualizations
+    plots.probe_feature_planes.enabled = False
+    plots.probe_event_timeline.enabled = plots.probe_event_curves.enabled = plots.probe_forecast.enabled = True
+    samples = _samples(bundle, lengths=(20, 19))
+    for sample in samples:
+        labels = torch.zeros(sample["length"], 30, dtype=torch.int8)
+        labels[::2, 5:12] = 1
+        sample["probe_events"] = {"arousal_coarse": labels, "ah_event": labels.roll(1, dims=0)}
+    batch = _batch(bundle, samples)
+    model = Sleep2worldPretraining(SimpleNamespace(), bundle).eval()
+    logger = Mock(spec=WandbLogger)
+    model.trainer = SimpleNamespace(
+        val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=1
+    )
+    logged = {}
+    monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
+    model.on_train_epoch_start()
+    model.shared_step(batch, 0, "train")
+    model.on_validation_epoch_start()
+    model.validation_step(batch, 0)
+    model.on_validation_epoch_end()
+    assert 0 <= logged["val_probe_arousal_coarse_chunk1_auprc"] <= 1
+    assert 0 <= logged["val_probe_ah_event_forecast_lead2_night_auroc"] <= 1
+    assert "val_probe_ah_event_auprc" not in logged
+    assert not any("stage" in key or "arousal_coarse_forecast" in key for key in logged)
+    assert {c.kwargs["key"] for c in logger.log_image.call_args_list} == {
+        "val_probe_arousal_coarse_curves",
+        "val_probe_event_timeline",
+        "val_probe_forecast",
+    }
 
 
 def test_clinical_scoring_keeps_night_denominators_and_undefined_durations(cross_modal):

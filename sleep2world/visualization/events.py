@@ -68,7 +68,7 @@ def render_event_curves(epoch, probes, metrics):
 def render_event_timeline(epoch, index, stage_names, stages, traces):
     with mpl.rc_context():
         theme.use_openai_like_theme()
-        ratios = [1.55]
+        ratios = [1.55] if stages is not None else []
         for _, series in traces.values():
             ratios.extend([0.38] + [1] * len(series))
         fig = Figure(figsize=(14, 1.5 + sum(ratios)), layout="constrained")
@@ -78,17 +78,19 @@ def render_event_timeline(epoch, index, stage_names, stages, traces):
             theme.style_axes(ax, show_grid=False)
             ax.grid(axis="x", color=theme._GRID_COLOR, linewidth=0.9)
             ax.tick_params(labelsize=9, pad=4)
-        edges = np.arange(len(stages) + 1) / 120
-        order = [0, len(stage_names) - 1, *range(1, len(stage_names) - 1)]
-        y = np.where(stages >= 0, np.argsort(order)[stages], np.nan)
-        axes[0].stairs(y, edges, baseline=None, color=theme._TEXT_COLOR, lw=1.1)
-        axes[0].set_yticks(range(len(order)), [stage_names[i] for i in order])
-        axes[0].set_ylim(len(order) - 0.65, -0.35)
-        axes[0].set_ylabel("Stage", fontsize=10)
-        axes[-1].set_xlim(0, edges[-1])
+        length = len(next(iter(traces.values()))[0])
+        if stages is not None:
+            edges = np.arange(len(stages) + 1) / 120
+            order = [0, len(stage_names) - 1, *range(1, len(stage_names) - 1)]
+            y = np.where(stages >= 0, np.argsort(order)[stages], np.nan)
+            axes[0].stairs(y, edges, baseline=None, color=theme._TEXT_COLOR, lw=1.1)
+            axes[0].set_yticks(range(len(order)), [stage_names[i] for i in order])
+            axes[0].set_ylim(len(order) - 0.65, -0.35)
+            axes[0].set_ylabel("Stage", fontsize=10)
+        axes[-1].set_xlim(0, length / 120)
         axes[-1].set_xlabel("Hours from recording start", fontsize=11)
-        seconds = np.arange(len(stages) * 30 + 1) / 3600
-        row = 1
+        seconds = np.arange(length * 30 + 1) / 3600
+        row = int(stages is not None)
         for name, (truth, series) in traces.items():
             ax = axes[row]
             ax.set_title(_TITLES[name], fontsize=12, loc="left", pad=5)

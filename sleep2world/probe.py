@@ -230,7 +230,7 @@ class EventProbe(_FeaturePlanes):
 
     @torch.no_grad()
     def fit(self):
-        self.weights = fit_ridge(self.gram, self.sums, f"probe.events.{self.label_name}")
+        self.weights = fit_ridge(self.gram, self.sums, f"probe.teacher.tasks.{self.label_name}")
         if self.feature_planes:
             if is_torch_distributed_ready():
                 torch.distributed.all_reduce(self.class_sums)
@@ -251,10 +251,10 @@ class EventProbe(_FeaturePlanes):
                     self._bin_planes(x, events.any(dim=1).long())
                 self.records.append((events.cpu().numpy(), values))
             if show_night:
-                stages, traces = timelines[i]
-                truth, series = traces.setdefault(self.label_name, (row[: len(stages)].cpu().numpy(), {}))
+                length, traces = timelines[i]
+                truth, series = traces.setdefault(self.label_name, (row[:length].cpu().numpy(), {}))
                 trace = np.full(truth.shape, np.nan)
-                trace[valid[: len(stages)].cpu().numpy()] = values
+                trace[valid[:length].cpu().numpy()] = values
                 series[self.chunk_tokens] = trace.ravel()
 
     def metrics(self):
@@ -319,7 +319,7 @@ class StageProbe(_FeaturePlanes):
 
     @torch.no_grad()
     def fit(self):
-        self.weights = fit_ridge(self.gram, self.sums, f"probe.label_name={self.label_name}")
+        self.weights = fit_ridge(self.gram, self.sums, f"probe.teacher.tasks.{self.label_name}")
         self.confusion = self.gram.new_zeros((self.classes, self.classes), dtype=torch.long)
         self._fit_planes(self.sums)
 

@@ -122,7 +122,7 @@ def test_loaders_collate_mixed_nights(night_index, monkeypatch):
 
 @pytest.mark.parametrize("name", ["ahi", "sex", "age", "unknown"])
 def test_probe_rejects_non_staging_task_before_reading_index(tmp_path, name):
-    with pytest.raises(ValueError, match=f"probe.label_name.*{name}"):
+    with pytest.raises(ValueError, match=f"built-in staging task.*{name}"):
         NightDataset(**DATA_ARGS, index=tmp_path / "unused.csv", split="train", probe_label_name=name)
 
 

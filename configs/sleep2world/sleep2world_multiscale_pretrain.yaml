@@ -122,9 +122,9 @@ model_averaging:
     final_momentum: 1.0
     use_for_eval: false
 probe:
-  label_name: stage5
-  chunk_tokens: 1
-  events: [arousal_coarse, ah_event]
+  teacher:
+    tasks: [stage5, arousal_coarse, ah_event]
+    chunk_tokens: 1
 eval_visualizations:
   contrastive_heatmap: {enabled: true}
   probe_feature_planes: {enabled: true}

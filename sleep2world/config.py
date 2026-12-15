@@ -419,6 +419,45 @@ class ModelAveragingConfig:
             raise ValueError("model_averaging.params.use_for_eval must be an explicit boolean when EMA is enabled.")
 
 
+_STAGE_TASKS = ("stage3", "stage4", "stage5")
+_EVENT_TASKS = ("arousal_coarse", "ah_event")
+_CLINICAL_LABELS = {
+    "stage_transition": "stage5",
+    "respiratory_onset": "ah_event",
+    "respiratory_duration": "ah_event",
+    "respiratory_burden": "ah_event",
+}
+
+
+def split_probe_tasks(tasks):
+    stage = next((task for task in tasks if task in _STAGE_TASKS), None)
+    return stage, [task for task in tasks if task in _EVENT_TASKS]
+
+
+def _check_probe_tasks(tasks, path, *, clinical=False):
+    allowed = tuple(_CLINICAL_LABELS) if clinical else _STAGE_TASKS + _EVENT_TASKS
+    if not isinstance(tasks, list) or not tasks or any(task not in allowed for task in tasks):
+        raise ValueError(f"{path}.tasks must be a non-empty list drawn from {allowed}.")
+    if len(set(tasks)) != len(tasks):
+        raise ValueError(f"{path}.tasks must not contain duplicates.")
+    if sum(task in _STAGE_TASKS for task in tasks) > 1:
+        raise ValueError(f"{path}.tasks accepts at most one staging task.")
+
+
+@dataclass
+class TeacherProbeConfig:
+    tasks: list[str]
+    chunk_tokens: int | None = None
+
+
+def _check_forecast_sampling(cfg, *, clinical=False):
+    _check_probe_tasks(cfg.tasks, "probe.predictor", clinical=clinical)
+    for name in ("context_tokens", "train_targets_per_night", "val_targets_per_night"):
+        _positive_int(getattr(cfg, name), f"probe.predictor.{name}")
+    if cfg.attention not in ("full", "causal"):
+        raise ValueError("probe.predictor.attention must be full or causal.")
+
+
 @dataclass
 class ForecastProbeConfig:
     context_tokens: int
@@ -426,35 +465,75 @@ class ForecastProbeConfig:
     attention: str
     train_targets_per_night: int
     val_targets_per_night: int
+    tasks: list[str]
 
     def __post_init__(self):
-        for name in ("context_tokens", "train_targets_per_night", "val_targets_per_night"):
-            _positive_int(getattr(self, name), f"probe.forecast.{name}")
+        _check_forecast_sampling(self)
         if not isinstance(self.lead_tokens, list) or not self.lead_tokens:
-            raise ValueError("probe.forecast.lead_tokens must be a non-empty list.")
+            raise ValueError("probe.predictor.lead_tokens must be a non-empty list.")
         for lead in self.lead_tokens:
-            _positive_int(lead, "probe.forecast.lead_tokens")
+            _positive_int(lead, "probe.predictor.lead_tokens")
         if len(set(self.lead_tokens)) != len(self.lead_tokens):
-            raise ValueError("probe.forecast.lead_tokens must not contain duplicates.")
-        if self.attention not in ("full", "causal"):
-            raise ValueError("probe.forecast.attention must be full or causal.")
+            raise ValueError("probe.predictor.lead_tokens must not contain duplicates.")
+
+    @property
+    def max_lead(self):
+        return max(self.lead_tokens)
+
+
+@dataclass
+class ClinicalProbeConfig:
+    tasks: list[str]
+    context_tokens: int
+    window_tokens: int
+    attention: str
+    train_targets_per_night: int
+    val_targets_per_night: int
+
+    def __post_init__(self):
+        _check_forecast_sampling(self, clinical=True)
+        _positive_int(self.window_tokens, "probe.predictor.window_tokens")
+        if self.window_tokens != 10 or self.context_tokens < 10:
+            raise ValueError("Cross-modal probe.predictor requires window_tokens: 10 and context_tokens >= 10.")
+
+    @property
+    def max_lead(self):
+        return self.window_tokens
 
 
 @dataclass
 class ProbeConfig:
-    label_name: str
-    chunk_tokens: int | None = None
-    events: list[str] = field(default_factory=list)
-    forecast: ForecastProbeConfig | None = None
+    teacher: TeacherProbeConfig | None = None
+    predictor: ForecastProbeConfig | ClinicalProbeConfig | None = None
     input_channels: list[str] | None = None
 
-    def __post_init__(self):
-        if not isinstance(self.label_name, str):
-            raise ValueError("probe.label_name must be a string.")
-        if not isinstance(self.events, list) or any(name not in ("arousal_coarse", "ah_event") for name in self.events):
-            raise ValueError("probe.events must be a list of arousal_coarse or ah_event labels.")
-        if len(set(self.events)) != len(self.events):
-            raise ValueError("probe.events must not contain duplicate labels.")
+    def label_sources(self):
+        # Load stage5 once. Each role merges stages independently for stage3 or stage4.
+        labels = dict.fromkeys(
+            _CLINICAL_LABELS.get(task, task)
+            for role in (self.teacher, self.predictor)
+            if role is not None
+            for task in role.tasks
+        )
+        stage, events = split_probe_tasks(labels)
+        return ("stage5" if stage else None), events
+
+
+def _parse_probe(raw, cross_modal, max_tokens):
+    probe = _construct(ProbeConfig, raw, "probe")
+    if "teacher" in raw:
+        probe.teacher = _construct(TeacherProbeConfig, raw["teacher"], "probe.teacher")
+        _check_probe_tasks(probe.teacher.tasks, "probe.teacher")
+        if "chunk_tokens" in raw["teacher"]:
+            _positive_int(probe.teacher.chunk_tokens, "probe.teacher.chunk_tokens")
+    if "predictor" in raw:
+        cfg = ClinicalProbeConfig if cross_modal else ForecastProbeConfig
+        probe.predictor = _construct(cfg, raw["predictor"], "probe.predictor")
+        if probe.predictor.context_tokens + probe.predictor.max_lead > max_tokens:
+            raise ValueError("probe.predictor.context_tokens plus the longest lead must not exceed data.max_tokens.")
+    if probe.teacher is None and probe.predictor is None:
+        raise ValueError("probe requires teacher or predictor.")
+    return probe
 
 
 @dataclass
@@ -524,7 +603,6 @@ def load_adapt_config(path: str | Path) -> AdaptConfigBundle:
 def _parse_pretrain_config(root) -> PretrainConfigBundle:
     model = _build_model_config(root["model"])
     names = {ch.name for ch in model.channels}
-    probe = _construct(ProbeConfig, root["probe"], "probe") if "probe" in root else None
 
     def check_channels(channels, path):
         if (
@@ -535,10 +613,6 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         ):
             raise ValueError(f"{path} must be a non-empty list of distinct model.channels names.")
 
-    if probe is not None and "input_channels" in root["probe"]:
-        check_channels(probe.input_channels, "probe.input_channels")
-    if model.cross_modal and probe is not None and probe.input_channels is None:
-        raise ValueError("model.cross_modal requires probe.input_channels for independent single-channel probes.")
     data = _keys(root["data"], "data", ("max_tokens", "views"))
     hierarchy = model.backbone.hierarchy
     if hierarchy is None:
@@ -618,22 +692,13 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         raise ValueError("eval_visualizations.single_channel_heatmap.enabled requires model.backbone.hierarchy.")
     if visualizations.waveform_reconstruction.enabled and "waveform" not in raw_loss:
         raise ValueError("eval_visualizations.waveform_reconstruction.enabled requires loss.waveform.")
-    if probe is not None and "chunk_tokens" in root["probe"]:
-        _positive_int(probe.chunk_tokens, "probe.chunk_tokens")
-    if probe is not None and "forecast" in root["probe"]:
-        forecast = _construct(ForecastProbeConfig, root["probe"]["forecast"], "probe.forecast")
-        if model.cross_modal:
-            if probe.label_name != "stage5" or "ah_event" not in probe.events:
-                raise ValueError(
-                    "Cross-modal probe.forecast requires probe.label_name stage5 and ah_event in probe.events."
-                )
-            if forecast.lead_tokens != [10] or forecast.context_tokens < 10:
-                raise ValueError("Cross-modal probe.forecast requires lead_tokens: [10] and context_tokens >= 10.")
-        if forecast.context_tokens + max(forecast.lead_tokens) > data_config.max_tokens:
-            raise ValueError("probe.forecast.context_tokens plus the longest lead must not exceed data.max_tokens.")
-        probe.forecast = forecast
-    if visualizations.probe_forecast.enabled and (probe is None or probe.forecast is None):
-        raise ValueError("eval_visualizations.probe_forecast.enabled requires probe.forecast.")
+    probe = _parse_probe(root["probe"], model.cross_modal, data_config.max_tokens) if "probe" in root else None
+    if probe is not None and "input_channels" in root["probe"]:
+        check_channels(probe.input_channels, "probe.input_channels")
+    if model.cross_modal and probe is not None and probe.input_channels is None:
+        raise ValueError("model.cross_modal requires probe.input_channels for independent single-channel probes.")
+    if visualizations.probe_forecast.enabled and (probe is None or probe.predictor is None):
+        raise ValueError("eval_visualizations.probe_forecast.enabled requires probe.predictor.")
     return PretrainConfigBundle(
         eval_visualizations=visualizations,
         model=model,
@@ -760,16 +825,10 @@ class CodebookLossConfig:
 
 @dataclass
 class PredictorProbeConfig:
-    label_name: str
-    events: list[str]
-    forecast: ForecastProbeConfig
+    predictor: ForecastProbeConfig
     train_nights: int
 
     def __post_init__(self):
-        if self.label_name != "stage5":
-            raise ValueError("probe.label_name must be stage5.")
-        if self.events not in (["arousal_coarse", "ah_event"], ["ah_event", "arousal_coarse"]):
-            raise ValueError("probe.events must contain both arousal_coarse and ah_event exactly once.")
         _positive_int(self.train_nights, "probe.train_nights")
 
 
@@ -824,13 +883,17 @@ def load_predictor_config(path: str | Path) -> PredictorConfigBundle:
         raise ValueError("model.generation.mode=ar requires loss.name=codebook.")
 
     probe = _construct(PredictorProbeConfig, root["probe"], "probe")
-    probe.forecast = _construct(ForecastProbeConfig, root["probe"]["forecast"], "probe.forecast")
-    if probe.forecast.attention != "full":
-        raise ValueError("probe.forecast.attention must be full for predictor training with a frozen encoder.")
-    if probe.forecast.context_tokens + data.future_tokens > data.max_tokens:
-        raise ValueError("probe.forecast.context_tokens plus data.future_tokens must fit within data.max_tokens.")
-    if max(probe.forecast.lead_tokens) > data.future_tokens:
-        raise ValueError("probe.forecast.lead_tokens must not exceed data.future_tokens.")
+    probe.predictor = _construct(ForecastProbeConfig, root["probe"]["predictor"], "probe.predictor")
+    if set(probe.predictor.tasks) != {"stage5", *_EVENT_TASKS}:
+        raise ValueError(
+            "Frozen predictor training requires stage5, arousal_coarse and ah_event in probe.predictor.tasks."
+        )
+    if probe.predictor.attention != "full":
+        raise ValueError("probe.predictor.attention must be full for predictor training with a frozen encoder.")
+    if probe.predictor.context_tokens + data.future_tokens > data.max_tokens:
+        raise ValueError("probe.predictor.context_tokens plus data.future_tokens must fit within data.max_tokens.")
+    if probe.predictor.max_lead > data.future_tokens:
+        raise ValueError("probe.predictor.lead_tokens must not exceed data.future_tokens.")
 
     plot_type = ARPredictorVisualizationsConfig if mode == "ar" else PredictorVisualizationsConfig
     plots = _construct(plot_type, root["eval_visualizations"], "eval_visualizations")

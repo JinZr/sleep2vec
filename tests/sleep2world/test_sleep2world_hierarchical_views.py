@@ -31,8 +31,9 @@ def test_hierarchy_joint_objectives_and_probe_channels(path, slot_width):
     assert {ch.tokenizer.out_dim for ch in cfg.model.channels} == {slot_width}
     assert cfg.data.views.fixed_channels == cfg.probe.input_channels == ["breath", "heartbeat"]
     assert cfg.data.views.frames_per_token == hierarchy.frames_per_token == 120
-    assert cfg.probe.chunk_tokens == 1 and cfg.probe.events == ["arousal_coarse", "ah_event"]
-    assert cfg.probe.forecast.lead_tokens == [1, 4, 20, 60]
+    assert cfg.probe.teacher.chunk_tokens == 1
+    assert cfg.probe.teacher.tasks == cfg.probe.predictor.tasks == ["stage5", "arousal_coarse", "ah_event"]
+    assert cfg.probe.predictor.lead_tokens == [1, 4, 20, 60]
     assert not cfg.data.views.disjoint_history_channels
     assert not cfg.data.views.mixed_alignment_pairs
     assert all(
@@ -245,7 +246,7 @@ def test_hierarchical_encoder_config_is_shared_with_finetuning(tmp_path):
 def test_hierarchy_is_opt_in_and_does_not_change_standalone_predictor_inputs(tmp_path):
     path = tmp_path / "config.yaml"
     raw = yaml.safe_load(CONFIG.with_name("sleep2world_large_pretrain.yaml").read_text())
-    raw["probe"] = {"label_name": "stage5", "input_channels": ["heartbeat"]}
+    raw["probe"] = {"teacher": {"tasks": ["stage5"]}, "input_channels": ["heartbeat"]}
     path.write_text(yaml.safe_dump(raw))
     assert load_pretrain_config(path).probe.input_channels == ["heartbeat"]
     for plot in ("hierarchy", "single_channel_heatmap"):

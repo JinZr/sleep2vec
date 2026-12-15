@@ -126,10 +126,11 @@ model_averaging:
     use_for_eval: false
 probe:
   input_channels: [breath, heartbeat]
-  label_name: stage5
-  chunk_tokens: 1
-  events: [arousal_coarse, ah_event]
-  forecast:
+  teacher:
+    tasks: [stage5, arousal_coarse, ah_event]
+    chunk_tokens: 1
+  predictor:
+    tasks: [stage5, arousal_coarse, ah_event]
     context_tokens: 240
     lead_tokens: [1, 4, 20, 60]
     attention: full

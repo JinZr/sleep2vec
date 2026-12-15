@@ -93,13 +93,18 @@ model_averaging:
     final_momentum: 1.0
     use_for_eval: false
 probe:
-  label_name: stage5
   input_channels: [breath, heartbeat, eeg_original]
-  chunk_tokens: 1
-  events: [arousal_coarse, ah_event]
-  forecast:
+  teacher:
+    tasks: [stage5, ah_event, arousal_coarse]
+    chunk_tokens: 1
+  predictor:
+    tasks:
+      - stage_transition
+      - respiratory_onset
+      - respiratory_duration
+      - respiratory_burden
     context_tokens: 60
-    lead_tokens: [10]
+    window_tokens: 10
     attention: full
     train_targets_per_night: 4
     val_targets_per_night: 32

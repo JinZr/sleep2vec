@@ -36,8 +36,8 @@ def test_window_sampling_uses_only_complete_histories_and_futures():
     )
     cfg.data.context_tokens = [2, 6]
     cfg.data.future_tokens = 3
-    cfg.probe.forecast.context_tokens = 4
-    cfg.probe.forecast.lead_tokens = [1, 3]
+    cfg.probe.predictor.context_tokens = 4
+    cfg.probe.predictor.lead_tokens = [1, 3]
     batch = {"id": ["short", "exact", "long"], "length": torch.tensor([4, 7, 100])}
     alone = {"id": ["long"], "length": batch["length"][2:]}
     for epoch, count in ((None, 32), (0, 4), (1, 4)):

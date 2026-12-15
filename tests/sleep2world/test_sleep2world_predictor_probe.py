@@ -18,8 +18,8 @@ def _probe(codes=False, plots=False, ar=False):
         name = "ar_k256"
     cfg = load_predictor_config(root / f"sleep2world_predictor_{name}.yaml")
     cfg.data.future_tokens = 5
-    cfg.probe.forecast.lead_tokens = [1, 3, 5]
-    cfg.probe.forecast.context_tokens = 10
+    cfg.probe.predictor.lead_tokens = [1, 3, 5]
+    cfg.probe.predictor.context_tokens = 10
     if not plots:
         for plot in vars(cfg.eval_visualizations).values():
             plot.enabled = False

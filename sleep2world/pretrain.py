@@ -102,6 +102,7 @@ def sleep2world_pretrain(args, *, adapt_config=None):
             load_adapt_init_weights(model.model, args.pretrained_backbone_path, config.model, config.adapt.new_channels)
             model.model_averager.sync_from_student()
             persist_run_config_and_args(args, exp_dir)
+    stage, events = config.probe.label_sources() if config.probe is not None else (None, ())
     train_loader, val_loader = build_pretrain_dataloaders(
         channel_names=args.channel_names,
         channel_input_dims=args.channel_input_dims,
@@ -114,8 +115,8 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         num_workers=args.num_workers,
         val_num_workers=args.val_num_workers,
         new_channels=config.adapt.new_channels if adapt_config is not None else None,
-        probe_label_name=config.probe.label_name if config.probe is not None else None,
-        probe_events=config.probe.events if config.probe is not None else (),
+        probe_label_name=stage,
+        probe_events=events,
     )
     if adapt_config is None:
         model = Sleep2worldPretraining(args, config)

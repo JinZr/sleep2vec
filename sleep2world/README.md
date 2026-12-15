@@ -125,15 +125,21 @@ To monitor contrastive alignment, set `eval_visualizations.contrastive_heatmap.e
 
 Hierarchical runs can independently enable `eval_visualizations.single_channel_heatmap.enabled` (default `false`, enabled in the single-slot example). For `val_single_channel_acc_matrix`, the student encodes each available channel alone with full attention over the clean V2 history. For each channel pair the alignment sampler uses only real validation nights containing both channels. All candidates, including negatives, come from the column channel. A hit requires the same-time match to score strictly above all valid negatives. Counts exclude anchors without a negative. The diagonal and missing pairs show `n=0`. W&B also logs each observed direction as `val_single_channel_acc/<row>__<column>`. This diagnostic adds validation work only.
 
+### Choosing online probes
+
+For pretraining and adaptation, omit `probe` to disable online readouts. Otherwise include `probe.teacher` for current-state recognition, `probe.predictor` for future targets, or both. Each enabled block requires a nonempty list of distinct `tasks`. The loader reads the union of their labels once. Set `input_channels` once under `probe` to share the same sensor selection. Image switches stay under `eval_visualizations`.
+
+When migrating a previous YAML, move the staging task and event names into `teacher.tasks` and move `chunk_tokens` under `teacher`. Replace the old `forecast` block with `predictor` and list its tasks explicitly. Each role can run independently, including event-only monitoring.
+
 ### Online sleep-staging probe
 
-Add an optional top-level YAML block such as `probe: {label_name: stage5}` to pretraining or adaptation. Choose `stage3`, `stage4`, or `stage5`. Each epoch a linear least-squares classifier fits the teacher features of scored 30-second tokens from the training nights and predicts stages on the original validation nights. Nights without scores still participate in pretraining. When a multi-night cohort is split by night, a validation subject may have other nights in training. This applies to 105 of the 223 validation nights in the PSG5 whole-night preset. The scores measure generalization to held-out nights. Assessing generalization to unseen subjects requires a subject-level split. By default the probes use the teacher's available channels (legacy channels during adaptation). Set optional `probe.input_channels` to restrict all current and future readouts before fusion. Each night must have every requested signal. Probe labels and channel selection never affect the training views.
+For example, `probe: {teacher: {tasks: [stage5]}}` selects full-attention staging alone. Choose at most one of `stage3`, `stage4` and `stage5` per role. Each uses the original five-class labels with its own stage merges. Each epoch a linear least-squares classifier fits the teacher features of scored 30-second tokens from the training nights and predicts stages on the original validation nights. Nights without scores still participate in pretraining. When a multi-night cohort is split by night, a validation subject may have other nights in training. This applies to 105 of the 223 validation nights in the PSG5 whole-night preset. The scores measure generalization to held-out nights. Assessing generalization to unseen subjects requires a subject-level split. By default the probes use the teacher's available channels (legacy channels during adaptation). Set optional `probe.input_channels` to restrict all current and future readouts before fusion. Each night must have every requested signal. Probe labels and channel selection never affect the training views.
 
 The hierarchical example sets both `probe.input_channels` and the independent training field `data.views.fixed_channels` to `[breath, heartbeat]`. The probes fit and score offline recognition, causal recognition with `chunk_tokens: 1`, and matched predictions at 30 seconds, 2, 10 and 30 minutes. Forecasts re-encode a truncated 120-minute history using full attention inside that history. Offline and copy references use the same two channels. Probe images carry the sensor names as W&B captions. The training teacher still uses all available channels.
 
 Set `eval_visualizations.probe_feature_planes.enabled: false` to skip the LDA/PCA image while retaining the probe metrics. The image defaults to enabled when a probe is configured.
 
-Set `probe.chunk_tokens` to a positive integer to fit and score a second staging probe on the EMA teacher with that fixed chunk size. This also works with full-attention pretraining. It adds one whole-night teacher forward without gradients per training and validation batch, plus a second set of probe statistics. The original probe and training targets still use full attention. For example, a size of 4 adds `val_probe_stage5_chunk4_macro_f1`, `val_probe_stage5_chunk4_kappa`, `val_probe_stage5_chunk4_accuracy` and `train_teacher_chunk4_effective_rank` for stage 5. Only the full-attention probe produces feature-plane images.
+Set `probe.teacher.chunk_tokens` to a positive integer to fit and score a second set of current-state probes on the EMA teacher with that fixed chunk size. This also works with full-attention pretraining. It adds one whole-night teacher forward without gradients per monitored input per batch, plus a second set of probe statistics. The original probe and training targets still use full attention. For example, a size of 4 adds `val_probe_stage5_chunk4_macro_f1`, `val_probe_stage5_chunk4_kappa`, `val_probe_stage5_chunk4_accuracy` and `train_teacher_chunk4_effective_rank` for stage 5. Only the full-attention probe produces feature-plane images.
 
 The logs report `val_probe_<label>_macro_f1` (mean F1 across stages present in validation), `val_probe_<label>_kappa` (chance-corrected agreement), and `val_probe_<label>_accuracy` (fraction of scored tokens classified correctly). Use these curves to track representation quality over epochs. An offline logistic-regression probe fits a different classifier, so its absolute scores are not directly comparable. Stage labels contribute no model gradients. Using these scores to select a checkpoint makes that selection supervised.
 
@@ -141,13 +147,13 @@ The logs report `val_probe_<label>_macro_f1` (mean F1 across stages present in v
 
 ### Online event probes
 
-Add either or both NPZ label names to the optional `probe.events` list alongside the required staging `label_name`. Omitting the list keeps staging alone. This example monitors all three tasks with full attention and with one-token causal attention.
+Add `arousal_coarse`, `ah_event` or both to `probe.teacher.tasks`. Staging is optional. Without a staging task, the event timeline omits the stage panel. This example monitors all three tasks with full attention and with one-token causal attention.
 
 ```yaml
 probe:
-  label_name: stage5
-  chunk_tokens: 1
-  events: [arousal_coarse, ah_event]
+  teacher:
+    tasks: [stage5, arousal_coarse, ah_event]
+    chunk_tokens: 1
 
 eval_visualizations:
   probe_feature_planes: {enabled: true}
@@ -165,7 +171,7 @@ Lightning sends pooled validation average precision (`auprc`) and ROC AUC (`auro
 
 Each switch controls images independently. Turning off all three keeps the scalar metrics. The plots reuse the teacher features and fitted readouts from the same epoch.
 
-- `probe_feature_planes` defaults on. Alongside staging, each event gets a full-attention `val_probe_<event>_feature_planes` image. A fully scored token is positive if any of its 30 seconds contains the event. The upper panel pairs the single binary LDA direction with the residual of a principal component after removing its association with that direction. The lower panel shows the first two principal components. Both projections are fitted on training tokens and display validation densities.
+- `probe_feature_planes` defaults on. Each selected event gets a full-attention `val_probe_<event>_feature_planes` image. A fully scored token is positive if any of its 30 seconds contains the event. The upper panel pairs the single binary LDA direction with the residual of a principal component after removing its association with that direction. The lower panel shows the first two principal components. Both projections are fitted on training tokens and display validation densities.
 - `probe_event_curves` defaults off. Each `val_probe_<event>_curves` image compares precision–recall and ROC curves on the same pooled validation seconds. Dashed lines mark event prevalence and chance performance. The plot is omitted when either class is absent. The scalar scores use all thresholds even when the display subsamples a long curve.
 - `probe_event_timeline` defaults off. The `val_probe_event_timeline` gallery shows up to three validation nights, preferring nights with more of the requested tasks scored and breaking ties by dataset order. Numbers are one-based validation positions. The plots use elapsed hours and contain no subject identifiers. Red marks true events, grey marks unscored tokens, and the traces show raw ridge scores on a shared scale per event. Missing intervals retain their original duration.
 
@@ -173,7 +179,24 @@ Curves and timelines include the offline readout and the optional chunked readou
 
 ### Cross-modal five-minute probes
 
-In the [cross-modal recipe](../configs/sleep2world/sleep2world_cross_modal_pretrain.yaml), the optional `probe.forecast` block requires `stage5`, `ah_event`, `lead_tokens: [10]` and at least ten history tokens. It uses the five required sampling fields described below. Remove this block and `eval_visualizations.probe_forecast` to keep current-state probes alone.
+In the [cross-modal recipe](../configs/sleep2world/sleep2world_cross_modal_pretrain.yaml), select any subset of the four tasks below. Each readout uses the entire five-minute prediction (`window_tokens: 10`). The predictor requires at least ten history tokens. All fields in `predictor` are required. Stage transitions use `stage5` and all respiratory tasks use `ah_event`, independently of the teacher tasks. Remove `predictor` and its image switch to keep current-state probes alone.
+
+```yaml
+probe:
+  input_channels: [breath, heartbeat, eeg_original]
+  teacher:
+    tasks: [stage5, ah_event, arousal_coarse]
+    chunk_tokens: 1
+  predictor:
+    tasks: [stage_transition, respiratory_onset, respiratory_duration, respiratory_burden]
+    context_tokens: 60
+    window_tokens: 10
+    attention: full
+    train_targets_per_night: 4
+    val_targets_per_night: 32
+eval_visualizations:
+  probe_forecast: {enabled: true}
+```
 
 The recipe samples up to four training windows and 32 fixed validation windows per night, shared across all routes. The EMA encoder reads a single channel for 60 tokens (30 minutes), with full attention confined to that truncated history. The EMA predictor receives only this history, positions and the target channel ID. Each Forecast head reads the mean of all ten predicted vectors. Each Copy head reads the last encoded source token, shared across destinations. Independent ridge heads fit each epoch on training labels without gradients. Binary readouts are ranking scores, not calibrated risks.
 
@@ -190,14 +213,15 @@ Night averages include only nights with both classes. Specificity is a descripti
 
 ### Online forecast probes
 
-For models without `model.cross_modal`, add the optional `probe.forecast` block to pretraining or adaptation to compare future staging and events on the same validation tokens. All five fields inside it are required. The W&B image is optional and defaults off.
+For models without `model.cross_modal`, use `probe.predictor` with `lead_tokens` to compare future staging and events at matched endpoints. All six fields inside it are required. The task choices match those for `teacher` and can differ between the two blocks. The W&B image is optional and defaults off.
 
 ```yaml
 probe:
-  label_name: stage5
-  chunk_tokens: 1
-  events: [arousal_coarse, ah_event]
-  forecast:
+  teacher:
+    tasks: [stage5, arousal_coarse, ah_event]
+    chunk_tokens: 1
+  predictor:
+    tasks: [stage5, arousal_coarse, ah_event]
     context_tokens: 60
     lead_tokens: [4, 20, 60]
     attention: full
@@ -207,7 +231,7 @@ eval_visualizations:
   probe_forecast: {enabled: true}
 ```
 
-The example uses 30 minutes of history to predict the 30-second token ending 2, 10 or 30 minutes after the cutoff. For a target at index `j` and lead `k`, the EMA encoder sees only `[j-k-59, j-k]`, inclusive. Choose `full` for attention within that history or `causal` for one-token causal attention inside it. The separate `probe.chunk_tokens` setting controls current-state recognition. The forecast path shares only token-local features with the whole-night pass.
+The example uses 30 minutes of history to predict the 30-second token ending 2, 10 or 30 minutes after the cutoff. For a target at index `j` and lead `k`, the EMA encoder sees only `[j-k-59, j-k]`, inclusive. Choose `full` for attention within that history or `causal` for one-token causal attention inside it. The separate `probe.teacher.chunk_tokens` setting controls current-state recognition. The forecast path shares only token-local features with the whole-night pass.
 
 Each epoch fits separate linear ridge heads on training nights using the target label at `j`. Each head receives only the features in its row.
 
@@ -221,7 +245,7 @@ Targets are sampled without replacement before reading labels. All leads share t
 
 - Staging reports macro-F1, accuracy, kappa, class recall and predicted class fractions. `changed` and `unchanged` compare the scored stages at the cutoff and target. A stage can change and return in between.
 - Event targets require all 30 seconds scored and at least one positive second for a positive token. `night_auroc` and `night_auprc` average ROC AUC and average precision over nights with both classes. The logs include eligible nights, token counts, prevalence and pooled scores. `onset` restricts the comparison to cutoffs preceded by five fully scored event-free minutes, including the last history token. These are 30-second endpoints. The current-state event probes score individual seconds.
-- For example, compare `val_probe_stage5_forecast_lead4_macro_f1` with `val_probe_stage5_offline_matched_macro_f1` and `val_probe_stage5_copy_lead4_macro_f1`. The `forecast_minus_copy` columns report differences in score units. The W&B image `val_probe_forecast` displays these differences in percentage points. Its last row illustrates one longest-lead block using the same offline staging head on all three paths. Colors show uncalibrated ridge scores and red dots mark scored stages.
+- For example, compare `val_probe_stage5_forecast_lead4_macro_f1` with `val_probe_stage5_offline_matched_macro_f1` and `val_probe_stage5_copy_lead4_macro_f1`. The `forecast_minus_copy` columns report differences in score units. The W&B image `val_probe_forecast` displays these differences in percentage points. With a staging task selected, its last row illustrates one longest-lead block using the same offline staging head on all three paths. Colors show uncalibrated ridge scores and red dots mark scored stages.
 - `val_forecast_lead{k}_variance_ratio` and `regression_slope` use embeddings centered within each night over the sampled targets. They report predicted variance divided by offline variance and the slope of offline features on predicted features, pooling coordinates and targets. Use multiple validation targets per night. With just one, both diagnostics and within-night ranking are undefined. `val_teacher_lag{k}_distance` measures mean squared change across all valid pairs at lags 1, 4, 20 and 60, after scaling each feature by its floored within-night standard deviation.
 
 ## Train a predictor with a frozen encoder
@@ -247,6 +271,8 @@ Training shifts the true target codes right by one position and places a learned
 AR training loss uses teacher forcing. Validation loss and `val_codebook_nll` score the sampled marginal probabilities. `val_codebook_teacher_forced_nll` conditions on true preceding teacher codes that may themselves encode future context. Its difference from the marginal score is diagnostic and includes the value of that extra information. It cannot isolate error accumulation.
 
 ### Online probes
+
+Standalone AR and NAR training requires `probe.train_nights` for the fitting budget and `probe.predictor.tasks: [stage5, arousal_coarse, ah_event]` for the three fixed readouts. The predictor block also specifies the context length, leads, full attention and per-night sample counts. The offline reference is included in the predictor comparison.
 
 After each epoch, independent ridge readouts fit fixed training windows, one per task and representation shared across leads. They compare forecasts, the last history state repeated, and offline teacher states on identical validation windows. Discrete forecasts use the entire probability vector, with the expected center as an additional readout. The supplied configs use 120 minutes of history, up to four starts per sampled training night and 32 per validation night. Windows may overlap. Metrics count window and lead pairs, with separate scores at 2, 10 and 30 minutes from each cutoff.
 

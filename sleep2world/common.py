@@ -94,7 +94,7 @@ def get_task_stage_names(label_name: str) -> list[str] | None:
 def get_probe_stage_names(label_name: str) -> list[str]:
     names = get_task_stage_names(label_name)
     if names is None:
-        raise ValueError(f"probe.label_name must name a built-in staging task, got {label_name!r}.")
+        raise ValueError(f"Expected a built-in staging task for the probe, got {label_name!r}.")
     return names
 
 

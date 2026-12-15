@@ -305,7 +305,7 @@ def _ar_dynamics(title, probe, curves, minutes):
 
 def render_predictor(epoch, probe, curves):
     flags = probe.cfg.eval_visualizations
-    title = f"Epoch {epoch}   ·   {probe.cfg.probe.forecast.context_tokens/2:g} min history"
+    title = f"Epoch {epoch}   ·   {probe.cfg.probe.predictor.context_tokens/2:g} min history"
     examples = [data for _, data in probe.examples]
     minutes = np.arange(1, probe.cfg.data.future_tokens + 1) / 2
     images = {}

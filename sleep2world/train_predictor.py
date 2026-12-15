@@ -15,7 +15,7 @@ import wandb
 
 from sleep2world.codebook import Codebook, file_sha256, load_frozen_encoder
 from sleep2world.common import persist_run_config_and_args
-from sleep2world.config import load_predictor_config
+from sleep2world.config import load_predictor_config, split_probe_tasks
 from sleep2world.data.collate import collate_nights
 from sleep2world.data.loaders import _seed_worker, build_teacher_datasets
 from sleep2world.losses import latent_prediction_loss, teacher_sigma
@@ -41,7 +41,7 @@ def load_book(path, loss_cfg, checkpoint_hash):
 def sample_windows(batch, cfg, *, seed, epoch):
     # Positive epochs train the predictor. Zero and None denote the fixed probe fit and validation sets.
     data = cfg.data
-    probe = cfg.probe.forecast
+    probe = cfg.probe.predictor
     night, start, width = [], [], []
     for row, (night_id, length) in enumerate(zip(batch["id"], batch["length"].tolist(), strict=True)):
         latest = length - data.future_tokens
@@ -113,12 +113,13 @@ def predictor_loss(prediction, full, length, night, future, loss_cfg, book, *, c
 
 
 def _loaders(args, cfg, model):
+    _, events = split_probe_tasks(cfg.probe.predictor.tasks)
     train, val = build_teacher_datasets(
         model,
         max_tokens=cfg.data.max_tokens,
         index=args.pretrain_data_index,
         preset_path=args.pretrain_preset_path,
-        events=cfg.probe.events,
+        events=events,
     )
     gen = torch.Generator().manual_seed(args.seed)
     order = torch.randperm(len(train), generator=gen).tolist()

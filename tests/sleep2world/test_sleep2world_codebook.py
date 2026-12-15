@@ -417,7 +417,7 @@ def test_frozen_predictor_run_saves_reloadable_weights_and_logs_matched_probes(a
     cfg = yaml.safe_load((root / f"sleep2world_predictor_{variant}.yaml").read_text())
     cfg["model"]["predictor"].update(hidden_size=8, num_attention_heads=2, num_hidden_layers=1, intermediate_size=16)
     cfg["data"].update(max_tokens=16, context_tokens=[2, 4], future_tokens=2)
-    cfg["probe"]["forecast"].update(context_tokens=2, lead_tokens=[1, 2])
+    cfg["probe"]["predictor"].update(context_tokens=2, lead_tokens=[1, 2])
     args.codebook_path = None
     teacher_hash = file_sha256(args.pretrained_backbone_path)
     if discrete:

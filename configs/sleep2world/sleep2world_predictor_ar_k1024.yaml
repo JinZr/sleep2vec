@@ -32,10 +32,9 @@ loss:
   num_codes: 1024
   normalization: l2
 probe:
-  label_name: stage5
-  events: [arousal_coarse, ah_event]
   train_nights: 1024
-  forecast:
+  predictor:
+    tasks: [stage5, arousal_coarse, ah_event]
     context_tokens: 240
     lead_tokens: [4, 20, 60]
     attention: full

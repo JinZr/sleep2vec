@@ -55,7 +55,7 @@ def render_clinical_forecast(epoch, probe, metrics, task):
 def render_forecast(epoch, probe, metrics):
     leads = sorted(probe.cfg.lead_tokens)
     x = np.arange(len(leads))
-    tasks = [probe.stage, *probe.events]
+    tasks = probe.tasks
     colors = {"Offline": theme._PRIMARY_DARK, "Copy": "#9197AB", "Forecast": _TEAL}
     with mpl.rc_context():
         theme.use_openai_like_theme()

@@ -1,5 +1,3 @@
-from copy import deepcopy
-
 import pytorch_lightning as pl
 from pytorch_lightning.loggers import WandbLogger
 import torch
@@ -8,6 +6,8 @@ import yaml
 
 from sleep2world.averagings import build_model_averager
 from sleep2world.checkpoints import checkpoint_model_config, validate_pretrain_resume_checkpoint
+from sleep2world.common import remap_stage_labels
+from sleep2world.config import split_probe_tasks
 from sleep2world.distributed import get_rank_world_size, is_torch_distributed_ready
 from sleep2world.forecast_probe import ClinicalForecastProbe, ForecastProbe
 from sleep2world.hierarchy_diagnostics import (
@@ -52,47 +52,43 @@ class Sleep2worldPretraining(pl.LightningModule):
         self._gradient_batch = None
         self._last_diagnostic_step = 0
         self.contrastive_heatmap = config_bundle.eval_visualizations.contrastive_heatmap.enabled
-        self.event_timeline = False
+        self.teacher_stage = None
+        self.teacher_events = []
         self.val_seed = config_bundle.data.views.val_seed
         self.horizons = tuple(dict.fromkeys(config_bundle.data.views.future_tokens))
-        self.probe = None
-        self.chunk_probe = None
         self.forecast_probe = None
-        self.probe_groups = []
-        self.probe_channels = config_bundle.probe.input_channels if config_bundle.probe is not None else None
-        if config_bundle.probe is not None:
-            if config_bundle.probe.forecast is not None:
-                probe_type = ClinicalForecastProbe if self.model_config.cross_modal else ForecastProbe
-                self.forecast_probe = probe_type(
-                    config_bundle.probe, self.val_seed, plot=config_bundle.eval_visualizations.probe_forecast.enabled
-                )
-            self.event_timeline = (
-                bool(config_bundle.probe.events) and config_bundle.eval_visualizations.probe_event_timeline.enabled
-            )
-            self.probe = StageProbe(
-                config_bundle.probe.label_name,
-                feature_planes=config_bundle.eval_visualizations.probe_feature_planes.enabled,
-            )
-            if config_bundle.probe.chunk_tokens is not None:
-                self.chunk_probe = StageProbe(
-                    config_bundle.probe.label_name, feature_planes=False, chunk_tokens=config_bundle.probe.chunk_tokens
-                )
-            for stage in (self.probe, self.chunk_probe):
-                if stage is not None:
-                    events = [
-                        EventProbe(
-                            name,
-                            chunk_tokens=stage.chunk_tokens,
-                            feature_planes=stage.feature_planes,
-                            curves=config_bundle.eval_visualizations.probe_event_curves.enabled,
-                        )
-                        for name in config_bundle.probe.events
-                    ]
-                    self.probe_groups.append((stage, events))
         self.channel_probes = {}
-        if self.model_config.cross_modal and self.probe_channels:
-            for i, channel in enumerate(self.probe_channels):
-                self.channel_probes[channel] = deepcopy(self.probe_groups) if i else self.probe_groups
+        cfg = config_bundle.probe
+        self.probe_channels = cfg.input_channels if cfg else None
+        if cfg is not None:
+            plots = config_bundle.eval_visualizations
+            if cfg.predictor is not None:
+                probe_type = ClinicalForecastProbe if self.model_config.cross_modal else ForecastProbe
+                self.forecast_probe = probe_type(cfg, self.val_seed, plot=plots.probe_forecast.enabled)
+            channels = self.probe_channels if self.model_config.cross_modal else [""]
+            self.channel_probes = {channel: {} for channel in channels}
+            if cfg.teacher is not None:
+                self.teacher_stage, self.teacher_events = split_probe_tasks(cfg.teacher.tasks)
+                chunks = [None] if cfg.teacher.chunk_tokens is None else [None, cfg.teacher.chunk_tokens]
+                for groups in self.channel_probes.values():
+                    for chunk in chunks:
+                        planes = chunk is None and plots.probe_feature_planes.enabled
+                        group = {}
+                        if self.teacher_stage:
+                            group[self.teacher_stage] = StageProbe(
+                                self.teacher_stage, feature_planes=planes, chunk_tokens=chunk
+                            )
+                        for event in self.teacher_events:
+                            group[event] = EventProbe(
+                                event,
+                                chunk_tokens=chunk,
+                                feature_planes=planes,
+                                curves=plots.probe_event_curves.enabled,
+                            )
+                        groups[chunk] = group
+        self.event_timeline = (
+            bool(self.teacher_events) and config_bundle.eval_visualizations.probe_event_timeline.enabled
+        )
         self.model = Sleep2worldPretrainModel(self.model_config)
         self.model_averager = self._build_model_averager(config_bundle)
         if self.model_averager is None or not self.model_averager.enabled:
@@ -105,13 +101,10 @@ class Sleep2worldPretraining(pl.LightningModule):
     def _teacher_batch(self, batch):
         return batch
 
-    def _probe_sets(self):
-        return self.channel_probes or {"": self.probe_groups}
-
     def _probes(self):
-        for channel, groups in self._probe_sets().items():
-            for stage, events in groups:
-                for probe in (stage, *events):
+        for channel, groups in self.channel_probes.items():
+            for group in groups.values():
+                for probe in group.values():
                     yield channel, probe
 
     def on_save_checkpoint(self, checkpoint):
@@ -198,7 +191,9 @@ class Sleep2worldPretraining(pl.LightningModule):
     def _select_timelines(self, batch, count):
         sampler = self._val_sampler
         rank, stride = (sampler.rank, sampler.num_replicas) if sampler is not None else (0, 1)
-        available = torch.stack([(y[:count] >= 0).all(-1).any(-1) for y in batch["probe_events"].values()])
+        available = torch.stack(
+            [(batch["probe_events"][name][:count] >= 0).all(-1).any(-1) for name in self.teacher_events]
+        )
         # Prefer nights with all tasks, then use the unshuffled dataset order across ranks.
         for i, tasks in enumerate(available.sum(0).tolist()):
             index = rank + stride * (self._val_nights_seen + i)
@@ -207,7 +202,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                 continue
             if len(self._timelines) == 3:
                 self._timelines.pop(max(self._timelines))
-            stages = batch["probe_labels"][i, : batch["length"][i]].cpu().numpy()
+            stages = None
+            if self.teacher_stage:
+                labels = batch["probe_labels"][i, : batch["length"][i]]
+                stages = remap_stage_labels(labels, self.teacher_stage).cpu().numpy()
             self._timelines[key] = (stages, {})
         start = rank + stride * self._val_nights_seen
         return {(index - start) // stride: entry for (_, index), entry in self._timelines.items() if index >= start}
@@ -226,24 +224,31 @@ class Sleep2worldPretraining(pl.LightningModule):
                 # The packed offsets of retained channels are unchanged.
                 batch = {**batch, "available_channel_mask": available & columns}
                 inputs = teacher.night_inputs(batch)
-            full_target = teacher.encode_inputs(*inputs)
+            if groups or not channel:
+                full_target = teacher.encode_inputs(*inputs)
             if self.forecast_probe is not None and not channel:
                 sigma = teacher_sigma(full_target, batch["length"]).clamp_min(self.prediction_cfg.sigma_floor)
 
-        if channel and timelines is not None:
-            timelines = {i: (stages, traces.setdefault(channel, {})) for i, (stages, traces) in timelines.items()}
-        for stage, events in groups:
-            if stage.chunk_tokens is None:
+        if timelines is not None:
+            timelines = {
+                i: (int(batch["length"][i]), traces.setdefault(channel, {}) if channel else traces)
+                for i, (_, traces) in timelines.items()
+            }
+        for chunk, group in groups.items():
+            if chunk is None:
                 features = full_target
             elif inputs is None:
-                features = teacher.encode_night(batch, chunk_tokens=stage.chunk_tokens)
+                features = teacher.encode_night(batch, chunk_tokens=chunk)
             else:
-                features = teacher.encode_inputs(*inputs, chunk_tokens=stage.chunk_tokens)
-            for probe in (stage, *events):
-                labels = batch["probe_labels"] if probe is stage else batch["probe_events"][probe.label_name]
+                features = teacher.encode_inputs(*inputs, chunk_tokens=chunk)
+            for task, probe in group.items():
+                if task == self.teacher_stage:
+                    labels = remap_stage_labels(batch["probe_labels"], task)
+                else:
+                    labels = batch["probe_events"][task]
                 if prefix == "train":
                     probe.accumulate(features, labels)
-                elif probe is stage:
+                elif task == self.teacher_stage:
                     probe.score(features[:count], labels[:count])
                 else:
                     probe.score(features[:count], labels[:count], timelines=timelines)
@@ -278,7 +283,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             full_target = teacher.encode_night(teacher_batch) if inputs is None else teacher.encode_inputs(*inputs)
             count = len(batch["length"])
             timelines = None
-            if prefix == "val" and (self.hierarchy or self.probe is not None or pair_results is not None):
+            if prefix == "val" and (self.hierarchy or self.channel_probes or pair_results is not None):
                 sampler = self._val_sampler
                 if sampler is not None:
                     real_nights = len(range(sampler.rank, len(sampler.dataset), sampler.num_replicas))
@@ -294,8 +299,8 @@ class Sleep2worldPretraining(pl.LightningModule):
                 self._val_nights_seen += len(batch["length"])
             raw_sigma = teacher_sigma(full_target, teacher_lengths)
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)
-            if self.probe is not None and prefix != "diagnostic":
-                for channel, groups in self._probe_sets().items():
+            if self.channel_probes and prefix != "diagnostic":
+                for channel, groups in self.channel_probes.items():
                     self._update_probes(
                         teacher, teacher_batch, inputs, full_target, sigma, count, prefix, timelines, channel, groups
                     )
@@ -477,7 +482,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             self.forecast_probe.fit()
         self._timelines = {}
         self._val_horizon_totals = torch.zeros(len(self.horizons), 4, device=self.device, dtype=torch.float64)
-        if self.hierarchy or self.probe is not None or self.contrastive_heatmap:
+        if self.hierarchy or self.channel_probes or self.contrastive_heatmap:
             loader = self.trainer.val_dataloaders if self._trainer is not None else None
             sampler = getattr(loader, "sampler", None)
             self._val_sampler = sampler if isinstance(sampler, DistributedSampler) else None
@@ -577,7 +582,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 if rank == 0:
                     self._timelines = {k: v for group in gathered for k, v in group.items()}
         if self.global_rank == 0 and (
-            self.probe is not None or self.plot_hierarchy or self.plot_waveforms or self.plot_single_channels
+            self.channel_probes or self.plot_hierarchy or self.plot_waveforms or self.plot_single_channels
         ):
             for logger in self.loggers:
                 if isinstance(logger, WandbLogger):
@@ -610,8 +615,6 @@ class Sleep2worldPretraining(pl.LightningModule):
                 images=[render_waveform_metrics(epoch, metrics, list(examples))],
                 step=self.global_step,
             )
-        if self.probe is None:
-            return
         if self.forecast_probe is not None and self.forecast_probe.plot and self.model_config.cross_modal:
             from sleep2world.visualization.forecast import render_clinical_forecast
 
@@ -621,7 +624,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                     images=[render_clinical_forecast(epoch, self.forecast_probe, metrics, task)],
                     step=self.global_step,
                 )
-        for channel, groups in self._probe_sets().items():
+        for channel, groups in self.channel_probes.items():
             values = metrics
             if channel:
                 values = {k.split("/", 1)[1]: v for k, v in metrics.items() if k.startswith(channel + "/")}
@@ -639,7 +642,6 @@ class Sleep2worldPretraining(pl.LightningModule):
             captions = {"caption": [" + ".join(channels)] * len(images)} if channels else {}
             logger.log_image(key=key, images=images, step=self.global_step, **captions)
 
-        stage, events = groups[0]
         if not channel and self.forecast_probe is not None and self.forecast_probe.plot:
             from sleep2world.visualization.forecast import render_forecast
 
@@ -647,21 +649,23 @@ class Sleep2worldPretraining(pl.LightningModule):
                 key="val_probe_forecast",
                 images=[render_forecast(epoch, self.forecast_probe, metrics)],
             )
-        for probe in (stage, *events):
+        if not groups:
+            return
+        for task, probe in groups[None].items():
             if probe.feature_planes:
                 log_probe(
                     key=f"val_probe_{probe.label_name}_feature_planes",
                     images=[probe.image(epoch, metrics)],
                 )
-        for group in zip(*(events for _, events in groups)):
-            if group[0].curve is not None:
+            if task in self.teacher_events and probe.curve is not None:
                 log_probe(
-                    key=f"val_probe_{group[0].label_name}_curves",
-                    images=[render_event_curves(epoch, group, metrics)],
+                    key=f"val_probe_{task}_curves",
+                    images=[render_event_curves(epoch, [g[task] for g in groups.values()], metrics)],
                 )
         if self._timelines:
+            stage_names = groups[None][self.teacher_stage].stage_names if self.teacher_stage else None
             images = [
-                render_event_timeline(epoch, key[1], stage.stage_names, stages, traces[channel] if channel else traces)
+                render_event_timeline(epoch, key[1], stage_names, stages, traces[channel] if channel else traces)
                 for key, (stages, traces) in sorted(self._timelines.items())[:3]
             ]
             log_probe(key="val_probe_event_timeline", images=images)

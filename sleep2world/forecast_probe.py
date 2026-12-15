@@ -5,7 +5,8 @@ from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 import torch
 import torch.nn.functional as F
 
-from sleep2world.common import get_probe_stage_names
+from sleep2world.common import get_probe_stage_names, remap_stage_labels
+from sleep2world.config import split_probe_tasks
 from sleep2world.distributed import get_rank_world_size
 from sleep2world.probe import fit_ridge
 
@@ -14,7 +15,7 @@ TEACHER_LAGS = (1, 4, 20, 60)
 
 def sample_targets(ids, lengths, config, *, val_seed, train_epoch):
     # Draw before looking at any labels. Every lead and readout shares these target positions.
-    first = config.context_tokens + max(config.lead_tokens) - 1
+    first = config.context_tokens + config.max_lead - 1
     training = train_epoch is not None
     limit = config.train_targets_per_night if training else config.val_targets_per_night
     seed = torch.initial_seed() if training else val_seed
@@ -103,26 +104,26 @@ def _event_metrics(truth, scores, nights, prefix, subset):
 
 class ForecastProbe:
     def __init__(self, probe_config, val_seed, *, plot=False):
-        self.cfg = probe_config.forecast
+        self.cfg = probe_config.predictor
         self.val_seed = val_seed
         self.plot = plot
-        self.stage = probe_config.label_name
-        self.names = get_probe_stage_names(self.stage)
-        self.events = probe_config.events
+        self.tasks = self.cfg.tasks
+        self.stage, self.events = split_probe_tasks(self.tasks)
+        self.names = get_probe_stage_names(self.stage) if self.stage else None
         self.methods = ["offline_matched"]
         for lead in self.cfg.lead_tokens:
             self.methods.extend((f"copy_lead{lead}", f"forecast_lead{lead}"))
 
     def reset(self, device, hidden_size):
         self.stats = {}
-        for task in [self.stage, *self.events]:
+        for task in self.tasks:
             outputs = len(self.names) if task == self.stage else 1
             for method in self.methods:
                 gram = torch.zeros(hidden_size + 1, hidden_size + 1, device=device, dtype=torch.float64)
                 self.stats[task, method] = gram, gram.new_zeros(outputs, hidden_size + 1)
 
     def fit(self):
-        self.weights = {key: fit_ridge(*stats, f"probe.forecast {key}") for key, stats in self.stats.items()}
+        self.weights = {key: fit_ridge(*stats, f"probe.predictor {key}") for key, stats in self.stats.items()}
         self.stats.clear()
         self.records = []
         self.example = None
@@ -166,7 +167,7 @@ class ForecastProbe:
                 last, block = forecast_features(teacher, inputs, rows, positions, self.cfg, lead)
                 copies.append(last)
                 predictions.append(block[:, -1].clone())
-                if plot and self.example is None and lead == max(self.cfg.lead_tokens):
+                if plot and self.stage and self.example is None and lead == self.cfg.max_lead:
                     # Decode the complete block with a single common head, separate from the lead-specific scores.
                     future = positions[0] + torch.arange(1 - lead, 1, device=target.device)
                     observed = full[rows[0], future]
@@ -187,8 +188,8 @@ class ForecastProbe:
         if windows is None:
             return
         night, target, sizes = windows
-        stages = batch["probe_labels"]
-        labels = {self.stage: stages[night, target]}
+        stages = remap_stage_labels(batch["probe_labels"], self.stage) if self.stage else None
+        labels = {self.stage: stages[night, target]} if self.stage else {}
         for name in self.events:
             seconds = batch["probe_events"][name][night, target]
             labels[name] = seconds.amax(-1).masked_fill((seconds < 0).any(-1), -1)
@@ -206,7 +207,8 @@ class ForecastProbe:
             values[name, method] = scores.argmax(-1) if name == self.stage else scores[:, 0]
         for lead in self.cfg.lead_tokens:
             end = target - lead
-            values[self.stage, lead] = stages[night, end]
+            if self.stage:
+                values[self.stage, lead] = stages[night, end]
             history = end[:, None] - torch.arange(10, device=length.device)
             for name in self.events:
                 seconds = batch["probe_events"][name][night[:, None], history.clamp_min(0)]
@@ -220,9 +222,9 @@ class ForecastProbe:
 
     def _score_records(self, records):
         data = {key: np.concatenate([r[key] for r in records]) for key in records[0]}
-        nights = np.repeat(np.arange(len(records)), [len(r[self.stage]) for r in records])
+        nights = np.repeat(np.arange(len(records)), [len(r[self.tasks[0]]) for r in records])
         metrics = {}
-        for task in [self.stage, *self.events]:
+        for task in self.tasks:
             y = data[task]
             valid = y >= 0
             prefix = f"val_probe_{task}_"
@@ -291,47 +293,52 @@ def _forecast_metrics(records, score_records):
     if size > 1:
         torch.distributed.broadcast_object_list(results, src=0)
     if results[0] is None:
-        raise ValueError("probe.forecast: no validation night covers the context and longest lead.")
+        raise ValueError("probe.predictor: no validation night covers the context and longest lead.")
     return results[0]
 
 
-def clinical_targets(batch, night, target):
-    """Score the ten future tokens ending at target. Missing and censored labels use -1."""
-    cutoff = target - 10
-    stages = batch["probe_labels"][night[:, None], cutoff[:, None] + torch.arange(11, device=target.device)]
-    changed = (stages[:, 1:] != stages[:, :-1]).any(1)
+def clinical_targets(batch, night, target, config):
+    """Score the five-minute window ending at target. Missing and censored labels use -1."""
+    tasks = config.tasks
+    labels = {}
+    cutoff = target - config.window_tokens
+    if "stage_transition" in tasks:
+        positions = cutoff[:, None] + torch.arange(config.window_tokens + 1, device=target.device)
+        stages = batch["probe_labels"][night[:, None], positions]
+        changed = (stages[:, 1:] != stages[:, :-1]).any(1)
+        labels["stage_transition"] = changed.long().masked_fill((stages < 0).any(1), -1)
+    if tasks == ["stage_transition"]:
+        return labels
+
     events = batch["probe_events"]["ah_event"].flatten(1)
     start = (cutoff + 1) * 30
     seconds = start[:, None] + torch.arange(300, device=target.device)
-    past = events[night[:, None], seconds - 300]
     future = events[night[:, None], seconds]
     valid = (future >= 0).all(1)
-    clear = (past == 0).all(1)
     burden = (future == 1).sum(1)
-
-    # Count a new run of ones only after a scored zero. Follow it beyond the window
-    # for the duration label, but never count those extra seconds towards burden.
-    previous = torch.cat((past[:, -1:], future[:, :-1]), dim=1)
-    starts = (previous == 0) & (future == 1)
-    first = start + starts.long().argmax(1)
-    padded = F.pad(events, (0, 1), value=-1)
-    index = torch.arange(padded.size(1), device=target.device)
-    stops = torch.where(padded != 1, index, padded.size(1)).flip(1).cummin(1).values.flip(1)
-    stop = stops[night, first]
-    complete = valid & (past[:, -1] >= 0) & starts.any(1) & (padded[night, stop] == 0)
-    return {
-        "stage_transition": changed.long().masked_fill((stages < 0).any(1), -1),
-        "respiratory_onset": (burden > 0).long().masked_fill(~(valid & clear), -1),
-        "respiratory_duration": (stop - first).masked_fill(~complete, -1),
-        "respiratory_burden": burden.masked_fill(~valid, -1),
-    }
+    if "respiratory_burden" in tasks:
+        labels["respiratory_burden"] = burden.masked_fill(~valid, -1)
+    if "respiratory_onset" in tasks:
+        clear = (events[night[:, None], seconds - 300] == 0).all(1)
+        labels["respiratory_onset"] = (burden > 0).long().masked_fill(~(valid & clear), -1)
+    if "respiratory_duration" in tasks:
+        # Follow the first new onset beyond the window for duration alone.
+        previous = events[night[:, None], seconds - 1]
+        starts = (previous == 0) & (future == 1)
+        first = start + starts.long().argmax(1)
+        padded = F.pad(events, (0, 1), value=-1)
+        index = torch.arange(padded.size(1), device=target.device)
+        stops = torch.where(padded != 1, index, padded.size(1)).flip(1).cummin(1).values.flip(1)
+        stop = stops[night, first]
+        complete = valid & (previous[:, 0] >= 0) & starts.any(1) & (padded[night, stop] == 0)
+        labels["respiratory_duration"] = (stop - first).masked_fill(~complete, -1)
+    return labels
 
 
 class ClinicalForecastProbe:
-    tasks = ("stage_transition", "respiratory_onset", "respiratory_duration", "respiratory_burden")
-
     def __init__(self, probe_config, val_seed, *, plot=False):
-        self.cfg = probe_config.forecast
+        self.cfg = probe_config.predictor
+        self.tasks = self.cfg.tasks
         self.channels = probe_config.input_channels
         self.val_seed = val_seed
         self.plot = plot
@@ -345,7 +352,7 @@ class ClinicalForecastProbe:
                     self.stats[source, dest, task] = gram, gram.new_zeros(1, hidden_size + 1)
 
     def fit(self):
-        self.weights = {key: fit_ridge(*stats, f"probe.forecast {key}") for key, stats in self.stats.items()}
+        self.weights = {key: fit_ridge(*stats, f"probe.predictor {key}") for key, stats in self.stats.items()}
         self.stats.clear()
         self.records = []
 
@@ -353,7 +360,7 @@ class ClinicalForecastProbe:
         parts = {dest: [] for dest in [None, *self.channels]}
         names = list(teacher.tokenizer_mapping)
         for rows, positions in zip(night.split(128), target.split(128), strict=True):
-            history = _forecast_history(teacher, inputs, rows, positions, self.cfg, 10)
+            history = _forecast_history(teacher, inputs, rows, positions, self.cfg, self.cfg.window_tokens)
             parts[None].append(history[0][:, -1].clone())
             for dest in self.channels:
                 channel = torch.full_like(rows, names.index(dest))
@@ -367,7 +374,7 @@ class ClinicalForecastProbe:
         if windows is None:
             return
         night, target, sizes = windows
-        labels = clinical_targets(batch, night, target)
+        labels = clinical_targets(batch, night, target, self.cfg)
         values = dict(labels)
         for dest, hidden in self._features(teacher, inputs, night, target).items():
             x = F.pad(hidden.double(), (0, 1), value=1)
@@ -394,7 +401,7 @@ class ClinicalForecastProbe:
         for source in self.channels:
             rows = [record for channel, record in records if channel == source]
             data = {key: np.concatenate([r[key] for r in rows]) for key in rows[0]}
-            nights = np.repeat(np.arange(len(rows)), [len(r["stage_transition"]) for r in rows])
+            nights = np.repeat(np.arange(len(rows)), [len(r[self.tasks[0]]) for r in rows])
             for task in self.tasks:
                 valid = data[task] >= 0
                 truth = data[task][valid]

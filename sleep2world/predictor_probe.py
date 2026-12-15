@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from sleep2world.codebook_evaluation import code_profiles
 from sleep2world.common import get_probe_stage_names
+from sleep2world.config import split_probe_tasks
 from sleep2world.forecast_probe import _stage_metrics
 from sleep2world.probe import fit_ridge
 
@@ -75,9 +76,8 @@ class PredictorProbe:
     def __init__(self, cfg, book):
         self.cfg = cfg
         self.book = book
-        self.stage = cfg.probe.label_name
+        self.stage, self.events = split_probe_tasks(cfg.probe.predictor.tasks)
         self.names = get_probe_stage_names(self.stage)
-        self.events = cfg.probe.events
         self.methods = ["offline", "copy", "forecast"]
         if book is not None:
             self.methods.append("expected_center")
@@ -226,7 +226,7 @@ class PredictorProbe:
             metrics["val_ar_sample_stage_disagreement"] = 1 - same.sum() / pairs.sum()
 
     def _probe_metrics(self, metrics, curves):
-        leads = self.cfg.probe.forecast.lead_tokens
+        leads = self.cfg.probe.predictor.lead_tokens
         y = np.concatenate([r[self.stage] for r in self.records])
         if self.ar:
             self._ar_metrics(y, metrics, curves)
@@ -266,7 +266,7 @@ class PredictorProbe:
         for key, value in stats.items():
             metrics[f"val_codebook_{key}"] = value.mean()
             curves[key] = value.mean(0)
-            for k in self.cfg.probe.forecast.lead_tokens:
+            for k in self.cfg.probe.predictor.lead_tokens:
                 metrics[f"val_codebook_lead{k}_{key}"] = curves[key][k - 1]
         confidence = stats["confidence"].ravel()
         correct = stats["top1_accuracy"].ravel()

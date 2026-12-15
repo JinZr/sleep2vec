@@ -11,13 +11,14 @@
 #   With probe and backbone.chunk_attention omitted, there is no staging probe and the encoder uses full
 #   attention. In eval_visualizations, the contrastive heatmap defaults off. Probe feature planes default on
 #   but require a probe.
-#   To monitor current states and future endpoints, add the following top-level blocks. Omit forecast and
+#   To monitor current states and future endpoints, add the following top-level blocks. Omit predictor and
 #   probe_forecast to monitor current states alone. Forecast sampling reuses the training and validation seeds.
 #   probe:
-#     label_name: stage5
-#     chunk_tokens: 1
-#     events: [arousal_coarse, ah_event]
-#     forecast:
+#     teacher:
+#       tasks: [stage5, arousal_coarse, ah_event]
+#       chunk_tokens: 1
+#     predictor:
+#       tasks: [stage5, arousal_coarse, ah_event]
 #       context_tokens: 60
 #       lead_tokens: [4, 20, 60]
 #       attention: full

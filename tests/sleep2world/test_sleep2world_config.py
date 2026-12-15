@@ -24,6 +24,7 @@ FINETUNE_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_stage5_ppg.yam
 FORECAST_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_forecast_stage5_eeg.yaml")
 INFILL_PATH = CONFIG_PATH.with_name("sleep2world_large_finetune_infill_age_ppg.yaml")
 FORECAST_PROBE = {
+    "tasks": ["stage5", "ah_event"],
     "context_tokens": 60,
     "lead_tokens": [4, 20, 60],
     "attention": "full",
@@ -106,9 +107,9 @@ def test_predictor_examples_share_encoder_contexts_and_probe_settings():
     assert continuous.model.predictor == load_pretrain_config(CONFIG_PATH).model.predictor
     assert continuous.data.context_tokens == [60, 240]
     assert continuous.data.future_tokens == 60
-    assert continuous.probe.forecast.context_tokens == 240
-    assert continuous.probe.forecast.lead_tokens == [4, 20, 60]
-    assert continuous.probe.events == ["arousal_coarse", "ah_event"]
+    assert continuous.probe.predictor.context_tokens == 240
+    assert continuous.probe.predictor.lead_tokens == [4, 20, 60]
+    assert continuous.probe.predictor.tasks == ["stage5", "arousal_coarse", "ah_event"]
     assert vars(continuous.loss) == {"name": "smooth_l1", "beta": 1.0, "sigma_floor": 0.05}
     for name, plot in vars(continuous.eval_visualizations).items():
         assert plot.enabled == (not name.startswith("probe_codebook_"))
@@ -168,12 +169,16 @@ def _check_invalid_predictor_setting(tmp_path, config, setting, value):
         ("loss.beta", None),
         ("loss.sigma_floor", 0),
         ("loss.num_codes", 256),
-        ("probe.label_name", "stage3"),
+        ("probe.label_name", "stage5"),
         ("probe.events", ["ah_event"]),
+        ("probe.forecast", FORECAST_PROBE),
+        ("probe.predictor.tasks", ["stage3", "ah_event", "arousal_coarse"]),
+        ("probe.predictor.tasks", ["stage5", "ah_event"]),
+        ("probe.predictor.tasks", ["stage5", "ah_event", "arousal_coarse", "ah_event"]),
         ("probe.train_nights", 0),
-        ("probe.forecast.context_tokens", 1500),
-        ("probe.forecast.attention", "causal"),
-        ("probe.forecast.lead_tokens", [61]),
+        ("probe.predictor.context_tokens", 1500),
+        ("probe.predictor.attention", "causal"),
+        ("probe.predictor.lead_tokens", [61]),
         ("eval_visualizations.probe_forecast", None),
         ("eval_visualizations.probe_forecast_events.enabled", "false"),
         ("eval_visualizations.probe_forecast_timeline.enabled", None),
@@ -249,14 +254,14 @@ def test_large_pretrain_config():
 def test_adaptation_extends_the_pretraining_schema(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     raw["adapt"] = {"new_channels": ["ppg", "actigraphy"]}
-    raw["probe"] = {"label_name": "stage3", "chunk_tokens": 4}
+    raw["probe"] = {"teacher": {"tasks": ["stage3"], "chunk_tokens": 4}}
     path = tmp_path / "adapt.yaml"
     path.write_text(yaml.safe_dump(raw))
     config = load_adapt_config(path)
     base = load_pretrain_config(CONFIG_PATH)
     assert config.adapt.new_channels == ["ppg", "actigraphy"]
-    assert config.probe.label_name == "stage3"
-    assert config.probe.chunk_tokens == 4
+    assert config.probe.teacher.tasks == ["stage3"]
+    assert config.probe.teacher.chunk_tokens == 4
     assert (config.model, config.loss, config.data, config.averaging) == (
         base.model,
         base.loss,
@@ -272,14 +277,14 @@ def test_adaptation_extends_the_pretraining_schema(tmp_path):
 def test_pretrain_probe_config(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     path = tmp_path / "probe.yaml"
-    raw["probe"] = {"label_name": "stage5"}
+    raw["probe"] = {"teacher": {"tasks": ["stage5"]}}
     raw["eval_visualizations"] = {"contrastive_heatmap": {"enabled": True}, "probe_feature_planes": {"enabled": False}}
     path.write_text(yaml.safe_dump(raw))
     config = load_pretrain_config(path)
-    assert config.probe.label_name == "stage5"
-    assert config.probe.chunk_tokens is None
-    assert config.probe.events == []
-    assert config.probe.forecast is None
+    assert config.probe.teacher.tasks == ["stage5"]
+    assert config.probe.teacher.chunk_tokens is None
+    assert config.probe.label_sources() == ("stage5", [])
+    assert config.probe.predictor is None
     assert config.eval_visualizations.contrastive_heatmap.enabled is True
     assert config.eval_visualizations.probe_feature_planes.enabled is False
 
@@ -294,13 +299,14 @@ def test_forecast_probe_with_matched_leads_for_pretraining_and_adaptation(tmp_pa
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     raw["data"]["max_tokens"] = 120
     forecast = {**FORECAST_PROBE, "attention": attention}
-    raw["probe"] = {"label_name": "stage5", "chunk_tokens": 1, "events": ["ah_event"], "forecast": forecast}
+    raw["probe"] = {"teacher": {"tasks": ["stage3", "ah_event"], "chunk_tokens": 1}, "predictor": forecast}
     raw["eval_visualizations"] = {"probe_forecast": {"enabled": True}}
     path = tmp_path / "probe.yaml"
     path.write_text(yaml.safe_dump(raw))
     config = load_pretrain_config(path)
-    assert vars(config.probe.forecast) == forecast
-    assert config.probe.chunk_tokens == 1 and config.probe.events == ["ah_event"]
+    assert vars(config.probe.predictor) == forecast
+    assert config.probe.teacher.chunk_tokens == 1 and config.probe.teacher.tasks == ["stage3", "ah_event"]
+    assert config.probe.label_sources() == ("stage5", ["ah_event"])
     assert config.eval_visualizations.probe_forecast.enabled
     raw["adapt"] = {"new_channels": ["ppg"]}
     path.write_text(yaml.safe_dump(raw))
@@ -310,10 +316,10 @@ def test_forecast_probe_with_matched_leads_for_pretraining_and_adaptation(tmp_pa
 @pytest.mark.parametrize("name", FORECAST_PROBE)
 def test_forecast_probe_requires_explicit_settings(tmp_path, name):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
-    raw["probe"] = {"label_name": "stage5", "forecast": {k: v for k, v in FORECAST_PROBE.items() if k != name}}
+    raw["probe"] = {"predictor": {k: v for k, v in FORECAST_PROBE.items() if k != name}}
     path = tmp_path / "probe.yaml"
     path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match=f"Missing required key probe.forecast.{name}"):
+    with pytest.raises(ValueError, match=f"Missing required key probe.predictor.{name}"):
         load_pretrain_config(path)
 
 
@@ -334,37 +340,37 @@ def test_forecast_probe_requires_explicit_settings(tmp_path, name):
 )
 def test_invalid_forecast_probe_settings(tmp_path, setting, value):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
-    raw["probe"] = {"label_name": "stage5", "forecast": {**FORECAST_PROBE, setting: value}}
+    raw["probe"] = {"predictor": {**FORECAST_PROBE, setting: value}}
     path = tmp_path / "probe.yaml"
     path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match=f"probe.forecast.{setting}"):
+    with pytest.raises(ValueError, match=f"probe.predictor.{setting}"):
         load_pretrain_config(path)
 
 
 def test_forecast_probe_needs_room_for_history_and_longest_lead(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
     raw["data"]["max_tokens"] = 119
-    raw["probe"] = {"label_name": "stage5", "forecast": FORECAST_PROBE}
+    raw["probe"] = {"predictor": FORECAST_PROBE}
     path = tmp_path / "probe.yaml"
     path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match="probe.forecast.*data.max_tokens"):
+    with pytest.raises(ValueError, match="probe.predictor.*data.max_tokens"):
         load_pretrain_config(path)
 
 
 def test_forecast_visualization_requires_forecast_probe(tmp_path):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
-    raw["probe"] = {"label_name": "stage5"}
+    raw["probe"] = {"teacher": {"tasks": ["stage5"]}}
     raw["eval_visualizations"] = {"probe_forecast": {"enabled": True}}
     path = tmp_path / "probe.yaml"
     path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match="eval_visualizations.probe_forecast.enabled requires probe.forecast"):
+    with pytest.raises(ValueError, match="eval_visualizations.probe_forecast.enabled requires probe.predictor"):
         load_pretrain_config(path)
 
 
 @pytest.mark.parametrize("plot", ["probe_event_curves", "probe_event_timeline"])
 def test_event_plot_config(tmp_path, plot):
     raw = yaml.safe_load(CONFIG_PATH.read_text())
-    raw["probe"] = {"label_name": "stage5", "events": ["arousal_coarse", "ah_event"], "chunk_tokens": 1}
+    raw["probe"] = {"teacher": {"tasks": ["stage5", "arousal_coarse", "ah_event"], "chunk_tokens": 1}}
     raw["eval_visualizations"] = {plot: {"enabled": True}}
     path = tmp_path / "events.yaml"
     path.write_text(yaml.safe_dump(raw))
@@ -380,15 +386,24 @@ def test_event_plot_config(tmp_path, plot):
 @pytest.mark.parametrize(
     ("block", "error"),
     [
-        ({}, "Missing required key probe.label_name"),
-        ({"label_name": "stage5", "bins": 96}, "Unknown key probe.bins"),
-        ({"label_name": 5}, "probe.label_name must be a string"),
-        ({"label_name": "stage5", "chunk_tokens": 0}, "probe.chunk_tokens must be a positive integer"),
-        ({"label_name": "stage5", "chunk_tokens": True}, "probe.chunk_tokens must be a positive integer"),
-        ({"label_name": "stage5", "chunk_tokens": None}, "probe.chunk_tokens must be a positive integer"),
-        ({"label_name": "stage5", "events": "ah_event"}, "probe.events"),
-        ({"label_name": "stage5", "events": ["ahi"]}, "probe.events"),
-        ({"label_name": "stage5", "events": ["ah_event", "ah_event"]}, "probe.events"),
+        ({}, "probe requires teacher or predictor"),
+        ({"label_name": "stage5"}, "Unknown key probe.label_name"),
+        ({"events": ["ah_event"]}, "Unknown key probe.events"),
+        ({"chunk_tokens": 1}, "Unknown key probe.chunk_tokens"),
+        ({"forecast": FORECAST_PROBE}, "Unknown key probe.forecast"),
+        ({"teacher": {}}, "Missing required key probe.teacher.tasks"),
+        ({"teacher": {"tasks": ["stage5"], "bins": 96}}, "Unknown key probe.teacher.bins"),
+        ({"teacher": {"tasks": ["stage5"], "chunk_tokens": 0}}, "probe.teacher.chunk_tokens"),
+        ({"teacher": {"tasks": ["stage5"], "chunk_tokens": True}}, "probe.teacher.chunk_tokens"),
+        ({"teacher": {"tasks": ["stage5"], "chunk_tokens": None}}, "probe.teacher.chunk_tokens"),
+        ({"teacher": {"tasks": "ah_event"}}, "probe.teacher.tasks"),
+        ({"teacher": {"tasks": []}}, "probe.teacher.tasks"),
+        ({"teacher": {"tasks": ["ahi"]}}, "probe.teacher.tasks"),
+        ({"teacher": {"tasks": ["stage_transition"]}}, "probe.teacher.tasks"),
+        ({"teacher": {"tasks": ["ah_event", "ah_event"]}}, "probe.teacher.tasks"),
+        ({"teacher": {"tasks": ["stage4", "stage5"]}}, "probe.teacher.tasks"),
+        ({"predictor": {**FORECAST_PROBE, "tasks": ["respiratory_onset"]}}, "probe.predictor.tasks"),
+        ({"predictor": {**FORECAST_PROBE, "window_tokens": 10}}, "probe.predictor.window_tokens"),
     ],
 )
 def test_pretrain_rejects_invalid_probe_block(tmp_path, block, error):
@@ -907,7 +922,14 @@ def test_cross_modal_recipe_keeps_temporal_sampling_and_requires_unambiguous_cha
     assert cfg.model.predictor == baseline.model.predictor
     assert cfg.loss == baseline.loss
     assert cfg.probe.input_channels == ["breath", "heartbeat", "eeg_original"]
-    assert vars(cfg.probe.forecast) == {**FORECAST_PROBE, "lead_tokens": [10]}
+    assert cfg.probe.teacher.tasks == ["stage5", "ah_event", "arousal_coarse"]
+    assert cfg.probe.teacher.chunk_tokens == 1
+    assert cfg.probe.label_sources() == ("stage5", ["ah_event", "arousal_coarse"])
+    assert vars(cfg.probe.predictor) == {
+        **{k: v for k, v in FORECAST_PROBE.items() if k != "lead_tokens"},
+        "tasks": ["stage_transition", "respiratory_onset", "respiratory_duration", "respiratory_burden"],
+        "window_tokens": 10,
+    }
     assert cfg.eval_visualizations.probe_forecast.enabled
     assert vars(cfg.data.views) == {
         name: value
@@ -935,16 +957,20 @@ def test_cross_modal_recipe_keeps_temporal_sampling_and_requires_unambiguous_cha
 
 @pytest.mark.parametrize(
     "setting,value",
-    [("forecast.lead_tokens", [4, 20, 60]), ("forecast.context_tokens", 9), ("label_name", "stage4"), ("events", [])],
+    [
+        ("lead_tokens", [4, 20, 60]),
+        ("context_tokens", 9),
+        ("window_tokens", 4),
+        ("window_tokens", 10.0),
+        ("tasks", ["stage4"]),
+        ("tasks", []),
+        ("tasks", ["respiratory_burden"] * 2),
+    ],
 )
 def test_clinical_forecast_requires_five_minute_windows_and_labels(tmp_path, setting, value):
     raw = yaml.safe_load(CONFIG_PATH.with_name("sleep2world_cross_modal_pretrain.yaml").read_text())
-    block = raw["probe"]
-    *parents, name = setting.split(".")
-    for key in parents:
-        block = block[key]
-    block[name] = value
+    raw["probe"]["predictor"][setting] = value
     path = tmp_path / "clinical.yaml"
     path.write_text(yaml.safe_dump(raw))
-    with pytest.raises(ValueError, match="probe.forecast"):
+    with pytest.raises(ValueError, match="probe.predictor"):
         load_pretrain_config(path)

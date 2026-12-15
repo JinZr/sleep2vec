@@ -42,7 +42,7 @@ def model_and_batch(tmp_path):
         future_tokens=[1, 2, 3],
         channel_groups={"full": names, "pair": names[:2], "eeg": [names[2]]},
     )
-    raw["probe"]["forecast"].update(context_tokens=4, lead_tokens=[1, 2, 3])
+    raw["probe"]["predictor"].update(context_tokens=4, lead_tokens=[1, 2, 3])
     path = tmp_path / "tiny.yaml"
     path.write_text(yaml.safe_dump(raw))
     bundle = load_pretrain_config(path)
