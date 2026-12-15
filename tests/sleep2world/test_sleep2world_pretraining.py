@@ -2159,3 +2159,227 @@ def test_forecast_diagnostics_center_per_night_and_ignore_padding():
     assert torch.equal(probe.distances, together)
     with pytest.raises(ValueError, match="no validation night"):
         probe.metrics()
+
+
+@pytest.fixture
+def cross_modal(bundle):
+    path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_cross_modal_pretrain.yaml"
+    cfg = load_pretrain_config(path)
+    cfg.model = replace(bundle.model, cross_modal=True)
+    cfg.model.channels.append(replace(cfg.model.channels[0], name="eeg"))
+    cfg.data.views = replace(
+        cfg.data.views,
+        num_crops=2,
+        crop_tokens=[4, 4],
+        hidden_block_tokens=[1, 1],
+        crop_start_at_zero_ratio=1,
+        crop_hidden_ratio=[0.25, 0.25],
+        future_tokens=[2],
+    )
+    cfg.loss.contrastive = bundle.loss.contrastive
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        yield cfg
+
+
+def test_cross_modal_pairs_share_times_and_exclude_same_channel_positives(cross_modal):
+    cfg = replace(cross_modal, probe=None)
+    samples = _samples(cfg, available=[["heartbeat", "breath", "eeg"], ["breath", "eeg"]])
+    batch = _batch(cfg, samples)
+    views = batch["views"]
+    reversed_views = _batch(cfg, samples[::-1])["views"]
+    assert torch.equal(views["pair_channels"], reversed_views["pair_channels"].flip(0))
+    assert set(views["pair_channels"][1].tolist()) == {1, 2}
+    for key in ("night", "visible_pos", "visible_len", "target_pos", "target_len", "crop_end", "target_horizon"):
+        assert torch.equal(views[key][::2], views[key][1::2])
+    mask = views["channel_mask"]
+    assert (mask.sum(1) == 1).all() and not (mask[::2] & mask[1::2]).any()
+    assert not (mask & ~batch["available_channel_mask"][views["night"]]).any()
+    model = Sleep2worldPretraining(SimpleNamespace(), cfg).eval()
+    model.on_validation_epoch_start()
+    pairs = {}
+    model.shared_step(batch, 0, "val", pair_results=pairs)
+    a, b = pairs["anchor_view"], pairs["positive_view"]
+    assert len(a) == 2 * cfg.loss.contrastive.anchors_per_night
+    assert pairs["valid_nights"] == 2
+    assert torch.equal(views["night"][a], views["night"][b])
+    assert not (mask[a] & mask[b]).any()
+    assert (views["is_crop"][a] | views["is_crop"][b]).all()
+    with pytest.raises(ValueError, match="two available channels"):
+        _batch(cfg, _samples(cfg, lengths=(8,), available=[["heartbeat"]]))
+
+
+def test_cross_modal_loss_matches_separate_channel_forwards_and_target_scales(cross_modal):
+    cfg = replace(cross_modal, probe=None)
+    samples = _samples(cfg, available=[["heartbeat", "breath", "eeg"], ["breath", "eeg"]])
+    batch = _batch(cfg, samples)
+    views = batch["views"]
+    module = Sleep2worldPretraining(SimpleNamespace(), cfg).eval()
+    teacher, student = module.ema_model, module.model
+    names = list(student.tokenizer_mapping)
+    loss, metrics = module.shared_step(batch, 0, "train")
+    loss.backward()
+    embedding = student.predictor.target_channel_embedding
+    assert embedding.weight.grad[views["pair_channels"].unique()].abs().sum(1).gt(0).all()
+    assert all(p.grad is None for p in teacher.parameters())
+    assert all(
+        any(p.grad is not None and p.grad.abs().sum() for p in student.tokenizer_mapping[names[i]].parameters())
+        for i in views["pair_channels"].unique()
+    )
+    with torch.no_grad():
+        # Compute each clean teacher trajectory separately from the original unbatched raw signal.
+        full = []
+        for sample, pair in zip(samples, views["pair_channels"], strict=True):
+            for col in pair:
+                name = names[col]
+                single = {**sample, "tokens": {name: sample["tokens"][name]}}
+                full.append(teacher.encode_night(collate_nights([single], names))[0])
+        hidden = student.encode_views(batch)
+        separate = []
+        for row, night in enumerate(views["night"]):
+            pos = views["visible_pos"][row, : views["visible_len"][row]]
+            channel = views["channel_mask"][row]
+            name = names[channel.long().argmax()]
+            raw = samples[night]["tokens"][name][pos]
+            features = student.tokenizer_mapping[name](raw[None])
+            fused = student.fusion(features[:, :, None].expand(-1, -1, len(names), -1), channel[None])
+            encoded = student.encode_inputs(
+                student.embedding_projection(fused), pos[None], torch.ones_like(pos[None], dtype=torch.bool)
+            )
+            torch.testing.assert_close(hidden[row, : len(pos)], encoded[0])
+            separate.append(encoded[0])
+        errors = [[], []]
+        baseline = []
+        for row, stream in enumerate(views["stream"]):
+            target_pos = views["target_pos"][row, : views["target_len"][row]]
+            target = full[stream][target_pos]
+            scale = full[stream].std(0, unbiased=False).clamp_min(cfg.loss.prediction.sigma_floor)
+            future = target_pos >= views["crop_end"][row]
+            last = full[stream][views["crop_end"][row] - 1]
+            baseline.append(
+                F.smooth_l1_loss((last - target[future]) / scale, torch.zeros_like(target[future]), reduction="none")
+            )
+            for swap in (0, 1):
+                source = row ^ swap
+                z = separate[source]
+                pred = student.predictor(
+                    z[None],
+                    views["visible_pos"][source, : len(z)][None],
+                    views["visible_len"][source, None],
+                    target_pos[None],
+                    views["target_len"][row, None],
+                    target_channel=views["channel_mask"][row].long().argmax().view(1),
+                )[0]
+                errors[swap].append(
+                    F.smooth_l1_loss((pred - target) / scale, torch.zeros_like(target), reduction="none")
+                )
+        same, cross = [torch.cat(parts).mean() for parts in errors]
+        torch.testing.assert_close(metrics["train_self_pred_loss"], same)
+        torch.testing.assert_close(metrics["train_cross_pred_loss"], cross)
+        torch.testing.assert_close(metrics["train_persist_loss_h2"], torch.cat(baseline).mean())
+        torch.testing.assert_close(
+            loss, (same + cross) / 2 + cfg.loss.contrastive.weight * metrics["train_contrastive_loss"]
+        )
+
+
+def test_cross_modal_target_channels_and_checkpoint_order(cross_modal, tmp_path):
+    cfg = replace(cross_modal, probe=None)
+    paired = Sleep2worldPretraining(SimpleNamespace(), cfg)
+    checkpoint = {"state_dict": paired.state_dict()}
+    paired.on_save_checkpoint(checkpoint)
+    path = tmp_path / "paired.ckpt"
+    torch.save(checkpoint, path)
+    reordered = Sleep2worldPretrainModel(replace(cfg.model, channels=cfg.model.channels[::-1]))
+    load_pretrain_init_weights(reordered, path, strict=True)
+    original = paired.ema_model.predictor.target_channel_embedding.weight
+    assert torch.equal(reordered.predictor.target_channel_embedding.weight, original.flip(0))
+    legacy = Sleep2worldPretrainModel(replace(cfg.model, cross_modal=False))
+    extra = set(paired.model.state_dict()) - set(legacy.state_dict())
+    assert extra == {"predictor.target_channel_embedding.weight"}
+    assert original.numel() == len(cfg.model.channels) * cfg.model.predictor.hidden_size
+    paired.on_load_checkpoint(checkpoint)
+    del checkpoint["model_config"]["cross_modal"]
+    with pytest.raises(ValueError, match="cross_modal"):
+        paired.on_load_checkpoint(checkpoint)
+
+
+@torch.no_grad()
+def test_cross_modal_probes_fit_separate_single_channels_and_log_images(cross_modal, monkeypatch):
+    samples = _samples(cross_modal, lengths=(12, 10, 11))
+    for sample in samples:
+        sample["probe_labels"] = torch.arange(sample["length"]) % 5
+        events = torch.zeros(sample["length"], 30, dtype=torch.int8)
+        events[::2, 5:12] = 1
+        sample["probe_events"] = {"arousal_coarse": events, "ah_event": events.roll(1, dims=0)}
+    batch = _batch(cross_modal, samples)
+    model = Sleep2worldPretraining(SimpleNamespace(), cross_modal).eval()
+    logger = Mock(spec=WandbLogger)
+    model.trainer = SimpleNamespace(
+        val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=9
+    )
+    logged = {}
+    monkeypatch.setattr(model, "log_dict", lambda values, **kwargs: logged.update(values))
+    model.on_train_epoch_start()
+    model.shared_step(batch, 0, "train")
+    model.on_validation_epoch_start()
+    model.validation_step(batch, 0)
+    model.on_validation_epoch_end()
+    assert not any(k.startswith("val_probe_") for k in logged)
+    keys = {call.kwargs["key"] for call in logger.log_image.call_args_list}
+    for name in ("breath", "heartbeat"):
+        selected = [{**s, "tokens": {name: s["tokens"][name]}} for s in samples]
+        single = collate_nights(selected, list(model.model.tokenizer_mapping))
+        for stage, events in model.channel_probes[name]:
+            features = model.ema_model.encode_night(single, chunk_tokens=stage.chunk_tokens)
+            expected = StageProbe("stage5", chunk_tokens=stage.chunk_tokens, feature_planes=False)
+            expected.reset("cpu", features.size(-1))
+            expected.accumulate(features, batch["probe_labels"])
+            expected.fit()
+            expected.score(features, batch["probe_labels"])
+            # The two float32 encoder paths project packed and padded rows, respectively.
+            torch.testing.assert_close(stage.gram, expected.gram, rtol=1e-5, atol=1e-5)
+            for key, value in expected.metrics().items():
+                torch.testing.assert_close(logged[f"{name}/{key}"], value, rtol=1e-5, atol=1e-5)
+            for event in events:
+                suffix = "_chunk1" if stage.chunk_tokens else ""
+                for metric in ("auroc", "auprc"):
+                    assert torch.isfinite(logged[f"{name}/val_probe_{event.label_name}{suffix}_{metric}"])
+                assert f"{name}/val_probe_{event.label_name}_curves" in keys
+        assert f"{name}/val_probe_event_timeline" in keys
+        assert f"{name}/val_probe_stage5_feature_planes" in keys
+    assert not torch.equal(model.channel_probes["breath"][0][0].gram, model.channel_probes["heartbeat"][0][0].gram)
+    for call in logger.log_image.call_args_list:
+        assert set(call.kwargs["caption"]) == {call.kwargs["key"].split("/")[0]}
+    del samples[0]["tokens"]["heartbeat"]
+    with pytest.raises(ValueError, match="heartbeat"):
+        model.shared_step(_batch(cross_modal, samples), 0, "train")
+
+
+def test_cross_modal_cnn_reuses_student_views_for_both_predictions_under_autocast(cross_modal, monkeypatch):
+    cfg = replace(cross_modal, probe=None)
+    cfg.model.backbone.chunk_attention = ChunkAttentionConfig(0.5, [1, 3])
+    for ch in cfg.model.channels:
+        ch.input_dim = 120
+        ch.tokenizer = replace(
+            ch.tokenizer,
+            name="multiscale_cnn_pool",
+            kwargs=dict(frames_per_token=120, local_dim=8, observation_tokens=6),
+        )
+    model = Sleep2worldPretraining(SimpleNamespace(), cfg)
+    batch = _batch(cfg, _samples(cfg, available=[{"breath", "heartbeat"}] * 2))
+    enc = Mock(wraps=model.model.encode_views)
+    monkeypatch.setattr(model.model, "encode_views", enc)
+    unused = model.model.tokenizer_mapping["eeg"]
+    monkeypatch.setattr(unused, "forward", Mock(side_effect=AssertionError))
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss, _ = model.shared_step(batch, 0, "train")
+    enc.assert_called_once()
+    chunks = enc.call_args.args[0]["views"]["chunk_tokens"]
+    assert torch.equal(chunks[::2], chunks[1::2])
+    assert loss.isfinite()
+    loss.backward()
+    for name in ("heartbeat", "breath"):
+        grad = model.model.tokenizer_mapping[name].cnn.pool.weight.grad
+        assert grad.isfinite().all() and grad.abs().sum() > 0
+    for p in unused.parameters():
+        assert p.grad is None

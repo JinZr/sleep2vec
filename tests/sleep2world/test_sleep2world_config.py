@@ -895,3 +895,37 @@ def test_coarse_arousal_examples_and_monitor(tmp_path, forecast):
         args.config.write_text(yaml.safe_dump(raw))
         with pytest.raises(ValueError, match="monitor"):
             apply_finetune_config(args)
+
+
+def test_cross_modal_recipe_keeps_temporal_sampling_and_requires_unambiguous_channels(tmp_path):
+    path = CONFIG_PATH.with_name("sleep2world_cross_modal_pretrain.yaml")
+    baseline = load_pretrain_config(CONFIG_PATH.with_name("sleep2world_multiscale_pretrain.yaml"))
+    cfg = load_pretrain_config(path)
+    assert cfg.model.cross_modal and not baseline.model.cross_modal
+    assert cfg.model.backbone == baseline.model.backbone
+    assert cfg.model.channels == baseline.model.channels
+    assert cfg.model.predictor == baseline.model.predictor
+    assert cfg.loss == baseline.loss
+    assert cfg.probe.input_channels == ["breath", "heartbeat"]
+    assert vars(cfg.data.views) == {
+        name: value
+        for name, value in vars(baseline.data.views).items()
+        if name not in ("single_channel_view_ratio", "channel_groups")
+    }
+    raw = yaml.safe_load(path.read_text())
+    check = tmp_path / "cfg.yaml"
+    for key in ("single_channel_view_ratio", "channel_groups"):
+        raw["data"]["views"][key] = getattr(baseline.data.views, key)
+        check.write_text(yaml.safe_dump(raw))
+        with pytest.raises(ValueError, match=key):
+            load_pretrain_config(check)
+        del raw["data"]["views"][key]
+    raw["model"]["cross_modal"] = "false"
+    check.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="cross_modal"):
+        load_pretrain_config(check)
+    raw["model"]["cross_modal"] = True
+    del raw["probe"]["input_channels"]
+    check.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="input_channels"):
+        load_pretrain_config(check)

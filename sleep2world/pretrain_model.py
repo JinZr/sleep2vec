@@ -49,17 +49,19 @@ class Sleep2worldEncoder(nn.Module):
         counts = batch["length"][:, None] * batch["available_channel_mask"]
         return counts.cumsum(dim=0) - counts
 
-    def _tokenize(self, batch, time_mask):
-        channel_mask = batch["available_channel_mask"]
+    def _channel_tokens(self, batch, time_mask, channel_mask):
         starts = self._channel_starts(batch)
-        by_channel = {}
         for i, (name, tokenizer) in enumerate(self.tokenizer_mapping.items()):
             nights, times = (channel_mask[:, i, None] & time_mask).nonzero(as_tuple=True)
             if nights.numel() == 0:
                 continue
             # Each channel concatenates only the nights that have it, in batch order.
             raw = batch["tokens"][name][starts[nights, i] + times]
-            encoded = tokenizer(raw.unsqueeze(0)).squeeze(0)
+            yield i, name, nights, times, tokenizer(raw.unsqueeze(0)).squeeze(0)
+
+    def _tokenize(self, batch, time_mask):
+        by_channel = {}
+        for _, name, nights, times, encoded in self._channel_tokens(batch, time_mask, batch["available_channel_mask"]):
             dense = encoded.new_zeros((*time_mask.shape, encoded.size(-1)))
             dense[nights, times] = encoded
             by_channel[name] = dense
@@ -68,6 +70,18 @@ class Sleep2worldEncoder(nn.Module):
         present = next(iter(by_channel.values()))
         missing = present.new_zeros(()).expand_as(present)
         return torch.stack([by_channel.get(name, missing) for name in self.tokenizer_mapping], dim=2)
+
+    def _single_channel_inputs(self, batch, time_mask, channels):
+        # The packed offsets still depend on every available channel, including unselected ones.
+        rows = channels.new_full(batch["available_channel_mask"].shape, -1)
+        rows.scatter_(1, channels, torch.arange(channels.numel(), device=channels.device).view_as(channels))
+        inputs = None
+        for i, _, nights, times, encoded in self._channel_tokens(batch, time_mask, rows >= 0):
+            projected = self.embedding_projection(self.fusion.single_channel(encoded))
+            if inputs is None:
+                inputs = projected.new_zeros(channels.numel(), time_mask.size(1), projected.size(-1))
+            inputs[rows[nights, i], times] = projected
+        return inputs
 
     def _fuse_block(self, tokens, offsets, channels, frame_masks, teacher):
         observations = None
@@ -151,10 +165,14 @@ class Sleep2worldEncoder(nn.Module):
             attention_mask=attention_mask,
         ).last_hidden_state
 
-    def night_inputs(self, batch):
+    def night_inputs(self, batch, *, single_channels=None):
         length = batch["length"]
         positions = torch.arange(int(length.max()), device=length.device).expand(len(length), -1)
         attention_mask = positions < length[:, None]
+        if single_channels is not None:
+            inputs = self._single_channel_inputs(batch, attention_mask, single_channels)
+            count = single_channels.size(1)
+            return inputs, positions.repeat_interleave(count, 0), attention_mask.repeat_interleave(count, 0)
         if self.hierarchy is not None:
             night = torch.arange(len(length), device=length.device)
             inputs, _, _, _ = self._hierarchical_inputs(
@@ -179,14 +197,21 @@ class Sleep2worldEncoder(nn.Module):
         length = batch["length"]
         time_mask = attention_mask.new_zeros((len(length), int(length.max())))
         time_mask[night[rows], positions[rows, slots]] = True
-        channel_tokens = self._tokenize(batch, time_mask)
+        if "pair_channels" in views:
+            inputs = self._single_channel_inputs(batch, time_mask, views["pair_channels"])
+        else:
+            channel_tokens = self._tokenize(batch, time_mask)
         hidden = None
         chunk_tokens = views.get("chunk_tokens")
         for rows, pos, _ in _view_groups(views):
             width = pos.size(1)
-            fused = self.fusion(channel_tokens[night[rows, None], pos], views["channel_mask"][rows])
+            if "pair_channels" in views:
+                view_inputs = inputs[views["stream"][rows, None], pos]
+            else:
+                fused = self.fusion(channel_tokens[night[rows, None], pos], views["channel_mask"][rows])
+                view_inputs = self.embedding_projection(fused)
             encoded = self.encode_inputs(
-                self.embedding_projection(fused),
+                view_inputs,
                 pos,
                 attention_mask[rows, :width],
                 None if chunk_tokens is None else chunk_tokens[rows],
@@ -246,6 +271,7 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
             model_config.predictor,
             model_config.backbone.attention_backend,
             self.encoder.config.max_position_embeddings,
+            num_target_channels=len(model_config.channels) if model_config.cross_modal else None,
         )
         if self.hierarchy is not None:
             dim = self.hierarchy.local_dim
@@ -291,7 +317,10 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
             if self.hierarchy is not None and not width:
                 continue
             targets = views["target_pos"][rows, :width]
-            predicted = self.predictor(hidden[rows, : pos.size(1)], pos, visible_len, targets, target_len)
+            kwargs = {}
+            if "pair_channels" in views:
+                kwargs["target_channel"] = views["pair_channels"].flatten()[views["stream"][rows]]
+            predicted = self.predictor(hidden[rows, : pos.size(1)], pos, visible_len, targets, target_len, **kwargs)
             if prediction is None:
                 prediction = predicted.new_zeros((*views["target_pos"].shape, predicted.size(-1)))
             prediction[rows, :width] = predicted

@@ -195,3 +195,37 @@ def test_adaptation_rejects_used_run_directory_before_init_or_scan(adapt_run):
     assert checkpoint.read_bytes() == b"previous run"
     init.assert_not_called()
     loader.assert_not_called()
+
+
+def test_wandb_hides_details_without_filtering_metric_history():
+    run = Mock()
+    logger = pretrain.PretrainWandbLogger(experiment=run)
+    overview = {
+        "train_loss",
+        "val_self_pred_loss",
+        "val_cross_pred_loss",
+        "val_pred_skill",
+        "val_teacher_sigma_mean",
+        "val_contrastive_acc",
+        "breath/val_probe_stage5_macro_f1",
+        "heartbeat/val_probe_ah_event_chunk1_auprc",
+        "lr-AdamW/pg1",
+    }
+    details = {
+        "val_pair_acc/breath__heartbeat",
+        "train_pred_loss_h60",
+        "val_persist_loss_h20",
+        "val_probe_stage5_forecast_lead4_macro_f1",
+        "breath/val_probe_stage5_accuracy",
+        "heartbeat/val_probe_ah_event_auroc",
+        "heartbeat/train_teacher_chunk1_effective_rank",
+    }
+    metrics = {name: i * 0.01 for i, name in enumerate(sorted(overview | details))}
+    metrics["breath/val_probe_event_timeline"] = [Mock()]
+    for step in (5, 10):
+        logger.log_metrics(metrics, step=step)
+        run.log.assert_called_with({**metrics, "trainer/global_step": step})
+    assert run.define_metric.call_count == len(details)
+    assert {call.args[0] for call in run.define_metric.call_args_list} == details
+    for call in run.define_metric.call_args_list:
+        assert call.kwargs == dict(step_metric="trainer/global_step", step_sync=True, hidden=True)

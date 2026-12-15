@@ -173,6 +173,7 @@ class ModelConfig:
     backbone: BackboneConfig
     projection: ProjectionConfig
     predictor: PredictorConfig
+    cross_modal: bool = False
 
 
 def channel_feature_dim(channels: list[ChannelConfig]) -> int:
@@ -220,19 +221,24 @@ def _build_channels(raw) -> list[ChannelConfig]:
 
 
 def _build_model_config(raw) -> ModelConfig:
-    model = _keys(raw, "model", ("channels", "backbone", "projection", "predictor"))
+    model = _keys(raw, "model", ("channels", "backbone", "projection", "predictor"), ("cross_modal",))
     config = ModelConfig(
         channels=_build_channels(model["channels"]),
         backbone=_build_backbone_config(model["backbone"], pretrain=True),
         projection=_construct(ProjectionConfig, model["projection"], "model.projection"),
         predictor=_construct(PredictorConfig, model["predictor"], "model.predictor"),
+        cross_modal=model.get("cross_modal", False),
     )
+    if type(config.cross_modal) is not bool:
+        raise ValueError("model.cross_modal must be a boolean.")
+    if config.cross_modal and (config.backbone.hierarchy is not None or len(config.channels) < 2):
+        raise ValueError("model.cross_modal requires at least two model.channels and no model.backbone.hierarchy.")
     validate_model_config(config)
     return config
 
 
 @dataclass
-class ViewsConfig:
+class MaskedViewsConfig:
     whole_night_hidden_ratio: list[float]
     hidden_block_tokens: list[int]
     num_crops: int
@@ -240,8 +246,6 @@ class ViewsConfig:
     crop_start_at_zero_ratio: float
     crop_hidden_ratio: list[float]
     future_tokens: list[int]
-    single_channel_view_ratio: float
-    channel_groups: dict[str, list[str]]
     val_seed: int
 
     def __post_init__(self):
@@ -260,13 +264,22 @@ class ViewsConfig:
             raise ValueError("hidden_block_tokens and crop_tokens must give positive lengths to sample views.")
         _positive_int(self.num_crops, "data.views.num_crops")
         _ratio(self.crop_start_at_zero_ratio, "data.views.crop_start_at_zero_ratio")
-        _ratio(self.single_channel_view_ratio, "data.views.single_channel_view_ratio")
         if not isinstance(self.future_tokens, list) or not self.future_tokens:
             raise ValueError("data.views.future_tokens must be a non-empty list.")
         for horizon in self.future_tokens:
             _positive_int(horizon, "data.views.future_tokens")
         if type(self.val_seed) is not int:
             raise ValueError("data.views.val_seed must be an integer.")
+
+
+@dataclass
+class ViewsConfig(MaskedViewsConfig):
+    single_channel_view_ratio: float
+    channel_groups: dict[str, list[str]]
+
+    def __post_init__(self):
+        super().__post_init__()
+        _ratio(self.single_channel_view_ratio, "data.views.single_channel_view_ratio")
 
 
 @dataclass
@@ -314,7 +327,7 @@ class HierarchicalViewsConfig:
 @dataclass
 class PretrainDataConfig:
     max_tokens: int
-    views: ViewsConfig | HierarchicalViewsConfig
+    views: MaskedViewsConfig | HierarchicalViewsConfig
 
     def __post_init__(self):
         _positive_int(self.max_tokens, "data.max_tokens")
@@ -524,10 +537,17 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
 
     if probe is not None and "input_channels" in root["probe"]:
         check_channels(probe.input_channels, "probe.input_channels")
+    if model.cross_modal and probe is not None:
+        if probe.input_channels is None:
+            raise ValueError("model.cross_modal requires probe.input_channels for independent single-channel probes.")
+        if "forecast" in root["probe"]:
+            raise ValueError("probe.forecast has no target channel for model.cross_modal.")
     data = _keys(root["data"], "data", ("max_tokens", "views"))
     hierarchy = model.backbone.hierarchy
     if hierarchy is None:
-        views = _construct(ViewsConfig, data["views"], "data.views")
+        if model.cross_modal and "adapt" in root:
+            raise ValueError("adapt does not support model.cross_modal.")
+        views = _construct(MaskedViewsConfig if model.cross_modal else ViewsConfig, data["views"], "data.views")
         raw_loss = _keys(root["loss"], "loss", ("prediction", "contrastive"))
         loss = LossConfig(
             prediction=_construct(PredictionLossConfig, raw_loss["prediction"], "loss.prediction"),
@@ -571,8 +591,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
                 else None
             ),
         )
-    groups = views.channel_groups
-    if not isinstance(groups, dict) or not groups:
+    groups = {} if model.cross_modal else views.channel_groups
+    if not model.cross_modal and (not isinstance(groups, dict) or not groups):
         raise ValueError("data.views.channel_groups must be a non-empty mapping.")
     for group, channels in groups.items():
         if not isinstance(group, str) or not isinstance(channels, list) or not channels:

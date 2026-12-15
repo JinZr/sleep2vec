@@ -97,6 +97,8 @@ def validate_checkpoint_channels(checkpoint, model_config) -> None:
 
 def checkpoint_model_config(model_config):
     stored = asdict(model_config)
+    if not stored.get("cross_modal"):
+        stored.pop("cross_modal", None)
     for key in ("chunk_attention", "chunk_tokens", "hierarchy"):
         if stored["backbone"][key] is None:
             del stored["backbone"][key]
@@ -110,7 +112,7 @@ def _checkpoint_backbone(checkpoint):
 
 def validate_pretrain_resume_checkpoint(checkpoint, model_config) -> None:
     validate_checkpoint_channels(checkpoint, model_config)
-    stored = dict(checkpoint["model_config"])
+    stored = {"cross_modal": False, **checkpoint["model_config"]}
     if isinstance(stored.get("backbone"), dict):
         stored["backbone"] = _checkpoint_backbone(checkpoint)
     differing = [field for field, value in asdict(model_config).items() if stored.get(field) != value]
@@ -153,6 +155,10 @@ def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> d
     state, _ = extract_pretrain_init_state_dict(ckpt, prefixes=("ema_model.",))
     validate_checkpoint_channels(ckpt, model_config)
     stored = {**ckpt["model_config"], "backbone": _checkpoint_backbone(ckpt)}
+    if stored.get("cross_modal") and model_config.predictor is not None:
+        raise ValueError(
+            "A cross-modal checkpoint supports encoder-only initialization, not an unconditioned predictor."
+        )
     expected = asdict(model_config)
     training_attention = stored["backbone"]["chunk_attention"]
     for config in (stored, expected):
@@ -266,25 +272,27 @@ def _load_pretrain_init_state(module, ckpt_path, ckpt, filtered_state_dict, used
     loadable_keys = filtered_state_dict.keys() & target_keys
     missing_rows = []
     unexpected_rows = []
-    if _CHANNEL_EMBEDDING in filtered_state_dict:
+    for key in (_CHANNEL_EMBEDDING, "predictor.target_channel_embedding.weight"):
+        if key not in filtered_state_dict or key not in target_state:
+            continue
         # The encoder builds its ModuleDict in config order and stacks channels in that same order.
         current = list(module.tokenizer_mapping)
         stored = _checkpoint_channel_names(ckpt, current)
-        weight = filtered_state_dict[_CHANNEL_EMBEDDING]
+        weight = filtered_state_dict[key]
         if weight.size(0) != len(stored):
             raise ValueError(f"Checkpoint has {weight.size(0)} channel embedding rows for channels {stored}.")
         if stored != current:
             rows = dict(zip(stored, weight))
-            fresh = target_state[_CHANNEL_EMBEDDING]
-            missing_rows = [f"{_CHANNEL_EMBEDDING}[{name}]" for name in current if name not in rows]
-            unexpected_rows = [f"{_CHANNEL_EMBEDDING}[{name}]" for name in stored if name not in current]
+            fresh = target_state[key]
+            missing_rows += [f"{key}[{name}]" for name in current if name not in rows]
+            unexpected_rows += [f"{key}[{name}]" for name in stored if name not in current]
             if strict and (missing_rows or unexpected_rows):
                 raise RuntimeError(f"Missing channel rows: {missing_rows}. Unexpected channel rows: {unexpected_rows}.")
-            filtered_state_dict[_CHANNEL_EMBEDDING] = torch.stack(
+            filtered_state_dict[key] = torch.stack(
                 [rows[name].to(fresh) if name in rows else fresh[i] for i, name in enumerate(current)]
             )
-            if len(missing_rows) == len(current):
-                loadable_keys.discard(_CHANNEL_EMBEDDING)
+            if not rows.keys() & set(current):
+                loadable_keys.discard(key)
     load_info = module.load_state_dict(filtered_state_dict, strict=strict)
     # A subtree matched but the module took nothing from it: this checkpoint holds a different
     # model. `strict=False` is there to tolerate a partial mismatch -- a renamed channel, a

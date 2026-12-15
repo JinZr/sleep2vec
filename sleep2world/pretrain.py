@@ -6,6 +6,7 @@ import pytorch_lightning as pl
 from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
 from pytorch_lightning.loggers import CSVLogger, WandbLogger
 from pytorch_lightning.strategies import DDPStrategy, DeepSpeedStrategy
+from pytorch_lightning.utilities.rank_zero import rank_zero_only
 import torch
 import wandb
 
@@ -17,6 +18,41 @@ from sleep2world.data.loaders import build_pretrain_dataloaders
 from sleep2world.distributed import is_rank_zero_process
 from sleep2world.sleep2world_adaptation import Sleep2worldAdaptation
 from sleep2world.sleep2world_modelling import Sleep2worldPretraining
+
+
+class PretrainWandbLogger(WandbLogger):
+    """Keep detailed scalars in run history without creating a panel for each one."""
+
+    _overview = {
+        "train_loss",
+        "val_loss",
+        "val_pred_loss",
+        "val_self_pred_loss",
+        "val_cross_pred_loss",
+        "val_contrastive_acc",
+        "val_teacher_sigma_mean",
+        "val_teacher_sigma_floor_frac",
+        "val_pred_skill",
+        "val_pred_skill_vs_night_mean",
+    }
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._hidden = set()
+
+    @rank_zero_only
+    def log_metrics(self, metrics, step=None):
+        for key, value in metrics.items():
+            if key in self._hidden or key in self._overview or not isinstance(value, (float, int, torch.Tensor)):
+                continue
+            name = key.split("/", 1)[-1] if not key.startswith(("train_", "val_")) else key
+            if not name.startswith(("train_", "val_")):
+                continue
+            if name.startswith("val_probe_") and name.endswith(("_macro_f1", "_auprc")) and "lead" not in name:
+                continue
+            self.experiment.define_metric(key, step_metric="trainer/global_step", step_sync=True, hidden=True)
+            self._hidden.add(key)
+        super().log_metrics(metrics, step=step)
 
 
 def sleep2world_pretrain(args, *, adapt_config=None):
@@ -82,7 +118,8 @@ def sleep2world_pretrain(args, *, adapt_config=None):
                 logging.warning("Unexpected init keys: %s", result.unexpected_keys)
             model.model_averager.sync_from_student()
 
-    logger = WandbLogger(
+    logger_cls = PretrainWandbLogger if adapt_config is None else WandbLogger
+    logger = logger_cls(
         project=f"sleep2world-{task}",
         name=f"sleep2world-{task}-{run_name}",
         save_dir=str(exp_dir),

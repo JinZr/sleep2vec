@@ -1,0 +1,104 @@
+# Purpose:
+#   Compare single-channel self and cross-modal prediction with the fused multiscale model.
+# Run with:
+#   Use sleep2world.pretrain with a fresh version name and a whole-night preset or index.
+# Fixed by contract:
+#   Each night needs at least two available channels. Probes score breath and heartbeat independently.
+# Example starting values:
+#   At 120 frames per token, each 20-frame pooling stride is five seconds. The teacher uses full attention.
+# Resulting checkpoint:
+#   The predictor includes target-channel embeddings. The encoder can be loaded on its own.
+model:
+  cross_modal: true
+  backbone:
+    name: roformer
+    hidden_size: 1024
+    num_hidden_layers: 16
+    num_attention_heads: 16
+    vocab_size: 1
+    attention_backend: sdpa
+    chunk_attention:
+      full_attention_ratio: 0.5
+      chunk_tokens: [1, 20]
+  projection:
+    name: simclr
+    enabled: true
+    hidden_dim: 768
+    out_dim: 128
+  predictor:
+    hidden_size: 384
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    intermediate_size: 1536
+  channels:
+    - name: heartbeat
+      alias: psg_heartbeat
+      input_dim: 120
+      tokenizer: &tokenizer
+        name: multiscale_cnn_pool
+        out_dim: 768
+        kwargs:
+          frames_per_token: 120
+          local_dim: 128
+          observation_tokens: 6
+    - {name: breath, alias: psg_breath, input_dim: 120, tokenizer: *tokenizer}
+    - {name: eeg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: ecg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: eog_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: emg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: spo2, input_dim: 120, tokenizer: *tokenizer}
+    - {name: resp_original, input_dim: 120, tokenizer: *tokenizer}
+    - {name: resp_nasal_original, input_dim: 120, tokenizer: *tokenizer}
+    - {name: ppg, input_dim: 3000, tokenizer: *tokenizer}
+    - {name: actigraphy, input_dim: 960, tokenizer: *tokenizer}
+data:
+  max_tokens: 1535
+  views:
+    whole_night_hidden_ratio:
+      - 0.5
+      - 0.75
+    hidden_block_tokens:
+      - 10
+      - 40
+    num_crops: 3
+    crop_tokens:
+      - 60
+      - 240
+    crop_start_at_zero_ratio: 0.25
+    crop_hidden_ratio:
+      - 0.15
+      - 0.35
+    future_tokens:
+      - 4
+      - 20
+      - 60
+    val_seed: 0
+loss:
+  prediction:
+    weight: 1.0
+    smooth_l1_beta: 1.0
+    sigma_floor: 0.05
+  contrastive:
+    weight: 0.25
+    temperature: 0.1
+    anchors_per_night: 64
+    within_night_negatives: 64
+    cross_night_negatives: 64
+    guard_band_tokens: 10
+model_averaging:
+  name: ema
+  params:
+    enabled: true
+    base_momentum: 0.99
+    final_momentum: 1.0
+    use_for_eval: false
+probe:
+  label_name: stage5
+  input_channels: [breath, heartbeat]
+  chunk_tokens: 1
+  events: [arousal_coarse, ah_event]
+eval_visualizations:
+  contrastive_heatmap: {enabled: true}
+  probe_feature_planes: {enabled: true}
+  probe_event_curves: {enabled: true}
+  probe_event_timeline: {enabled: true}

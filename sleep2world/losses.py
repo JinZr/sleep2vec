@@ -81,6 +81,7 @@ def sample_contrastive_pairs(
     cross_night_negatives,
     guard_band_tokens,
     generator,
+    channel_ids=None,
 ) -> ContrastiveSample:
     device = visible_pos.device
     num_views, width = visible_pos.shape
@@ -103,6 +104,8 @@ def sample_contrastive_pairs(
     offset = torch.arange(a.numel(), device=device) - (counts.cumsum(0) - counts)[a]
     b = order[start[a] + offset]
     eligible = (a != b) & (is_crop[a] | is_crop[b])
+    if channel_ids is not None:
+        eligible &= channel_ids[a] != channel_ids[b]
     a, b = a[eligible], b[eligible]
     pair, pos = (visible[a] & visible[b]).nonzero(as_tuple=True)
     a, b = a[pair], b[pair]

@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import pytorch_lightning as pl
 from pytorch_lightning.loggers import WandbLogger
 import torch
@@ -86,6 +88,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                         for name in config_bundle.probe.events
                     ]
                     self.probe_groups.append((stage, events))
+        self.channel_probes = {}
+        if self.model_config.cross_modal and self.probe_channels:
+            for i, channel in enumerate(self.probe_channels):
+                self.channel_probes[channel] = deepcopy(self.probe_groups) if i else self.probe_groups
         self.model = Sleep2worldPretrainModel(self.model_config)
         self.model_averager = self._build_model_averager(config_bundle)
         if self.model_averager is None or not self.model_averager.enabled:
@@ -97,6 +103,15 @@ class Sleep2worldPretraining(pl.LightningModule):
 
     def _teacher_batch(self, batch):
         return batch
+
+    def _probe_sets(self):
+        return self.channel_probes or {"": self.probe_groups}
+
+    def _probes(self):
+        for channel, groups in self._probe_sets().items():
+            for stage, events in groups:
+                for probe in (stage, *events):
+                    yield channel, probe
 
     def on_save_checkpoint(self, checkpoint):
         super().on_save_checkpoint(checkpoint)
@@ -176,9 +191,8 @@ class Sleep2worldPretraining(pl.LightningModule):
     def on_train_epoch_start(self):
         if self.forecast_probe is not None:
             self.forecast_probe.reset(self.device, self.model_config.backbone.hidden_size)
-        for stage, events in self.probe_groups:
-            for probe in (stage, *events):
-                probe.reset(self.device, self.model_config.backbone.hidden_size)
+        for _, probe in self._probes():
+            probe.reset(self.device, self.model_config.backbone.hidden_size)
 
     def _select_timelines(self, batch, count):
         sampler = self._val_sampler
@@ -197,20 +211,27 @@ class Sleep2worldPretraining(pl.LightningModule):
         start = rank + stride * self._val_nights_seen
         return {(index - start) // stride: entry for (_, index), entry in self._timelines.items() if index >= start}
 
-    def _update_probes(self, teacher, batch, inputs, full_target, sigma, count, prefix, timelines):
-        if self.probe_channels is not None:
+    def _update_probes(self, teacher, batch, inputs, full_target, sigma, count, prefix, timelines, channel, groups):
+        channels = [channel] if channel else self.probe_channels
+        if channels is not None:
             available = batch["available_channel_mask"]
-            columns = available.new_tensor([ch.name in self.probe_channels for ch in self.model_config.channels])
+            columns = available.new_tensor([ch.name in channels for ch in self.model_config.channels])
             if not available[:, columns].all():
-                raise ValueError(f"Every probe night must contain all probe.input_channels: {self.probe_channels}.")
-            # Restrict before tokenization and fusion. The packed offsets of retained channels are unchanged.
-            batch = {**batch, "available_channel_mask": available & columns}
-            inputs = teacher.night_inputs(batch)
+                raise ValueError(f"Every probe night must contain all probe.input_channels: {channels}.")
+            if channel:
+                selected = torch.where(columns)[0].expand(len(available), 1)
+                inputs = teacher.night_inputs(batch, single_channels=selected)
+            else:
+                # The packed offsets of retained channels are unchanged.
+                batch = {**batch, "available_channel_mask": available & columns}
+                inputs = teacher.night_inputs(batch)
             full_target = teacher.encode_inputs(*inputs)
             if self.forecast_probe is not None:
                 sigma = teacher_sigma(full_target, batch["length"]).clamp_min(self.prediction_cfg.sigma_floor)
 
-        for stage, events in self.probe_groups:
+        if channel and timelines is not None:
+            timelines = {i: (stages, traces.setdefault(channel, {})) for i, (stages, traces) in timelines.items()}
+        for stage, events in groups:
             if stage.chunk_tokens is None:
                 features = full_target
             elif inputs is None:
@@ -240,6 +261,9 @@ class Sleep2worldPretraining(pl.LightningModule):
     def shared_step(self, batch, batch_idx, prefix, *, pair_results=None):
         views = batch["views"]
         night = views["night"]
+        stream = views.get("stream", night)
+        paired = self.model_config.cross_modal
+        teacher_lengths = batch["length"].repeat_interleave(2) if paired else batch["length"]
         prediction_cfg = self.prediction_cfg
         contrastive_cfg = self.loss_config.alignment if self.hierarchy else self.loss_config.contrastive
         beta = prediction_cfg.smooth_l1_beta
@@ -248,9 +272,12 @@ class Sleep2worldPretraining(pl.LightningModule):
             teacher.eval()
             teacher_batch = self._teacher_batch(batch)
             share_inputs = self.forecast_probe is not None and self.probe_channels is None
-            inputs = teacher.night_inputs(teacher_batch) if share_inputs else None
+            if paired:
+                inputs = teacher.night_inputs(teacher_batch, single_channels=views["pair_channels"])
+            else:
+                inputs = teacher.night_inputs(teacher_batch) if share_inputs else None
             full_target = teacher.encode_night(teacher_batch) if inputs is None else teacher.encode_inputs(*inputs)
-            count = len(full_target)
+            count = len(batch["length"])
             timelines = None
             if prefix == "val" and (self.hierarchy or self.probe is not None or pair_results is not None):
                 sampler = self._val_sampler
@@ -265,19 +292,22 @@ class Sleep2worldPretraining(pl.LightningModule):
                         self._channel_pairs += single_channel_alignment(
                             self.model, batch, count, contrastive_cfg, (self.val_seed + batch_idx) % (2**64)
                         )
-                self._val_nights_seen += len(full_target)
-            raw_sigma = teacher_sigma(full_target, batch["length"])
+                self._val_nights_seen += len(batch["length"])
+            raw_sigma = teacher_sigma(full_target, teacher_lengths)
             sigma = raw_sigma.clamp_min(prediction_cfg.sigma_floor)
             if self.probe is not None and prefix != "diagnostic":
-                self._update_probes(teacher, teacher_batch, inputs, full_target, sigma, count, prefix, timelines)
+                for channel, groups in self._probe_sets().items():
+                    self._update_probes(
+                        teacher, teacher_batch, inputs, full_target, sigma, count, prefix, timelines, channel, groups
+                    )
             del inputs
-            sigma = sigma[night, None]
-            target = full_target[night[:, None], views["target_pos"]]
+            sigma = sigma[stream, None]
+            target = full_target[stream[:, None], views["target_pos"]]
             target_mask = torch.arange(target.shape[1], device=target.device) < views["target_len"][:, None]
             night_mean = torch.stack(
-                [row[:n].mean(dim=0, dtype=torch.float32) for row, n in zip(full_target, batch["length"].tolist())]
+                [row[:n].mean(dim=0, dtype=torch.float32) for row, n in zip(full_target, teacher_lengths.tolist())]
             )
-            mean_prediction = night_mean[night, None].expand_as(target)
+            mean_prediction = night_mean[stream, None].expand_as(target)
             night_mean_loss = latent_prediction_loss(mean_prediction, target, sigma, target_mask, beta)
 
         chunk_attention = self.model_config.backbone.chunk_attention
@@ -292,7 +322,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                 full |= views["view_type"] == 0  # Bidirectional whole-night completion.
             low, high = chunk_attention.chunk_tokens
             sizes = torch.randint(low, high + 1, night.shape, device=night.device, generator=generator)
-            views = {**views, "chunk_tokens": torch.where(full, batch["length"].max(), sizes)}
+            chunks = torch.where(full, batch["length"].max(), sizes)
+            if paired:
+                chunks = chunks[::2].repeat_interleave(2)
+            views = {**views, "chunk_tokens": chunks}
             batch = {**batch, "views": views}
         lengths = views["visible_len"]
         if self.hierarchy:
@@ -302,6 +335,10 @@ class Sleep2worldPretraining(pl.LightningModule):
         else:
             hidden = self.model.encode_views(batch)
         prediction = self.model.predict_views(hidden, views)
+        if paired:
+            # Swap only the source. Both predictions keep the same target channel, positions and scale.
+            swapped = hidden.unflatten(0, (-1, 2)).flip(1).flatten(0, 1)
+            cross_prediction = self.model.predict_views(swapped, views)
         visible_mask = torch.arange(hidden.shape[1], device=hidden.device) < lengths[:, None]
         # The projection head uses BatchNorm. Only real tokens contribute to its statistics.
         features = self.model.encode_alignment_history(batch) if self.mixed_alignment else hidden[visible_mask]
@@ -324,6 +361,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             cross_night_negatives=contrastive_cfg.cross_night_negatives,
             guard_band_tokens=contrastive_cfg.guard_band_tokens,
             generator=generator,
+            channel_ids=stream if paired else None,
         )
         if self.hierarchy and prefix == "val":
             eligible = sample.negative_valid.any(1)
@@ -371,8 +409,13 @@ class Sleep2worldPretraining(pl.LightningModule):
             components = {f"{key}_loss": value.detach() for key, value in terms.items() if key != "alignment"}
         else:
             pred_loss = latent_prediction_loss(prediction, target, sigma, target_mask, beta)
+            components = {}
+            if paired:
+                cross_loss = latent_prediction_loss(cross_prediction, target, sigma, target_mask, beta)
+                components = {"self_pred_loss": pred_loss.detach(), "cross_pred_loss": cross_loss.detach()}
+                pred_loss = (pred_loss + cross_loss) / 2
             total_loss = prediction_cfg.weight * pred_loss + contrastive_cfg.weight * contrastive_loss
-            components = {"pred_loss": pred_loss.detach()}
+            components["pred_loss"] = pred_loss.detach()
         metrics = {
             "loss": total_loss.detach(),
             **components,
@@ -383,10 +426,12 @@ class Sleep2worldPretraining(pl.LightningModule):
             "teacher_sigma_floor_frac": (raw_sigma < prediction_cfg.sigma_floor).float().mean(),
         }
         with torch.no_grad():
-            persistence = full_target[night, views["crop_end"] - 1][:, None].expand_as(target)
+            persistence = full_target[stream, views["crop_end"] - 1][:, None].expand_as(target)
             for k in self.horizons:
                 mask = target_mask & (views["target_horizon"] == k)
                 pred = latent_prediction_loss(prediction, target, sigma, mask, beta)
+                if paired:
+                    pred = (pred + latent_prediction_loss(cross_prediction, target, sigma, mask, beta)) / 2
                 persist = latent_prediction_loss(persistence, target, sigma, mask, beta)
                 mean_loss = latent_prediction_loss(mean_prediction, target, sigma, mask, beta)
                 has_target = mask.any()
@@ -440,9 +485,8 @@ class Sleep2worldPretraining(pl.LightningModule):
             self._val_nights_seen = 0
             if self._val_sampler is not None and sampler.shuffle:
                 raise ValueError("Validation monitoring requires a DistributedSampler with shuffle=False.")
-        for stage, events in self.probe_groups:
-            for probe in (stage, *events):
-                probe.fit()
+        for _, probe in self._probes():
+            probe.fit()
 
     def validation_step(self, batch, batch_idx):
         pair_results = {} if self.contrastive_heatmap else None
@@ -493,9 +537,9 @@ class Sleep2worldPretraining(pl.LightningModule):
             metrics[f"val_pred_skill_h{k}"] = skill[i]
             metrics[f"val_night_mean_loss_h{k}"] = mean_loss[i]
             metrics[f"val_pred_skill_vs_night_mean_h{k}"] = skill_vs_mean[i]
-        for stage, events in self.probe_groups:
-            for probe in (stage, *events):
-                metrics.update(probe.metrics())
+        for channel, probe in self._probes():
+            for name, value in probe.metrics().items():
+                metrics[f"{channel}/{name}" if channel else name] = value
         if self.hierarchy:
             if is_torch_distributed_ready():
                 torch.distributed.all_reduce(self._component_totals)
@@ -542,8 +586,6 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.log_dict(metrics)
 
     def _log_probe_images(self, logger, metrics):
-        from sleep2world.visualization.events import render_event_curves, render_event_timeline
-
         epoch = self.current_epoch
         if self.plot_single_channels and self._channel_pairs[1].any():
             from sleep2world.visualization.pair_acc import render_single_channel_heatmap
@@ -571,12 +613,25 @@ class Sleep2worldPretraining(pl.LightningModule):
             )
         if self.probe is None:
             return
+        for channel, groups in self._probe_sets().items():
+            values = metrics
+            if channel:
+                values = {k.split("/", 1)[1]: v for k, v in metrics.items() if k.startswith(channel + "/")}
+            self._log_probe_set(logger, values, channel, groups)
+
+    def _log_probe_set(self, logger, metrics, channel, groups):
+        from sleep2world.visualization.events import render_event_curves, render_event_timeline
+
+        epoch = self.current_epoch
 
         def log_probe(key, images):
-            captions = {"caption": [" + ".join(self.probe_channels)] * len(images)} if self.probe_channels else {}
+            if channel:
+                key = f"{channel}/{key}"
+            channels = [channel] if channel else self.probe_channels
+            captions = {"caption": [" + ".join(channels)] * len(images)} if channels else {}
             logger.log_image(key=key, images=images, step=self.global_step, **captions)
 
-        stage, events = self.probe_groups[0]
+        stage, events = groups[0]
         if self.forecast_probe is not None and self.forecast_probe.plot:
             from sleep2world.visualization.forecast import render_forecast
 
@@ -590,7 +645,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                     key=f"val_probe_{probe.label_name}_feature_planes",
                     images=[probe.image(epoch, metrics)],
                 )
-        for group in zip(*(events for _, events in self.probe_groups)):
+        for group in zip(*(events for _, events in groups)):
             if group[0].curve is not None:
                 log_probe(
                     key=f"val_probe_{group[0].label_name}_curves",
@@ -598,8 +653,8 @@ class Sleep2worldPretraining(pl.LightningModule):
                 )
         if self._timelines:
             images = [
-                render_event_timeline(epoch, key[1], stage.stage_names, *self._timelines[key])
-                for key in sorted(self._timelines)[:3]
+                render_event_timeline(epoch, key[1], stage.stage_names, stages, traces[channel] if channel else traces)
+                for key, (stages, traces) in sorted(self._timelines.items())[:3]
             ]
             log_probe(key="val_probe_event_timeline", images=images)
 

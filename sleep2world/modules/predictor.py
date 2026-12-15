@@ -16,6 +16,8 @@ class LatentPredictor(nn.Module):
         predictor_cfg: PredictorConfig,
         attention_backend: str,
         max_position_embeddings: int,
+        *,
+        num_target_channels: int | None = None,
     ):
         super().__init__()
         self.in_proj = nn.Linear(encoder_hidden_size, predictor_cfg.hidden_size)
@@ -29,10 +31,18 @@ class LatentPredictor(nn.Module):
         self.encoder = RoFormerEncoderModel(config)
         self.out_proj = nn.Linear(predictor_cfg.hidden_size, encoder_hidden_size)
         nn.init.normal_(self.mask_token, std=config.initializer_range)
+        self.target_channel_embedding = None
+        if num_target_channels is not None:
+            self.target_channel_embedding = nn.Embedding(num_target_channels, predictor_cfg.hidden_size)
+            nn.init.normal_(self.target_channel_embedding.weight, std=config.initializer_range)
 
-    def forward(self, student_hidden, visible_pos, visible_len, target_pos, target_len):
+    def forward(self, student_hidden, visible_pos, visible_len, target_pos, target_len, *, target_channel=None):
         visible = self.in_proj(student_hidden)
         targets = self.mask_token.expand(*target_pos.shape, -1)
+        if self.target_channel_embedding is not None:
+            if target_channel is None:
+                raise ValueError("Cross-modal prediction requires a target channel per view.")
+            targets = targets + self.target_channel_embedding(target_channel)[:, None]
         inputs = torch.cat((visible, targets), dim=1)
         positions = torch.cat((visible_pos, target_pos), dim=1)
         visible_mask = torch.arange(visible_pos.size(1), device=visible_pos.device) < visible_len[:, None]

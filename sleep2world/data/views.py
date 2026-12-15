@@ -1,7 +1,7 @@
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from sleep2world.config import HierarchicalViewsConfig, ViewsConfig
+from sleep2world.config import HierarchicalViewsConfig, MaskedViewsConfig, ViewsConfig
 
 
 def _randint(low, high, generator):
@@ -37,11 +37,13 @@ def draw_hidden_mask(length, ratio_bounds, block_tokens, generator, *, min_hidde
 
 
 class ViewGenerator:
-    def __init__(self, views_cfg: ViewsConfig | HierarchicalViewsConfig, channel_names, *, new_channels=None):
+    def __init__(self, views_cfg: MaskedViewsConfig | HierarchicalViewsConfig, channel_names, *, new_channels=None):
         self.cfg = views_cfg
-        self.channel_groups = torch.tensor(
-            [[name in group for name in channel_names] for group in views_cfg.channel_groups.values()]
-        )
+        self.channel_groups = None
+        if isinstance(views_cfg, (ViewsConfig, HierarchicalViewsConfig)):
+            self.channel_groups = torch.tensor(
+                [[name in group for name in channel_names] for group in views_cfg.channel_groups.values()]
+            )
         self.new_channel_mask = (
             None if new_channels is None else torch.tensor([name in new_channels for name in channel_names])
         )
@@ -77,6 +79,9 @@ class ViewGenerator:
         crop_starts = []
         crop_ends = []
         hierarchical = isinstance(cfg, HierarchicalViewsConfig)
+        paired = self.channel_groups is None
+        if paired and (available_channel_mask.sum(1) < 2).any():
+            raise ValueError("model.cross_modal requires at least two available channels per night.")
         if hierarchical:
             if cfg.mixed_alignment_pairs and (available_channel_mask.sum(1) < 4).any():
                 raise ValueError(
@@ -98,8 +103,12 @@ class ViewGenerator:
         for n, available, generator in zip(length.tolist(), available_channel_mask, generators, strict=True):
             eligible = available if self.new_channel_mask is None else available & self.new_channel_mask
             present = torch.where(eligible)[0]
-            groups = self.channel_groups & available
-            groups = groups[(self.channel_groups & eligible).any(dim=1)]
+            if paired:
+                pair = present[torch.randperm(len(present), generator=generator)[:2]]
+                channel_masks.append(pair)
+            else:
+                groups = self.channel_groups & available
+                groups = groups[(self.channel_groups & eligible).any(dim=1)]
             if hierarchical:
                 hidden = draw_hidden_mask(
                     n, cfg.whole_night_hidden_ratio, cfg.hidden_block_tokens, generator, min_hidden=1
@@ -139,18 +148,19 @@ class ViewGenerator:
                     horizon = cfg.future_tokens[_randint(0, len(cfg.future_tokens) - 1, generator)]
                     ratio_bounds = cfg.crop_hidden_ratio
 
-                if torch.rand((), generator=generator).item() < cfg.single_channel_view_ratio or len(groups) == 0:
-                    channels = torch.zeros_like(available)
-                    channels[present[_randint(0, len(present) - 1, generator)]] = True
-                else:
-                    channels = groups[_randint(0, len(groups) - 1, generator)]
+                if not paired:
+                    if torch.rand((), generator=generator).item() < cfg.single_channel_view_ratio or len(groups) == 0:
+                        channels = torch.zeros_like(available)
+                        channels[present[_randint(0, len(present) - 1, generator)]] = True
+                    else:
+                        channels = groups[_randint(0, len(groups) - 1, generator)]
+                    channel_masks.append(channels)
                 hidden = draw_hidden_mask(end - start, ratio_bounds, cfg.hidden_block_tokens, generator, min_hidden=0)
                 hidden_pos = torch.where(hidden)[0] + start
                 future_pos = torch.arange(end, min(end + horizon, n))
                 visible_positions.append(torch.where(~hidden)[0] + start)
                 target_positions.append(torch.cat((hidden_pos, future_pos)))
                 target_horizons.append(torch.cat((torch.zeros_like(hidden_pos), torch.full_like(future_pos, horizon))))
-                channel_masks.append(channels)
                 crop_starts.append(start)
                 crop_ends.append(end)
 
@@ -158,7 +168,6 @@ class ViewGenerator:
         views = {
             "night": torch.arange(len(length)).repeat_interleave(views_per_night),
             "is_crop": view_type > 0,
-            "channel_mask": torch.stack(channel_masks),
             "visible_pos": pad_sequence(visible_positions, batch_first=True),
             "visible_len": torch.tensor([len(row) for row in visible_positions]),
             "target_pos": pad_sequence(target_positions, batch_first=True),
@@ -167,6 +176,16 @@ class ViewGenerator:
             "crop_start": torch.tensor(crop_starts),
             "crop_end": torch.tensor(crop_ends),
         }
+        if paired:
+            # Adjacent rows share all time indices. Keep physical night IDs for negative sampling.
+            views = {name: values.repeat_interleave(2, dim=0) for name, values in views.items()}
+            pair = torch.stack(channel_masks)
+            stream = 2 * views["night"] + torch.arange(2).repeat(len(view_type))
+            views["pair_channels"] = pair
+            views["stream"] = stream
+            views["channel_mask"] = pair.flatten()[stream, None] == torch.arange(available_channel_mask.size(1))
+        else:
+            views["channel_mask"] = torch.stack(channel_masks)
         if hierarchical:
             views["local_mask"] = torch.stack(local_masks)
             views["view_type"] = view_type

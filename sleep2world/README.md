@@ -14,6 +14,21 @@ The prediction loss averages smooth L1 over target positions after scaling resid
 
 The [multiscale pretraining example](../configs/sleep2world/sleep2world_multiscale_pretrain.yaml) replaces Sundial2 with `multiscale_cnn_pool`. Its required tokenizer kwargs are `frames_per_token`, `local_dim` and `observation_tokens`. Within each 30-second token, filters spanning 2, 4 and 8 seconds process 120 frames. Learned pooling with a five-second stride produces six ordered 128-dimensional observations. Concatenation, linear projection and LayerNorm give one 768-dimensional vector for standard channel fusion. Neither the frame filters nor the pooling cross a 30-second boundary. The global RoFormer still advances by 30 seconds.
 
+## Cross-modal pretraining
+
+The [cross-modal example](../configs/sleep2world/sleep2world_cross_modal_pretrain.yaml) sets the optional `model.cross_modal` boolean to `true`. When omitted or false, the standard channel sampling and fusion rules apply. Paired training uses the flat backbone, omits `data.views.single_channel_view_ratio` and `channel_groups`, and requires at least two available channels per night. Adaptation and hierarchical training use their existing views.
+
+Each night supplies two distinct channels A and B drawn uniformly without replacement. The two streams share crop boundaries, visible positions, hidden and future targets, and attention chunks. Each encoder processes the channels independently with shared weights. The EMA teacher sees each complete channel with full attention. The student reuses its visible states for both predictions.
+
+| Student source | EMA target | Supervision |
+| --- | --- | --- |
+| A and B | A and B respectively | Same-channel completion and forecasting |
+| A and B | B and A respectively | Cross-channel completion and forecasting |
+
+One predictor adds the requested target channel’s embedding to each mask token. This adds 4,224 trainable parameters for 11 channels and a predictor width of 384. `pred_loss` averages `self_pred_loss` and `cross_pred_loss` equally. The supplied weights give each term 0.5 and InfoNCE 0.25. Positives use opposite channels at the same physical time, with at least one crop. The anchor budget applies once per night. The teacher scale, persistence and night mean all refer to the **target** channel. The horizon metrics average both prediction directions and both tasks.
+
+With `model.cross_modal`, an enabled probe requires `probe.input_channels`. Each listed channel must be present in every probe night. The example fits independent offline and causal probes for `breath` and `heartbeat`, with separate scalars and images under `breath/` and `heartbeat/`. These probes measure current states. The existing `probe.forecast` and downstream forecast/infill predictors lack a target-channel input. Use encoder-only downstream initialization. Single-channel training leaves the channel attention keys untrained, so a fused downstream readout needs its own validation.
+
 ## Backbone change
 
 The RoFormer accepts optional absolute `position_ids` of shape `[batch, length]`. Each row can retain different time steps while preserving their original rotary positions. Omitting the IDs uses the original consecutive positions.
@@ -93,6 +108,8 @@ The data loaders use pageable host memory and keep workers alive across epochs w
 Use `--pretrain-preset-path` for a whole-night preset. To initialize matching student weights from a pretrain checkpoint, use `--pretrained-backbone-path`. The teacher then starts from the initialized student. Use `--ckpt-path` to resume Lightning's full training state. Resume requires the ordered channel definitions, backbone, projection and predictor to match the checkpoint. W&B logs to `sleep2world-pretrain`, and checkpoints go to `log-pretrain/<run_name>/checkpoints`. A fresh run requires a run directory containing no files.
 
 Pretraining and adaptation run for the full `--epochs` and keep a checkpoint after validation every epoch. Select a checkpoint using probes on a downstream validation split, then delete unneeded checkpoints by hand. The logs still report `val_pred_skill` and its per-horizon metrics for tracking prediction quality.
+
+For pretraining, W&B automatic plots prioritize total losses, validation prediction losses, both aggregate skills, teacher scale and floor fraction, contrastive accuracy, staging macro-F1 and event AUPRC. Per-pair scores, horizon details and secondary probe metrics remain in W&B history and the Lightning CSV. Add them to the workspace manually for diagnosis. Image logging follows `eval_visualizations`.
 
 For each sampled future horizon, validation compares the predictor with a persistence baseline that copies the teacher state at the crop's last time step. Both losses use the same teacher, targets, and per-night scale. Skill is one minus the ratio of their loss sums across all validation targets and ranks for that horizon. `val_pred_skill` averages the skills of horizons with observations. A positive skill means the predictor improves on persistence, a comparison that stays interpretable as the EMA target changes.
 

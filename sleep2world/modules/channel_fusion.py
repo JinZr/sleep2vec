@@ -14,6 +14,10 @@ class ChannelSetFusion(nn.Module):
         self.output_norm = nn.LayerNorm(feature_dim)
         nn.init.normal_(self.query, std=feature_dim**-0.5)
 
+    def single_channel(self, tokens):
+        # With one visible channel its softmax weight is exactly one.
+        return self.output_norm(self.value_norm(tokens) + self.query)
+
     def forward(self, channel_tokens: torch.Tensor, channel_mask: torch.Tensor) -> torch.Tensor:
         if not channel_mask.any(dim=1).all():
             raise ValueError("Channel fusion requires at least one visible channel per view.")
