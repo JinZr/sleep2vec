@@ -22,6 +22,7 @@ from sleep2world.hierarchy_diagnostics import (
 from sleep2world.losses import (
     ContrastiveSample,
     cls_losses,
+    dense_info_nce,
     hierarchical_prediction_losses,
     latent_prediction_loss,
     masked_and_future_losses,
@@ -52,6 +53,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.hierarchy = self.model_config.backbone.hierarchy
         self.token_seconds = self.model_config.backbone.token_seconds
         self.ten_seconds = self.token_seconds == 10
+        self.dense_cls = self.model_config.projection.name == "dense_cls"
         self.cls_window = (
             config_bundle.data.views.cls_window_tokens if self.model_config.projection.name == "cls" else None
         )
@@ -78,13 +80,17 @@ class Sleep2worldPretraining(pl.LightningModule):
         if cfg is not None:
             plots = config_bundle.eval_visualizations
             if cfg.predictor is not None:
-                if self.model_config.cross_modal or self.cls_window:
+                if self.ten_seconds or self.model_config.cross_modal:
                     self.forecast_probe = ClinicalForecastProbe(
-                        cfg, self.val_seed, plot=plots.probe_forecast.enabled, fused=bool(self.cls_window)
+                        cfg,
+                        self.val_seed,
+                        plot=plots.probe_forecast.enabled,
+                        fused=bool(self.cls_window),
+                        same_channel=self.dense_cls,
                     )
                 else:
                     self.forecast_probe = ForecastProbe(cfg, self.val_seed, plot=plots.probe_forecast.enabled)
-            channels = self.probe_channels if self.model_config.cross_modal or self.cls_window else [""]
+            channels = self.probe_channels if self.model_config.cross_modal or self.ten_seconds else [""]
             self.channel_probes = {channel: {} for channel in channels}
             if cfg.teacher is not None:
                 self.teacher_stage, self.teacher_events = split_probe_tasks(cfg.teacher.tasks)
@@ -157,7 +163,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             and (
                 self.global_step % 250 == 0
                 or (self.ten_seconds and self.global_step == 1)
-                or (self.cls_window and self.global_step <= 60 and self.global_step % 10 == 0)
+                or ((self.cls_window or self.dense_cls) and self.global_step <= 60 and self.global_step % 10 == 0)
             )
         ):
             self._last_diagnostic_step = self.global_step
@@ -173,6 +179,8 @@ class Sleep2worldPretraining(pl.LightningModule):
             "local_mask",
             "alignment_channel_mask",
             "pair_channels",
+            "dense_channels",
+            "dense_mask",
             "waveform_mask",
             "cls_channels",
             "cls_start",
@@ -405,7 +413,8 @@ class Sleep2worldPretraining(pl.LightningModule):
         night = views["night"]
         stream = views.get("stream", night)
         paired = self.model_config.cross_modal
-        teacher_lengths = batch["length"].repeat_interleave(2) if paired else batch["length"]
+        two_streams = paired or self.dense_cls
+        teacher_lengths = batch["length"].repeat_interleave(2) if two_streams else batch["length"]
         prediction_cfg = self.prediction_cfg
         contrastive_cfg = self.loss_config.alignment if self.hierarchy else self.loss_config.contrastive
         beta = prediction_cfg.smooth_l1_beta
@@ -414,8 +423,9 @@ class Sleep2worldPretraining(pl.LightningModule):
             teacher.eval()
             teacher_batch = self._teacher_batch(batch)
             share_inputs = self.forecast_probe is not None and self.probe_channels is None
-            if paired:
-                inputs = teacher.night_inputs(teacher_batch, single_channels=views["pair_channels"])
+            if two_streams:
+                channels = views["dense_channels" if self.dense_cls else "pair_channels"]
+                inputs = teacher.night_inputs(teacher_batch, single_channels=channels)
             else:
                 inputs = teacher.night_inputs(teacher_batch) if share_inputs else None
             full_target = teacher.encode_night(teacher_batch) if inputs is None else teacher.encode_inputs(*inputs)
@@ -446,14 +456,14 @@ class Sleep2worldPretraining(pl.LightningModule):
                     )
             del inputs
             # The CLS recipe tracks teacher variation without scaling gradients by its inverse.
-            sigma = None if self.cls_window else sigma[stream, None]
+            sigma = None if self.cls_window or self.dense_cls else sigma[stream, None]
             target = full_target[stream[:, None], views["target_pos"]]
             target_mask = torch.arange(target.shape[1], device=target.device) < views["target_len"][:, None]
             if self.ten_seconds and prefix == "val":
                 # The distributed sampler may repeat the first nights to fill the last batch.
                 self._val_batch_size = count
                 target_mask &= night[:, None] < count
-                raw_sigma = raw_sigma[: 2 * count if paired else count]
+                raw_sigma = raw_sigma[: 2 * count if two_streams else count]
             night_mean = torch.stack(
                 [row[:n].mean(dim=0, dtype=torch.float32) for row, n in zip(full_target, teacher_lengths.tolist())]
             )
@@ -478,7 +488,9 @@ class Sleep2worldPretraining(pl.LightningModule):
             views = {**views, "chunk_tokens": chunks}
             batch = {**batch, "views": views}
         lengths = views["visible_len"]
-        if self.hierarchy:
+        if self.dense_cls:
+            hidden, student, projected = self.model.encode_dense_views(batch, count)
+        elif self.hierarchy:
             hidden, local, observation, waveforms = self.model.encode_hierarchical_views(batch, teacher)
             # Alignment always uses the clean history timelines, even when it draws its own channels.
             lengths = lengths.masked_fill(views["view_type"] < 2, 0)
@@ -490,6 +502,22 @@ class Sleep2worldPretraining(pl.LightningModule):
             swapped = hidden.unflatten(0, (-1, 2)).flip(1).flatten(0, 1)
             cross_prediction = self.model.predict_views(swapped, views)
         components = {}
+        if self.dense_cls:
+            contrastive_loss, correct = dense_info_nce(
+                *projected.unbind(1), batch["length"][:count], contrastive_cfg.temperature
+            )
+            terms = {"contrastive": contrastive_loss}
+            components["contrastive_acc"] = correct.sum() / max(1, correct.numel())
+            components["contrastive_pairs"] = correct.new_tensor(correct.numel(), dtype=torch.long)
+            if pair_results is not None:
+                pair_results["dense_correct"] = correct
+            visible = teacher_lengths[: 2 * count]
+            components["student_sigma_mean"] = teacher_sigma(student, visible).mean() if count else raw_sigma.sum()
+            if prefix == "val":
+                positions = torch.arange(student.size(1), device=student.device).expand(len(student), -1)
+                self._temporal.update(student, positions, visible.tolist(), full_target, visible.tolist(), None)
+                if self.global_rank == 0:
+                    self._select_prediction_examples(prediction, target, target_mask, views)
         if self.cls_window:
             pooled, signals = self.model.encode_local_views(batch, self.cls_window)
             terms = self._local_terms(pooled, views, count, prefix)
@@ -513,7 +541,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 )
                 if self.global_rank == 0:
                     self._select_prediction_examples(prediction, target, target_mask, views)
-        if contrastive_cfg is not None:
+        if contrastive_cfg is not None and not self.dense_cls:
             contrastive_loss, contrastive_acc, pairs = self._contrastive(
                 batch, hidden, lengths, count, prefix, batch_idx, contrastive_cfg, pair_results
             )
@@ -539,6 +567,8 @@ class Sleep2worldPretraining(pl.LightningModule):
                 terms = dict(
                     masked=(masked + cross_masked) / 2, future=(future + cross_future) / 2, contrastive=contrastive_loss
                 )
+            elif self.dense_cls:
+                terms["future"] = future
             else:
                 terms.update(masked=masked, future=future)
         elif self.hierarchy:
@@ -547,7 +577,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             )
             terms = dict(local=local, observation=observation, alignment=contrastive_loss, state=state, future=future)
         if self.hierarchy or self.ten_seconds:
-            if self.loss_config.waveform is not None:
+            if not self.dense_cls and self.loss_config.waveform is not None:
                 channel_losses = []
                 if paired:
                     signals = self.model.local_waveforms(batch)
@@ -573,7 +603,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             weighted = {name: getattr(self.loss_config, name).weight * value for name, value in terms.items()}
             total_loss = sum(weighted.values())
             if prefix == "diagnostic":
-                backbone = self.model.encoder.parameters() if self.cls_window else ()
+                backbone = self.model.encoder.parameters() if self.cls_window or self.dense_cls else ()
                 return total_loss.detach(), gradient_metrics(
                     weighted, self.model.tokenizer_mapping.parameters(), backbone=backbone
                 )
@@ -581,7 +611,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 {
                     f"{key}_loss": value.detach()
                     for key, value in terms.items()
-                    if self.cls_window or key not in ("alignment", "contrastive")
+                    if self.cls_window or self.dense_cls or key not in ("alignment", "contrastive")
                 }
             )
         else:
@@ -646,17 +676,17 @@ class Sleep2worldPretraining(pl.LightningModule):
                 "val_state_loss",
                 "val_future_loss",
             )
-        if self.cls_window:
+        if self.cls_window or self.dense_cls:
             self._val_cls = []
             self._temporal = TemporalDiagnostics(self.device)
             self._prediction_examples = {}
-            self._component_names = ("val_masked_loss",)
+            self._component_names = () if self.dense_cls else ("val_masked_loss",)
             if self.loss_config.contrastive is not None:
                 self._token_totals = torch.zeros(3, device=self.device, dtype=torch.float64)
         elif self.ten_seconds:
             self._component_names = ("val_masked_loss", "val_contrastive_loss")
         if self.hierarchy or self.ten_seconds:
-            if self.loss_config.waveform is not None:
+            if not self.dense_cls and self.loss_config.waveform is not None:
                 self._waveforms = WaveformDiagnostics(
                     self.model.tokenizer_mapping,
                     self.device,
@@ -697,6 +727,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                     metrics.pop("val_sigreg_loss")
                     # Temporal statistics are averaged per real night, unlike token-weighted infill.
                     metrics.pop("val_temporal_variance_loss", None)
+                if self.cls_window or self.dense_cls:
                     metrics.pop("val_student_sigma_mean")
                     metrics.pop("val_teacher_sigma_mean")
                     if self.loss_config.contrastive is not None:
@@ -707,7 +738,9 @@ class Sleep2worldPretraining(pl.LightningModule):
                         self._token_totals[2] += pairs
                 if self.mixed_alignment:
                     metrics.pop("val_contrastive_acc")
-                if self.loss_config.waveform is not None:
+                if self.dense_cls:
+                    metrics.pop("val_loss")
+                elif self.loss_config.waveform is not None:
                     # Pool masked samples per channel across all ranks before averaging channels.
                     metrics.pop("val_waveform_loss")
                     metrics.pop("val_loss")
@@ -716,10 +749,11 @@ class Sleep2worldPretraining(pl.LightningModule):
                     # Horizon zero also pads the target matrix. Only count real infill positions.
                     views = batch["views"]
                     weight = views["target_len"][(views["night"] < size) & ~views["is_crop"]].sum()
-                self._component_totals[:-1] += weight * torch.stack(
-                    [metrics.pop(k).double() for k in self._component_names]
-                )
-                self._component_totals[-1] += weight
+                if self._component_names:
+                    self._component_totals[:-1] += weight * torch.stack(
+                        [metrics.pop(k).double() for k in self._component_names]
+                    )
+                    self._component_totals[-1] += weight
             for i, k in enumerate(self.horizons):
                 count = (horizons == k).sum()
                 pred = metrics.pop(f"val_pred_loss_h{k}").double()
@@ -761,7 +795,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 torch.distributed.all_reduce(self._component_totals)
             values = self._component_totals[:-1] / self._component_totals[-1].clamp_min(1)
             metrics.update(zip(self._component_names, values, strict=True))
-            if self.cls_window:
+            if self.cls_window or self.dense_cls:
                 metrics.update(self._temporal.metrics())
                 if self.loss_config.contrastive is not None:
                     if is_torch_distributed_ready():
@@ -771,6 +805,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                     metrics["val_contrastive_pairs"] = pairs
                     if pairs:
                         metrics["val_contrastive_acc"] = wins / pairs
+            if self.cls_window:
                 pooled, channels = (torch.cat(xs) for xs in zip(*self._val_cls))
                 self._val_cls.clear()
                 terms, projected, projections = self._cls_objectives(pooled, training=False)
@@ -797,8 +832,9 @@ class Sleep2worldPretraining(pl.LightningModule):
                 names = list(self.model.tokenizer_mapping)
                 for a, b in counts.nonzero().tolist():
                     metrics[f"val_single_channel_acc/{names[a]}__{names[b]}"] = wins[a, b] / counts[a, b]
-            if self.loss_config.waveform is not None:
-                metrics.update(self._waveforms.metrics(self.loss_config.waveform.difference_weight))
+            if self.dense_cls or self.loss_config.waveform is not None:
+                if not self.dense_cls:
+                    metrics.update(self._waveforms.metrics(self.loss_config.waveform.difference_weight))
                 metrics["val_loss"] = sum(
                     cfg.weight
                     * metrics["val_contrastive_loss" if self.hierarchy and name == "alignment" else f"val_{name}_loss"]
@@ -820,6 +856,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             or self.plot_waveforms
             or self.plot_single_channels
             or self.cls_window
+            or self.dense_cls
         ):
             for logger in self.loggers:
                 if isinstance(logger, WandbLogger):
@@ -828,7 +865,7 @@ class Sleep2worldPretraining(pl.LightningModule):
 
     def _log_probe_images(self, logger, metrics):
         epoch = self.current_epoch
-        if self.cls_window:
+        if self.cls_window or self.dense_cls:
             from sleep2world.visualization.cls import (
                 cls_alignment_image,
                 prediction_image,
@@ -836,14 +873,14 @@ class Sleep2worldPretraining(pl.LightningModule):
                 temporal_image,
             )
 
-            projected, channels, projections = self._cls_example
+            projected, channels, projections = self._cls_example if self.cls_window else (None, None, None)
             if self.plots.cls_alignment.enabled and projected is not None:
                 image = cls_alignment_image(projected.cpu(), channels.cpu(), list(self.model.tokenizer_mapping))
                 logger.log_image(key="val_cls_alignment", images=[image], step=self.global_step)
             if self.plots.sigreg.enabled and projections is not None:
                 logger.log_image(key="val_sigreg", images=[sigreg_image(projections.cpu())], step=self.global_step)
             if self.plots.temporal_diagnostics.enabled:
-                temporal = self.loss_config.temporal_variance
+                temporal = self.loss_config.temporal_variance if self.cls_window else None
                 image = temporal_image(metrics, temporal.gamma if temporal else None)
                 logger.log_image(key="val_temporal_diagnostics", images=[image], step=self.global_step)
             for future, example in self._prediction_examples.items():

@@ -1,0 +1,113 @@
+# Purpose:
+#   Align paired views with dense contrastive learning and predict future 10-second EMA states.
+# Run with:
+#   Use sleep2world.pretrain with a fresh version name and a whole-night preset or index.
+# Fixed by contract:
+#   Each probe night must contain breath, heartbeat and eeg_original. Each is encoded independently.
+#   Channel input dimensions and data.max_tokens describe 30-second records.
+#   The position table needs room for all 10-second tokens plus the CLS token.
+# Example starting values:
+#   Sample 90 minutes per training night, retaining shorter nights in full. Validate on whole nights.
+# Resulting checkpoint:
+#   A dense CLS encoder and a predictor for the configured future horizons.
+model:
+  cross_modal: false
+  backbone:
+    name: roformer
+    hidden_size: 1024
+    num_hidden_layers: 16
+    num_attention_heads: 16
+    vocab_size: 1
+    attention_backend: sdpa
+    token_seconds: 10
+    config_overrides:
+      max_position_embeddings: 4608
+      hidden_dropout_prob: 0.0
+      attention_probs_dropout_prob: 0.0
+    chunk_attention:
+      full_attention_ratio: 0.5
+      chunk_tokens: [1, 60]
+  projection:
+    name: dense_cls
+    enabled: true
+    hidden_dim: 768
+    out_dim: 128
+  predictor:
+    hidden_size: 384
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    intermediate_size: 1536
+  channels:
+    - name: heartbeat
+      alias: psg_heartbeat
+      input_dim: 120
+      tokenizer: &tokenizer
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - {name: breath, alias: psg_breath, input_dim: 120, tokenizer: *tokenizer}
+    - {name: eeg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: ecg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: eog_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: emg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: spo2, input_dim: 120, tokenizer: *tokenizer}
+    - {name: resp_original, input_dim: 120, tokenizer: *tokenizer}
+    - {name: resp_nasal_original, input_dim: 120, tokenizer: *tokenizer}
+    - {name: ppg, input_dim: 3000, tokenizer: *tokenizer}
+    - {name: actigraphy, input_dim: 960, tokenizer: *tokenizer}
+data:
+  max_tokens: 1535
+  train_window_tokens: 540
+  views:
+    mask_rate: 0.15
+    num_crops: 3
+    crop_tokens: [180, 540]
+    crop_start_at_zero_ratio: 0.25
+    future_tokens: [3, 6, 12, 30]
+    val_seed: 0
+loss:
+  contrastive:
+    weight: 1.0
+    temperature: 0.2
+  future:
+    weight: 0.25
+    smooth_l1_beta: 1.0
+    sigma_floor: 0.05
+model_averaging:
+  name: ema
+  params:
+    enabled: true
+    base_momentum: 0.99
+    final_momentum: 1.0
+    use_for_eval: false
+probe:
+  input_channels: [breath, heartbeat, eeg_original]
+  teacher:
+    tasks: [stage5, ah_event, arousal_coarse]
+    chunk_tokens: 1
+  predictor:
+    tasks:
+      - stage_transition
+      - respiratory_onset
+      - respiratory_duration
+      - respiratory_burden
+    context_tokens: 180
+    window_tokens: 30
+    attention: full
+    train_targets_per_night: 4
+    val_targets_per_night: 32
+eval_visualizations:
+  contrastive_heatmap: {enabled: true}
+  future_prediction: {enabled: true}
+  temporal_diagnostics: {enabled: true}
+  probe_feature_planes: {enabled: true}
+  probe_event_curves: {enabled: true}
+  probe_event_timeline: {enabled: true}
+  probe_forecast: {enabled: true}

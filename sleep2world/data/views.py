@@ -5,6 +5,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from sleep2world.config import (
     CLSViewsConfig,
+    DenseCLSViewsConfig,
     HierarchicalViewsConfig,
     MaskedViewsConfig,
     TenSecondViewsConfig,
@@ -71,7 +72,13 @@ def _short_hidden_mask(length, cfg, generator):
 
 
 class ViewGenerator:
-    def __init__(self, views_cfg: MaskedViewsConfig | HierarchicalViewsConfig, channel_names, *, new_channels=None):
+    def __init__(
+        self,
+        views_cfg: MaskedViewsConfig | HierarchicalViewsConfig | DenseCLSViewsConfig,
+        channel_names,
+        *,
+        new_channels=None,
+    ):
         self.cfg = views_cfg
         self.channel_groups = None
         if isinstance(views_cfg, (ViewsConfig, HierarchicalViewsConfig)):
@@ -113,12 +120,21 @@ class ViewGenerator:
         crop_starts = []
         crop_ends = []
         hierarchical = isinstance(cfg, HierarchicalViewsConfig)
-        ten_seconds = isinstance(cfg, TenSecondViewsConfig)
+        dense = isinstance(cfg, DenseCLSViewsConfig)
+        waveform = isinstance(cfg, TenSecondViewsConfig)
+        ten_seconds = waveform or dense
         cls = isinstance(cfg, CLSViewsConfig)
         waveform_masks = []
         cls_pairs = []
         cls_starts = []
-        paired = self.channel_groups is None
+        paired = self.channel_groups is None and not dense
+        if dense:
+            common = torch.where(available_channel_mask.all(dim=0))[0]
+            if len(common) < 2:
+                raise ValueError("dense_cls requires at least two common channels in each batch.")
+            pair = common[torch.randperm(len(common), generator=generators[0])[:2]]
+            dense_masks = []
+            dense_sides = []
         if paired and (available_channel_mask.sum(1) < 2).any():
             raise ValueError("model.cross_modal requires at least two available channels per night.")
         if hierarchical:
@@ -137,12 +153,16 @@ class ViewGenerator:
                 )
             local_masks = []
             alignment_masks = []
-        views_per_night = 4 if hierarchical else 1 + cfg.num_crops
+        # Dense contrastive masks are independent of the clean forecasting crops. No whole-night infill view.
+        view_types = range(4) if hierarchical else range(1 if dense else 0, 1 + cfg.num_crops)
 
         for n, available, generator in zip(length.tolist(), available_channel_mask, generators, strict=True):
             eligible = available if self.new_channel_mask is None else available & self.new_channel_mask
             present = torch.where(eligible)[0]
-            if paired:
+            if dense:
+                dense_masks.append(torch.rand(n, 2, generator=generator) < cfg.mask_rate)
+                first_side = _randint(0, 1, generator)
+            elif paired:
                 pair = present[torch.randperm(len(present), generator=generator)[:2]]
                 channel_masks.append(pair)
             else:
@@ -176,12 +196,11 @@ class ViewGenerator:
                     alignment_masks.append(_alignment_pair(present, len(available), generator))
                 continue
             if ten_seconds:
-                # Reserve the complete future first. A very short night may only support infill.
+                # Reserve the complete future first. A very short night may not have a valid future.
                 horizons = [k for k in cfg.future_tokens if k < n]
-            for view in range(views_per_night):
+            for view in view_types:
                 start, end = 0, n
                 horizon = 0
-                ratio_bounds = cfg.whole_night_hidden_ratio
                 if view > 0:
                     if ten_seconds and horizons:
                         horizon = horizons[_randint(0, len(horizons) - 1, generator)]
@@ -191,18 +210,21 @@ class ViewGenerator:
                     end = start + width
                     if not ten_seconds:
                         horizon = cfg.future_tokens[_randint(0, len(cfg.future_tokens) - 1, generator)]
-                    ratio_bounds = cfg.crop_hidden_ratio
 
-                if not paired:
+                if self.channel_groups is not None:
                     if torch.rand((), generator=generator).item() < cfg.single_channel_view_ratio or len(groups) == 0:
                         channels = torch.zeros_like(available)
                         channels[present[_randint(0, len(present) - 1, generator)]] = True
                     else:
                         channels = groups[_randint(0, len(groups) - 1, generator)]
                     channel_masks.append(channels)
-                if ten_seconds and view == 0:
+                if dense:
+                    dense_sides.append((first_side + view - 1) % 2)
+                    hidden = torch.zeros(end - start, dtype=torch.bool)
+                elif ten_seconds and view == 0:
                     hidden = _short_hidden_mask(n, cfg, generator)
                 else:
+                    ratio_bounds = cfg.crop_hidden_ratio if view > 0 else cfg.whole_night_hidden_ratio
                     hidden = draw_hidden_mask(
                         end - start, ratio_bounds, cfg.hidden_block_tokens, generator, min_hidden=0
                     )
@@ -213,7 +235,7 @@ class ViewGenerator:
                 target_horizons.append(torch.cat((torch.zeros_like(hidden_pos), torch.full_like(future_pos, horizon))))
                 crop_starts.append(start)
                 crop_ends.append(end)
-            if ten_seconds:
+            if waveform:
                 # Sample last so local waveform gaps do not change any temporal view.
                 mask_shape = (n, 1)
                 if cls:
@@ -232,9 +254,9 @@ class ViewGenerator:
                     gaps[:, n:] = False
                 waveform_masks.append(gaps)
 
-        view_type = torch.arange(views_per_night).repeat(len(length))
+        view_type = torch.tensor(view_types).repeat(len(length))
         views = {
-            "night": torch.arange(len(length)).repeat_interleave(views_per_night),
+            "night": torch.arange(len(length)).repeat_interleave(len(view_types)),
             "is_crop": view_type > 0,
             "visible_pos": pad_sequence(visible_positions, batch_first=True),
             "visible_len": torch.tensor([len(row) for row in visible_positions]),
@@ -244,7 +266,13 @@ class ViewGenerator:
             "crop_start": torch.tensor(crop_starts),
             "crop_end": torch.tensor(crop_ends),
         }
-        if paired:
+        if dense:
+            side = torch.tensor(dense_sides)
+            views["dense_channels"] = pair.expand(len(length), 2)
+            views["dense_mask"] = pad_sequence(dense_masks, batch_first=True).transpose(1, 2).contiguous()
+            views["stream"] = 2 * views["night"] + side
+            views["channel_mask"] = pair[side, None] == torch.arange(available_channel_mask.size(1))
+        elif paired:
             # Adjacent rows share all time indices. Keep physical night IDs for negative sampling.
             views = {name: values.repeat_interleave(2, dim=0) for name, values in views.items()}
             pair = torch.stack(channel_masks)
@@ -254,7 +282,7 @@ class ViewGenerator:
             views["channel_mask"] = pair.flatten()[stream, None] == torch.arange(available_channel_mask.size(1))
         else:
             views["channel_mask"] = torch.stack(channel_masks)
-        if ten_seconds:
+        if waveform:
             views["waveform_mask"] = pad_sequence(waveform_masks, batch_first=True)
         if cls:
             channels = torch.stack(cls_pairs)

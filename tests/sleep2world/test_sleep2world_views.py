@@ -307,3 +307,80 @@ def test_cls_window_pairs_share_time_but_draw_independent_gaps_without_repeating
     changed = collate_nights(nights, names, longer, deterministic=True)["views"]
     for key in ("visible_pos", "target_pos", "channel_mask", "target_horizon"):
         assert torch.equal(changed[key], views[key])
+
+
+@pytest.fixture
+def dense_cfg():
+    path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_dense_cls_10s_pretrain.yaml"
+    return load_pretrain_config(path).data
+
+
+def test_dense_cls_uses_one_batch_pair_and_independent_masks_without_corrupting_signals(dense_cfg):
+    generator = ViewGenerator(dense_cfg.views, CHANNELS)
+    samples = [
+        {"id": i, "length": n, "tokens": {ch: torch.arange(n * 30).reshape(n, 30) for ch in names}}
+        for i, (n, names) in enumerate([(190, CHANNELS), (80, CHANNELS[1:])])
+    ]
+    train = collate_nights(samples, CHANNELS, generator, train_window_tokens=dense_cfg.train_window_tokens)
+    assert train["length"].tolist() == [540, 240]
+    assert train["views"]["dense_mask"].shape == (2, 2, 540)
+    val = collate_nights(samples, CHANNELS, generator, deterministic=True)
+    assert val["length"].tolist() == [570, 240]
+    for name in CHANNELS:
+        expected = torch.cat([s["tokens"][name] for s in samples if name in s["tokens"]]).reshape(-1, 10)
+        assert torch.equal(val["tokens"][name], expected)
+    views = val["views"]
+    repeated = collate_nights(samples, CHANNELS, generator, deterministic=True)["views"]
+    assert all(torch.equal(value, repeated[key]) for key, value in views.items())
+    pair = views["dense_channels"]
+    assert pair.shape == (2, 2) and pair.dtype == torch.long
+    assert set(pair[0].tolist()) == {1, 2} and torch.equal(pair[0], pair[1])
+    mask = views["dense_mask"]
+    assert mask.shape == (2, 2, 570) and mask.dtype == torch.bool
+    assert not mask[1, :, 240:].any()
+    for b, n in enumerate(val["length"]):
+        assert not torch.equal(mask[b, 0, :n], mask[b, 1, :n])
+        assert 0.10 < mask[b, :, :n].float().mean() < 0.20
+    unmasked = ViewGenerator(replace(dense_cfg.views, mask_rate=0.0), CHANNELS)
+    clean = collate_nights(samples, CHANNELS, unmasked, deterministic=True)["views"]
+    assert not clean["dense_mask"].any()
+    assert all(torch.equal(value, clean[key]) for key, value in views.items() if key != "dense_mask")
+
+
+def test_dense_cls_clean_forecasts_alternate_sides_with_complete_future_blocks(dense_cfg):
+    generator = ViewGenerator(dense_cfg.views, CHANNELS)
+    lengths = torch.tensor([3, 6, 540])
+    available = torch.ones(3, 3, dtype=torch.bool)
+    first_sides, horizons, pairs = set(), set(), set()
+    for seed in range(20):
+        rngs = [torch.Generator().manual_seed(seed + i) for i in range(3)]
+        views = generator.generate(lengths, available, rngs)
+        assert views["night"].tolist() == [0] * 3 + [1] * 3 + [2] * 3
+        assert views["is_crop"].all() and "pair_channels" not in views and "waveform_mask" not in views
+        pair = views["dense_channels"]
+        pairs.add(tuple(pair[0].tolist()))
+        side = (views["stream"] - 2 * views["night"]).reshape(3, 3)
+        assert ((side == 0) | (side == 1)).all() and (side[:, 1:] != side[:, :-1]).all()
+        first_sides.update(side[:, 0].tolist())
+        selected = pair.flatten()[views["stream"]]
+        assert torch.equal(views["channel_mask"], selected[:, None] == torch.arange(3))
+        for row, night in enumerate(views["night"]):
+            start, end = views["crop_start"][row], views["crop_end"][row]
+            k = int(views["target_len"][row])
+            assert 0 <= start < end <= lengths[night] - k
+            assert torch.equal(views["visible_pos"][row, : views["visible_len"][row]], torch.arange(start, end))
+            assert torch.equal(views["target_pos"][row, :k], torch.arange(end, end + k))
+            assert views["target_horizon"][row, :k].tolist() == [k] * k
+            if night == 0:
+                assert k == 0
+            else:
+                horizons.add(k)
+    assert first_sides == {0, 1}
+    assert horizons == set(dense_cfg.views.future_tokens)
+    assert pairs == {(a, b) for a in range(3) for b in range(3) if a != b}
+
+
+def test_dense_cls_requires_two_channels_shared_across_nights(dense_cfg):
+    available = torch.tensor([[True, True, False], [False, True, True]])
+    with pytest.raises(ValueError, match="two common channels"):
+        ViewGenerator(dense_cfg.views, CHANNELS).generate(torch.tensor([30, 30]), available, [None, None])

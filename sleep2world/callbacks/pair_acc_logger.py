@@ -21,6 +21,14 @@ class PairAccLoggerCallback(pl.Callback):
 
     def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
         views = batch["views"]
+        if "dense_correct" in outputs:
+            pair = [(self._modality_names[i],) for i in views["dense_channels"][0].tolist()]
+            correct = outputs["dense_correct"]
+            for side, wins in enumerate(correct.sum(1).tolist()):
+                key = (pair[side], pair[1 - side])
+                self._pair_counts[(*key, True)] += wins
+                self._pair_counts[(*key, False)] += correct.size(1) - wins
+            return
         combinations = [
             tuple(name for name, present in zip(self._modality_names, mask) if present)
             for mask in views["channel_mask"].tolist()

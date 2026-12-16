@@ -209,6 +209,27 @@ def _unit_vectors(z):
     return F.normalize(z, dim=-1)
 
 
+def dense_info_nce(first, second, lengths, temperature):
+    # Position zero is CLS. Each time position compares only nights present at that position.
+    valid = torch.arange(first.size(1), device=first.device)[:, None] <= lengths
+    valid &= valid.sum(1, keepdim=True) >= 2
+    time, labels = valid.nonzero(as_tuple=True)
+    if not labels.numel():
+        zero = first[:0].float().sum() + second[:0].float().sum()
+        return zero, valid.new_empty((2, 0))
+
+    scores = torch.bmm(first.transpose(0, 1), second.permute(1, 2, 0))
+    padding = ~valid[time]
+    losses, correct = [], []
+    for direction in (scores, scores.transpose(1, 2)):
+        logits = direction[time, labels].float()
+        logits.div_(temperature).masked_fill_(padding, -torch.inf)
+        losses.append(F.cross_entropy(logits, labels))
+        values, indices = logits.detach().topk(2, dim=1)
+        correct.append((indices[:, 0] == labels) & (values[:, 0] > values[:, 1]))
+    return torch.stack(losses).mean(), torch.stack(correct)
+
+
 def token_info_nce(z, sample, temperature, *, return_correct=False):
     if sample.anchor_view.numel() == 0:
         zero = z[:0].sum()

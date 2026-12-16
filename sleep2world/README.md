@@ -48,6 +48,14 @@ Only visible samples set the local waveform mean and scale. The waveform head us
 
 The stage probe and matching encoder-only finetuning average consecutive triples before reading 30-second labels. The event probes read ten one-second labels per token. Five-minute prediction probes use 180 history tokens and 30 forecast tokens, with cutoffs on 30-second boundaries. The standalone codebook and predictor workflows still require 30-second checkpoints.
 
+### Dense cross-modal contrast and same-channel forecasts
+
+The [dense CLS recipe](../configs/sleep2world/sleep2world_dense_cls_10s_pretrain.yaml) uses `model.projection.name: dense_cls` and `model.cross_modal: false` for a predictor that always targets its input channel. Each rank draws two distinct channels shared by every night in its batch. This favors widely available channels. Training takes a random 90-minute window per night (540 ten-second tokens), keeping shorter nights intact. Validation uses whole nights and reports the sampled pairs.
+
+The two channels share the encoder and SimCLR projection. Each gets independent 15% masking and a prepended CLS. Symmetric InfoNCE compares each position, including CLS, with the corresponding position of the other channel across local nights. Only positions with at least two valid nights contribute. The heatmap counts both directions and excludes distributed sampler padding. Student temporal diagnostics cover the masked input sequence excluding CLS. The EMA teacher sees clean inputs.
+
+Three clean histories alternate between the two channels, starting on a random side. Each is encoded separately up to its cutoff with the configured chunk attention. The predictor matches the same channel's full-attention EMA states over a 30-second, 1-minute, 2-minute or 5-minute future block. The loss adds 0.25 times horizon-balanced Smooth L1 to InfoNCE. Teacher standard deviation is monitored only. The online probes report each configured input independently and compare its forecast with copying its last state.
+
 ### Ten-second states with read-only CLS
 
 The [CLS recipe](../configs/sleep2world/sleep2world_cls_10s_pretrain.yaml) uses `model.projection.name: cls`, `model.backbone.channel_film: true` and `model.cross_modal: false`. It keeps the three-hour training interval, full validation nights and the 10-second grid. Each Sundial2 tokenizer receives a third of a 30-second record. Each RoFormer layer applies a learned scale and shift initialized to the identity. Mixed views average the FiLM parameters of their visible channels. Matching downstream encoders also need `channel_film: true`.

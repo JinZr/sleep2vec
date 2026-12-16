@@ -4,6 +4,7 @@ import torch
 
 from sleep2world.losses import (
     ContrastiveSample,
+    dense_info_nce,
     latent_prediction_loss,
     masked_and_future_losses,
     sample_contrastive_pairs,
@@ -254,6 +255,62 @@ def test_empty_negative_pools_are_invalid_and_no_overlap_gives_no_anchors():
     assert loss == 0 and accuracy == 0
     _, _, correct = token_info_nce(torch.ones(2, 2, 3), empty, 0.1, return_correct=True)
     assert correct.dtype == torch.bool and correct.numel() == 0
+
+
+def test_dense_info_nce_matches_per_position_two_way_loss_gradients_and_valid_queries():
+    rng = torch.Generator().manual_seed(17)
+    lengths = torch.tensor([3, 0, 1, 4])
+    first, second = [
+        torch.nn.functional.normalize(torch.randn(4, 5, 8, generator=rng), dim=-1).requires_grad_() for _ in range(2)
+    ]
+    loss, correct = dense_info_nce(first, second, lengths, 0.2)
+    losses, wins = [], []
+    for source, target in ((first, second), (second, first)):
+        direction = []
+        for t in range(5):
+            present = torch.where(lengths >= t)[0]
+            if len(present) < 2:
+                continue
+            logits = source[present, t] @ target[present, t].T / 0.2
+            losses.append(torch.nn.functional.cross_entropy(logits, torch.arange(len(present)), reduction="none"))
+            direction.append((logits >= logits.diagonal()[:, None]).sum(1) == 1)
+        wins.append(torch.cat(direction))
+    expected = torch.cat(losses).mean()
+    torch.testing.assert_close(loss, expected)
+    assert correct.shape == (2, 11) and torch.equal(correct, torch.stack(wins))
+    # The final time has just one night. Neither it nor padding may affect either direction.
+    excluded = torch.arange(5) > lengths[:, None]
+    excluded[:, -1] = True
+    gradients = torch.autograd.grad(loss, (first, second))
+    for grad, ref in zip(gradients, torch.autograd.grad(expected, (first, second)), strict=True):
+        torch.testing.assert_close(grad, ref)
+        assert not grad[excluded].any()
+    with torch.no_grad():
+        first[excluded] = 100
+        second[excluded] = -100
+        changed, changed_correct = dense_info_nce(first, second, lengths, 0.2)
+    assert torch.equal(loss, changed) and torch.equal(correct, changed_correct)
+
+
+def test_dense_info_nce_scores_cls_and_counts_ties_as_misses_under_autocast():
+    first = torch.tensor([[[1.0, 0.0], [1.0, 0.0]], [[0.0, 1.0], [0.0, 1.0]]])
+    second = torch.tensor([[[1.0, 0.0], [1.0, 0.0]], [[1.0, 0.0], [0.0, 1.0]]])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss, correct = dense_info_nce(first, second, torch.tensor([1, 0]), 1.0)
+    expected = (2 * math.log(2) + math.log1p(math.exp(-1)) + math.log1p(math.exp(1))) / 4
+    torch.testing.assert_close(loss, torch.tensor(expected))
+    assert correct.dtype == torch.bool and correct.tolist() == [[False, False], [True, False]]
+
+
+def test_dense_info_nce_empty_and_singleton_batches_return_differentiable_zero():
+    for size in (0, 1):
+        first = torch.ones(size, 3, 1, requires_grad=True)
+        second = torch.ones_like(first, requires_grad=True)
+        loss, correct = dense_info_nce(first, second, torch.full((size,), 2), 0.1)
+        assert loss == 0 and correct.shape == (2, 0) and correct.dtype == torch.bool
+        loss.backward()
+        for x in (first, second):
+            assert torch.equal(x.grad, torch.zeros_like(x))
 
 
 def test_info_nce_normalizes_ignores_invalid_negatives_and_counts_strict_wins():

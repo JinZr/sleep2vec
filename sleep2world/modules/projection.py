@@ -26,6 +26,7 @@ class CLSProjectionHead(nn.Module):
         return self.mlp(normalized)
 
 
+@register_projection("dense_cls")
 @register_projection("simclr")
 class SimCLRProjectionHead(nn.Module):
     def __init__(self, in_dim: int, hidden_dim: int = 2048, out_dim: int = 128):

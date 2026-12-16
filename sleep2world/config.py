@@ -146,12 +146,14 @@ def _build_backbone_config(raw, *, pretrain):
     return cfg
 
 
-def _check_position_capacity(backbone, max_tokens):
+def _check_position_capacity(backbone, max_tokens, *, cls_token=False):
     if backbone.token_seconds == 10:
         capacity = backbone.config_overrides.get("max_position_embeddings")
         _positive_int(capacity, "model.backbone.config_overrides.max_position_embeddings")
         if capacity < max_tokens * 3:
             raise ValueError("max_position_embeddings must cover three 10-second tokens per 30-second data epoch.")
+        if cls_token and capacity == max_tokens * 3:
+            raise ValueError("max_position_embeddings must also cover the CLS token.")
 
 
 @dataclass
@@ -163,11 +165,11 @@ class ProjectionConfig:
     kwargs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        if self.name not in ("simclr", "cls"):
+        if self.name not in ("simclr", "cls", "dense_cls"):
             raise ValueError(f"Unknown model.projection.name {self.name!r}.")
         if self.enabled is not True:
             raise ValueError("model.projection.enabled must be true.")
-        if self.name == "cls":
+        if self.name in ("cls", "dense_cls"):
             _positive_int(self.hidden_dim, "model.projection.hidden_dim")
             _positive_int(self.out_dim, "model.projection.out_dim")
             _keys(self.kwargs, "model.projection.kwargs")
@@ -208,12 +210,15 @@ def validate_model_config(model_cfg: ModelConfig | FinetuneModelConfig) -> int:
     width = channel_feature_dim(model_cfg.channels)
     hierarchy = model_cfg.backbone.hierarchy
     if isinstance(model_cfg, ModelConfig):
-        cls = model_cfg.projection.name == "cls"
-        if cls != model_cfg.backbone.channel_film:
+        projection = model_cfg.projection.name
+        cls = projection in ("cls", "dense_cls")
+        if (projection == "cls") != model_cfg.backbone.channel_film:
             raise ValueError("model.projection.name=cls and model.backbone.channel_film must be enabled together.")
+        if projection == "dense_cls" and model_cfg.backbone.token_seconds != 10:
+            raise ValueError("model.projection.name=dense_cls requires model.backbone.token_seconds=10.")
         if cls and (model_cfg.cross_modal or len(model_cfg.channels) < 2):
             raise ValueError(
-                "model.projection.name=cls requires at least two model.channels and model.cross_modal=false."
+                f"model.projection.name={projection} requires at least two model.channels and model.cross_modal=false."
             )
         if model_cfg.backbone.token_seconds == 10 and not (cls or model_cfg.cross_modal):
             raise ValueError("model.backbone.token_seconds=10 requires cross-modal pretraining or CLS projection.")
@@ -362,6 +367,32 @@ class CLSViewsConfig(TenSecondViewsConfig, ViewsConfig):
 
 
 @dataclass
+class DenseCLSViewsConfig:
+    mask_rate: float
+    num_crops: int
+    crop_tokens: list[int]
+    crop_start_at_zero_ratio: float
+    future_tokens: list[int]
+    val_seed: int
+
+    def __post_init__(self):
+        _ratio(self.mask_rate, "data.views.mask_rate")
+        if self.mask_rate == 1:
+            raise ValueError("data.views.mask_rate must leave visible tokens.")
+        _positive_int(self.num_crops, "data.views.num_crops")
+        _context_bounds(self.crop_tokens, "data.views.crop_tokens")
+        _ratio(self.crop_start_at_zero_ratio, "data.views.crop_start_at_zero_ratio")
+        if not isinstance(self.future_tokens, list) or not self.future_tokens:
+            raise ValueError("data.views.future_tokens must be a non-empty list.")
+        for horizon in self.future_tokens:
+            _positive_int(horizon, "data.views.future_tokens")
+        if len(set(self.future_tokens)) != len(self.future_tokens):
+            raise ValueError("data.views.future_tokens must not contain duplicates.")
+        if type(self.val_seed) is not int:
+            raise ValueError("data.views.val_seed must be an integer.")
+
+
+@dataclass
 class HierarchicalViewsConfig:
     whole_night_hidden_ratio: list[float]
     hidden_block_tokens: list[int]
@@ -406,12 +437,12 @@ class HierarchicalViewsConfig:
 @dataclass
 class PretrainDataConfig:
     max_tokens: int
-    views: MaskedViewsConfig | HierarchicalViewsConfig
+    views: MaskedViewsConfig | HierarchicalViewsConfig | DenseCLSViewsConfig
     train_window_tokens: int | None = None
 
     def __post_init__(self):
         _positive_int(self.max_tokens, "data.max_tokens")
-        if isinstance(self.views, TenSecondViewsConfig):
+        if isinstance(self.views, (TenSecondViewsConfig, DenseCLSViewsConfig)):
             _positive_int(self.train_window_tokens, "data.train_window_tokens")
             if self.train_window_tokens % 3 or self.train_window_tokens > self.max_tokens * 3:
                 raise ValueError("data.train_window_tokens must cover whole 30-second epochs and fit data.max_tokens.")
@@ -526,6 +557,24 @@ class CLSLossConfig:
     def __post_init__(self):
         _positive_number(self.masked.weight, "loss.masked.weight")
         _positive_number(self.alignment.weight, "loss.alignment.weight")
+
+
+@dataclass
+class DenseContrastiveLossConfig(LossWeightConfig):
+    temperature: float
+
+    def __post_init__(self):
+        for key, value in vars(self).items():
+            path = f"loss.contrastive.{key}"
+            _positive_number(value, path)
+            if not math.isfinite(value):
+                raise ValueError(f"{path} must be finite.")
+
+
+@dataclass
+class DenseCLSLossConfig:
+    contrastive: DenseContrastiveLossConfig
+    future: PredictionLossConfig
 
 
 @dataclass
@@ -715,7 +764,7 @@ class EvalVisualizationsConfig:
 @dataclass
 class PretrainConfigBundle:
     model: ModelConfig
-    loss: LossConfig | TenSecondLossConfig | CLSLossConfig | HierarchicalLossConfig
+    loss: LossConfig | TenSecondLossConfig | CLSLossConfig | DenseCLSLossConfig | HierarchicalLossConfig
     data: PretrainDataConfig
     averaging: ModelAveragingConfig
     probe: ProbeConfig | None = field(default=None, kw_only=True)
@@ -774,12 +823,20 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
 
     hierarchy = model.backbone.hierarchy
     cls = model.projection.name == "cls"
-    if (model.cross_modal or cls) and "adapt" in root:
+    dense_cls = model.projection.name == "dense_cls"
+    if (model.cross_modal or cls or dense_cls) and "adapt" in root:
         raise ValueError("adapt does not support model.cross_modal or CLS projection.")
     ten_seconds = model.backbone.token_seconds == 10
     required_data = ("max_tokens", "views", "train_window_tokens") if ten_seconds else ("max_tokens", "views")
     data = _keys(root["data"], "data", required_data)
-    if cls:
+    if dense_cls:
+        views = _construct(DenseCLSViewsConfig, data["views"], "data.views")
+        raw_loss = _keys(root["loss"], "loss", ("contrastive", "future"))
+        loss = DenseCLSLossConfig(
+            contrastive=_construct(DenseContrastiveLossConfig, raw_loss["contrastive"], "loss.contrastive"),
+            future=_construct(PredictionLossConfig, raw_loss["future"], "loss.future", _path="loss.future"),
+        )
+    elif cls:
         views = _construct(CLSViewsConfig, data["views"], "data.views")
         raw_loss = _keys(
             root["loss"],
@@ -858,8 +915,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
                 else None
             ),
         )
-    groups = {} if model.cross_modal else views.channel_groups
-    if not model.cross_modal and (not isinstance(groups, dict) or not groups):
+    groups = {} if model.cross_modal or dense_cls else views.channel_groups
+    if not (model.cross_modal or dense_cls) and (not isinstance(groups, dict) or not groups):
         raise ValueError("data.views.channel_groups must be a non-empty mapping.")
     for group, channels in groups.items():
         if not isinstance(group, str) or not isinstance(channels, list) or not channels:
@@ -882,7 +939,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         if type(plot.enabled) is not bool:
             raise ValueError(f"{path}.enabled must be a boolean.")
     data_config = PretrainDataConfig(data["max_tokens"], views, data.get("train_window_tokens"))
-    _check_position_capacity(model.backbone, data_config.max_tokens)
+    _check_position_capacity(model.backbone, data_config.max_tokens, cls_token=dense_cls)
     if visualizations.hierarchy.enabled and hierarchy is None:
         raise ValueError("eval_visualizations.hierarchy.enabled requires model.backbone.hierarchy.")
     if visualizations.single_channel_heatmap.enabled and hierarchy is None:
@@ -892,13 +949,17 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     if cls and visualizations.contrastive_heatmap.enabled and loss.contrastive is None:
         raise ValueError("eval_visualizations.contrastive_heatmap.enabled requires loss.contrastive.")
     if not cls:
-        for name in ("cls_alignment", "sigreg", "masked_prediction", "future_prediction", "temporal_diagnostics"):
+        for name in ("cls_alignment", "sigreg", "masked_prediction"):
             if getattr(visualizations, name).enabled:
                 raise ValueError(f"eval_visualizations.{name}.enabled requires model.projection.name=cls.")
+    if not (cls or dense_cls):
+        for name in ("future_prediction", "temporal_diagnostics"):
+            if getattr(visualizations, name).enabled:
+                raise ValueError(f"eval_visualizations.{name}.enabled requires model.projection.name=cls or dense_cls.")
     probe = _parse_probe(root["probe"], model, data_config) if "probe" in root else None
     if probe is not None and "input_channels" in root["probe"]:
         check_channels(probe.input_channels, "probe.input_channels")
-    if (model.cross_modal or cls) and probe is not None and probe.input_channels is None:
+    if (model.cross_modal or cls or dense_cls) and probe is not None and probe.input_channels is None:
         raise ValueError("Independent single-channel probes require probe.input_channels.")
     if visualizations.probe_forecast.enabled and (probe is None or probe.predictor is None):
         raise ValueError("eval_visualizations.probe_forecast.enabled requires probe.predictor.")

@@ -7,6 +7,8 @@ import yaml
 
 from sleep2world.common import apply_finetune_config, apply_task_flags, dump_cli_args_yaml
 from sleep2world.config import (
+    DenseCLSLossConfig,
+    DenseCLSViewsConfig,
     TaskConfig,
     load_adapt_config,
     load_codebook_config,
@@ -19,6 +21,7 @@ from utils.check_configs import check_config_file
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 TEN_SECOND_PATH = CONFIG_PATH.with_name("sleep2world_cross_modal_10s_pretrain.yaml")
 CLS_PATH = CONFIG_PATH.with_name("sleep2world_cls_10s_pretrain.yaml")
+DENSE_CLS_PATH = CONFIG_PATH.with_name("sleep2world_dense_cls_10s_pretrain.yaml")
 CODEBOOK_PATH = CONFIG_PATH.with_name("sleep2world_large_codebook.yaml")
 PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_continuous.yaml")
 AR_PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_ar_k256.yaml")
@@ -999,6 +1002,89 @@ def test_ten_second_recipe_preserves_recording_schema_and_probe_duration():
     assert cfg.loss.contrastive.guard_band_tokens * seconds == 300
     assert cfg.loss.future.weight == 1 and cfg.loss.masked.weight == cfg.loss.contrastive.weight == 0.25
     assert cfg.loss.waveform.weight == 0.05 and cfg.eval_visualizations.waveform_reconstruction.enabled
+
+
+def test_dense_cls_recipe_preserves_probes_and_only_two_objectives():
+    check_config_file(DENSE_CLS_PATH)
+    cfg = load_pretrain_config(DENSE_CLS_PATH)
+    baseline = load_pretrain_config(CLS_PATH)
+    assert cfg.model.channels == baseline.model.channels
+    assert cfg.model.predictor == baseline.model.predictor
+    assert cfg.model.projection.name == "dense_cls"
+    assert (cfg.model.projection.hidden_dim, cfg.model.projection.out_dim) == (768, 128)
+    assert not cfg.model.cross_modal and not cfg.model.backbone.channel_film
+    assert cfg.model.backbone.token_seconds == 10 and cfg.data.train_window_tokens == 540
+    views = cfg.data.views
+    assert isinstance(views, DenseCLSViewsConfig)
+    assert views.mask_rate == 0.15 and views.num_crops == 3
+    assert views.crop_tokens == [180, 540] and views.crop_start_at_zero_ratio == 0.25
+    assert views.future_tokens == [3, 6, 12, 30] and views.val_seed == 0
+    assert isinstance(cfg.loss, DenseCLSLossConfig)
+    assert set(vars(cfg.loss)) == {"contrastive", "future"}
+    assert vars(cfg.loss.contrastive) == {"weight": 1.0, "temperature": 0.2}
+    assert cfg.loss.future == baseline.loss.future
+    assert cfg.probe == baseline.probe and cfg.averaging == baseline.averaging
+    assert {name for name, plot in vars(cfg.eval_visualizations).items() if plot.enabled} == {
+        "contrastive_heatmap",
+        "future_prediction",
+        "temporal_diagnostics",
+        "probe_feature_planes",
+        "probe_event_curves",
+        "probe_event_timeline",
+        "probe_forecast",
+    }
+
+
+def test_dense_cls_reserves_one_extra_position(tmp_path):
+    raw = yaml.safe_load(DENSE_CLS_PATH.read_text())
+    positions = raw["model"]["backbone"]["config_overrides"]
+    positions["max_position_embeddings"] = raw["data"]["max_tokens"] * 3
+    path = tmp_path / "dense_cls.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="max_position_embeddings"):
+        load_pretrain_config(path)
+    positions["max_position_embeddings"] += 1
+    path.write_text(yaml.safe_dump(raw))
+    load_pretrain_config(path)
+
+
+@pytest.mark.parametrize(
+    "setting,value",
+    [
+        ("model.backbone.token_seconds", 30),
+        ("model.backbone.channel_film", True),
+        ("model.cross_modal", True),
+        ("model.projection.out_dim", 0),
+        ("data.train_window_tokens", 541),
+        ("data.views.mask_rate", 1.0),
+        ("data.views.mask_rate", -0.1),
+        ("data.views.num_crops", 0),
+        ("data.views.crop_tokens", [540, 180]),
+        ("data.views.crop_start_at_zero_ratio", 1.1),
+        ("data.views.future_tokens", [3, 3]),
+        ("data.views.val_seed", "0"),
+        ("data.views.channel_groups", {}),
+        ("data.views.cls_window_tokens", 6),
+        ("loss.contrastive.temperature", 0),
+        ("loss.contrastive.weight", float("inf")),
+        ("loss.contrastive.anchors_per_night", 32),
+        ("loss.masked", {"weight": 1.0}),
+        ("loss.sigreg", {"weight": 0.02}),
+        ("eval_visualizations.cls_alignment", {"enabled": True}),
+        ("eval_visualizations.waveform_reconstruction", {"enabled": True}),
+    ],
+)
+def test_dense_cls_rejects_invalid_or_inert_settings(tmp_path, setting, value):
+    raw = yaml.safe_load(DENSE_CLS_PATH.read_text())
+    block = raw
+    *parents, key = setting.split(".")
+    for name in parents:
+        block = block[name]
+    block[key] = value
+    path = tmp_path / "dense_cls.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=setting):
+        load_pretrain_config(path)
 
 
 def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):

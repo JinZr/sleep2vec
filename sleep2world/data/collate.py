@@ -3,7 +3,7 @@ import zlib
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from sleep2world.config import TenSecondViewsConfig
+from sleep2world.config import DenseCLSViewsConfig, TenSecondViewsConfig
 
 
 def split_ten_second_tokens(batch):
@@ -35,7 +35,9 @@ def _training_window(sample, length):
 def collate_nights(
     samples, channel_names, view_generator=None, *, deterministic: bool = False, train_window_tokens=None
 ) -> dict:
-    ten_seconds = view_generator is not None and isinstance(view_generator.cfg, TenSecondViewsConfig)
+    ten_seconds = view_generator is not None and isinstance(
+        view_generator.cfg, (TenSecondViewsConfig, DenseCLSViewsConfig)
+    )
     if ten_seconds and not deterministic and train_window_tokens is not None:
         samples = [_training_window(s, train_window_tokens // 3) for s in samples]
     ids = [sample["id"] for sample in samples]

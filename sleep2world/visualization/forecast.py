@@ -20,7 +20,7 @@ def render_clinical_forecast(epoch, probe, metrics, task):
     )
     if task == "respiratory_onset":
         measures.append(("pooled_specificity_at_90_sensitivity", "Pooled specificity at ≥90% sensitivity"))
-    routes = [(src, dst) for src in probe.channels for dst in probe.destinations]
+    routes = [(src, dst) for src in probe.channels for dst in probe.destinations(src)]
     prefix = f"val_forecast_{task}_5min_"
     with mpl.rc_context():
         theme.use_openai_like_theme()

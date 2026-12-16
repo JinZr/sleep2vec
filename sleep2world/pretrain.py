@@ -168,7 +168,7 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         save_dir=str(exp_dir),
         id=run_name if args.ckpt_path else None,
         resume="allow" if args.ckpt_path else None,
-        **({"cls_objectives": config.model.projection.name == "cls"} if adapt_config is None else {}),
+        **({"cls_objectives": config.model.projection.name in ("cls", "dense_cls")} if adapt_config is None else {}),
     )
     # No logged validation metric reliably ranks representation quality: val_pred_skill fell as downstream probes rose.
     # Keep every epoch and train for the full --epochs.

@@ -13,6 +13,12 @@ from sleep2world.modules.hierarchy import FactorizedEncoder, MultiscaleTokenizer
 from sleep2world.modules.predictor import LatentPredictor
 
 
+def _checkpoint_rows(module, *args):
+    # Bound activation memory for the two full timelines and the three independent forecast histories.
+    blocks = zip(*(arg.split(32) for arg in args), strict=True)
+    return torch.cat([checkpoint(module, *block, use_reentrant=False) for block in blocks])
+
+
 def _view_groups(views):
     masks = (~views["is_crop"], views["is_crop"])
     if "view_type" in views:
@@ -306,7 +312,10 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
             self.encoder.config.max_position_embeddings,
             num_target_channels=len(model_config.channels) if model_config.cross_modal else None,
         )
-        if model_config.backbone.token_seconds == 10:
+        if model_config.projection.name == "dense_cls":
+            self.proj_head.cls_token = nn.Parameter(torch.randn(hidden_size))
+            self.proj_head.mask_tokens = nn.Parameter(torch.randn(len(model_config.channels), hidden_size))
+        elif model_config.backbone.token_seconds == 10:
             width = hidden_size if model_config.projection.name == "cls" else model_config.channels[0].tokenizer.out_dim
             self.waveform_heads = nn.ModuleDict(
                 {ch.name: nn.Linear(width, ch.input_dim // 3) for ch in model_config.channels}
@@ -323,6 +332,35 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
                         for ch in model_config.channels
                     }
                 )
+
+    def encode_dense_views(self, batch, count):
+        views = batch["views"]
+        channels = views["dense_channels"]
+        inputs, positions, valid = self.night_inputs(batch, single_channels=channels)
+        mask = views["dense_mask"].flatten(0, 1)[:, : inputs.size(1)]
+        replacement = self.proj_head.mask_tokens[channels.flatten()].to(inputs.dtype)
+        masked = torch.where(mask[..., None], replacement[:, None], inputs)
+        cls = self.proj_head.cls_token.to(inputs.dtype).expand(len(inputs), 1, -1)
+        args = (torch.cat((cls, masked), 1), F.pad(positions + 1, (1, 0)), F.pad(valid, (1, 0), value=True))
+        recompute = self.training and torch.is_grad_enabled()
+        states = _checkpoint_rows(self.encode_inputs, *args) if recompute else self.encode_inputs(*args)
+        states = states[: 2 * count]
+        real = args[2][: 2 * count : 2]
+        sides = []
+        for side in states.unflatten(0, (count, 2)).unbind(1):
+            projected = self.proj_head(side[real])
+            padded = projected.new_zeros((*real.shape, projected.size(-1)))
+            padded[real] = projected
+            sides.append(padded)
+
+        # Reuse only the per-token inputs. The bidirectional contrastive states have seen the future.
+        pos = views["visible_pos"]
+        visible = torch.arange(pos.size(1), device=pos.device) < views["visible_len"][:, None]
+        history = (inputs[views["stream"][:, None], pos], pos, visible)
+        if "chunk_tokens" in views:
+            history += (views["chunk_tokens"],)
+        hidden = _checkpoint_rows(self.encode_inputs, *history) if recompute else self.encode_inputs(*history)
+        return hidden, states[:, 1:].detach(), torch.stack(sides, dim=1)
 
     def encode_local_views(self, batch, window_tokens):
         views = batch["views"]
@@ -417,7 +455,9 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
             if "pair_channels" in views:
                 kwargs["target_channel"] = views["pair_channels"].flatten()[views["stream"][rows]]
             args = (hidden[rows, : pos.size(1)], pos, visible_len, targets, target_len)
-            if self.channel_film and self.training and torch.is_grad_enabled():
+            if "dense_channels" in views and self.training and torch.is_grad_enabled():
+                predicted = _checkpoint_rows(self.predictor, *args)
+            elif self.channel_film and self.training and torch.is_grad_enabled():
                 predicted = checkpoint(self.predictor, *args, use_reentrant=False)
             else:
                 predicted = self.predictor(*args, **kwargs)

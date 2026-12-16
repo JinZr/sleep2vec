@@ -343,19 +343,24 @@ def clinical_targets(batch, night, target, config):
 
 
 class ClinicalForecastProbe:
-    def __init__(self, probe_config, val_seed, *, plot=False, fused=False):
+    def __init__(self, probe_config, val_seed, *, plot=False, fused=False, same_channel=False):
         self.cfg = probe_config.predictor
         self.tasks = self.cfg.tasks
         self.channels = probe_config.input_channels
-        self.destinations = ["fused"] if fused else self.channels
         self.fused = fused
+        self.same_channel = same_channel
         self.val_seed = val_seed
         self.plot = plot
+
+    def destinations(self, source):
+        if self.same_channel:
+            return [source]
+        return ["fused"] if self.fused else self.channels
 
     def reset(self, device, hidden_size):
         self.stats = {}
         for source in self.channels:
-            for dest in [None, *self.destinations]:
+            for dest in [None, *self.destinations(source)]:
                 for task in self.tasks:
                     gram = torch.zeros(hidden_size + 1, hidden_size + 1, device=device, dtype=torch.float64)
                     self.stats[source, dest, task] = gram, gram.new_zeros(1, hidden_size + 1)
@@ -366,7 +371,8 @@ class ClinicalForecastProbe:
         self.records = []
 
     def _features(self, teacher, inputs, night, target, *, source=None):
-        parts = {dest: [] for dest in [None, *self.destinations]}
+        destinations = self.destinations(source)
+        parts = {dest: [] for dest in [None, *destinations]}
         names = list(teacher.tokenizer_mapping)
         for rows, positions in zip(night.split(128), target.split(128), strict=True):
             mask = None
@@ -376,8 +382,8 @@ class ClinicalForecastProbe:
                 teacher, inputs, rows, positions, self.cfg, self.cfg.window_tokens, channel_mask=mask
             )
             parts[None].append(history[0][:, -1].clone())
-            for dest in self.destinations:
-                if self.fused:
+            for dest in destinations:
+                if self.fused or self.same_channel:
                     block = teacher.predictor(*history)
                 else:
                     channel = torch.full_like(rows, names.index(dest))
@@ -425,7 +431,7 @@ class ClinicalForecastProbe:
                 prefix = f"val_forecast_{task}_5min_{source}_"
                 metrics[prefix + "windows"] = int(valid.sum())
                 scores = {"copy": data[None, task][valid]}
-                scores.update({f"to_{dest}": data[dest, task][valid] for dest in self.destinations})
+                scores.update({f"to_{dest}": data[dest, task][valid] for dest in self.destinations(source)})
                 if task in ("stage_transition", "respiratory_onset"):
                     metrics.update(_event_metrics(truth, scores, nights[valid], prefix, prefix))
                     if task == "respiratory_onset":
