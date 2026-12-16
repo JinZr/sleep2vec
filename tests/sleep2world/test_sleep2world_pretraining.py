@@ -2662,6 +2662,7 @@ def _small_ten_second_config(tmp_path, recipe):
     if recipe == "cls":
         raw["data"]["views"]["channel_groups"] = {"all": [ch["name"] for ch in model["channels"]]}
         raw["loss"]["sigreg"]["num_projections"] = 16
+        raw["loss"]["contrastive"].update(anchors_per_night=4, within_night_negatives=3, guard_band_tokens=1)
     else:
         raw["loss"]["contrastive"].update(
             anchors_per_night=4, within_night_negatives=2, cross_night_negatives=3, guard_band_tokens=1
@@ -2817,6 +2818,8 @@ def test_ten_second_validation_ignores_distributed_padding_in_losses_and_teacher
 
 def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, monkeypatch):
     cls_recipe.probe = None
+    cls_recipe.loss.contrastive = None
+    cls_recipe.eval_visualizations.contrastive_heatmap.enabled = False
     # Force the hinge active even on the tiny random encoder.
     cls_recipe.loss.temporal_variance.gamma = 2.0
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe)
@@ -2827,7 +2830,7 @@ def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, mon
     monkeypatch.setattr("sleep2world.sleep2world_modelling.is_torch_distributed_ready", lambda: True)
     _, norms = module.shared_step(module._gradient_batch, 0, "diagnostic")
     monkeypatch.setattr("sleep2world.sleep2world_modelling.is_torch_distributed_ready", lambda: False)
-    terms = vars(cls_recipe.loss)
+    terms = {k: v for k, v in vars(cls_recipe.loss).items() if v is not None}
     for name in terms:
         norm = norms[f"train_grad_norm_{name}"]
         assert norm.isfinite() and norm > 0
@@ -2843,8 +2846,90 @@ def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, mon
     assert all(p.grad is None for p in module.ema_model.parameters())
 
 
+def test_cls_token_infonce_reaches_encoder_without_changing_prediction_or_cls_losses(cls_recipe, monkeypatch):
+    cls_recipe.probe = None
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
+    batch = _ten_second_batch(cls_recipe)
+    views = batch["views"]
+    views["channel_mask"][:, 0] = ~views["is_crop"]
+    views["channel_mask"][:, 1:] = views["is_crop"][:, None]
+    cfg = cls_recipe.loss.contrastive
+    module._save_gradient_batch(batch)
+    _, norms = module.shared_step(module._gradient_batch, 0, "diagnostic")
+    assert norms["train_grad_norm_contrastive"].isfinite() and norms["train_grad_norm_contrastive"] > 0
+    encode = Mock(wraps=module.model.encode_views)
+    monkeypatch.setattr(module.model, "encode_views", encode)
+    objective = []
+
+    def capture(states, sample, temperature):
+        loss, accuracy = token_info_nce(states, sample, temperature)
+        objective.append(loss)
+        return loss, accuracy
+
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.token_info_nce", capture)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        torch.manual_seed(14)
+        loss, logs = module.shared_step(batch, 0, "train")
+        encode.assert_called_once()
+        cls_recipe.loss.contrastive = None
+        torch.manual_seed(14)
+        old, baseline = module.shared_step(batch, 0, "train")
+    for key, value in baseline.items():
+        if key != "train_loss":
+            torch.testing.assert_close(logs[key], value, equal_nan=True)
+    assert logs["train_contrastive_pairs"] == 3 * cfg.anchors_per_night
+    assert logs["train_contrastive_loss"] > 0
+    torch.testing.assert_close(loss - old, cfg.weight * logs["train_contrastive_loss"])
+    (infonce,) = objective
+    infonce.backward()
+    assert any(p.grad is not None and p.grad.norm() > 0 for p in module.model.encoder.parameters())
+    for part in (module.model.proj_head, module.model.predictor):
+        assert all(p.grad is None for p in part.parameters())
+    assert all(p.grad is None for p in module.ema_model.parameters())
+
+
+@torch.no_grad()
+def test_cls_infonce_validation_uses_real_pairs_and_counts_them_across_batches(cls_recipe, monkeypatch):
+    cls_recipe.probe = None
+    cls_recipe.eval_visualizations.probe_event_timeline.enabled = False
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
+    module.trainer = SimpleNamespace(val_dataloaders=None, loggers=[], global_rank=0, current_epoch=0)
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    observed = []
+
+    def record(states, sample, temperature, **kwargs):
+        values = token_info_nce(states, sample, temperature, **kwargs)
+        observed.append((values[0].item(), sample.anchor_view.numel()))
+        return values
+
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.token_info_nce", record)
+    module.on_validation_epoch_start()
+    wins, pairs = 0, 0
+    for index, eligible in enumerate((0, 1, 3)):
+        batch = _ten_second_batch(cls_recipe)
+        views = batch["views"]
+        active = views["is_crop"] & (views["night"] < eligible)
+        views["channel_mask"][:, 0] = ~active
+        views["channel_mask"][:, 1:] = active[:, None]
+        result = module.validation_step(batch, index)
+        assert result["correct"].numel() == eligible * cls_recipe.loss.contrastive.anchors_per_night
+        assert (views["night"][result["anchor_view"]] < eligible).all()
+        wins += result["correct"].sum()
+        pairs += result["correct"].numel()
+    module.on_validation_epoch_end()
+    assert logged["val_contrastive_pairs"] == pairs
+    torch.testing.assert_close(logged["val_contrastive_acc"], wins.double() / pairs)
+    assert logged["val_contrastive_loss"] > 0
+    assert logged["val_contrastive_loss"].item() == pytest.approx(sum(loss * n for loss, n in observed) / pairs)
+    expected = sum(cfg.weight * logged[f"val_{name}_loss"] for name, cfg in vars(cls_recipe.loss).items())
+    torch.testing.assert_close(logged["val_loss"], expected)
+
+
 def test_temporal_variance_only_updates_visible_student_long_view_positions(cls_recipe, monkeypatch):
     cls_recipe.probe = None
+    cls_recipe.loss.contrastive = None
+    cls_recipe.eval_visualizations.contrastive_heatmap.enabled = False
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
     batch = _ten_second_batch(cls_recipe)
     views = batch["views"]
@@ -2872,6 +2957,8 @@ def test_temporal_variance_only_updates_visible_student_long_view_positions(cls_
 
 @torch.no_grad()
 def test_cls_probes_and_objective_images_use_matching_validation_examples(cls_recipe, monkeypatch):
+    cls_recipe.loss.contrastive = None
+    cls_recipe.eval_visualizations.contrastive_heatmap.enabled = False
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
     batch = _ten_second_batch(cls_recipe)
     logger = Mock(spec=WandbLogger)
@@ -2915,7 +3002,7 @@ def test_cls_probes_and_objective_images_use_matching_validation_examples(cls_re
     var, mean = torch.var_mean(pooled, dim=0, unbiased=False)
     projected = module.model.proj_head((pooled - mean) / (var + 1e-5).sqrt())
     torch.testing.assert_close(logged["val_alignment_loss"], F.mse_loss(projected[:, 0], projected[:, 1]) / 4)
-    expected = sum(cfg.weight * logged[f"val_{name}_loss"] for name, cfg in vars(cls_recipe.loss).items())
+    expected = sum(cfg.weight * logged[f"val_{name}_loss"] for name, cfg in vars(cls_recipe.loss).items() if cfg)
     torch.testing.assert_close(logged["val_loss"], expected)
     assert expected.isfinite()
     for future, (prediction, target, positions) in module._prediction_examples.items():
@@ -2928,6 +3015,8 @@ def test_cls_probes_and_objective_images_use_matching_validation_examples(cls_re
 def test_cls_validation_without_temporal_options_still_logs_diagnostics_with_five_losses(cls_recipe, monkeypatch):
     cls_recipe.probe = None
     cls_recipe.loss.temporal_variance = None
+    cls_recipe.loss.contrastive = None
+    cls_recipe.eval_visualizations.contrastive_heatmap.enabled = False
     cls_recipe.eval_visualizations.temporal_diagnostics.enabled = False
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
     logger = Mock(spec=WandbLogger)

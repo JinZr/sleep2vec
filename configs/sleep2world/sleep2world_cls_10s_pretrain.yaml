@@ -115,10 +115,18 @@ loss:
   sigreg:
     weight: 0.02
     num_projections: 256
-  # Optional. Set both weight and gamma, or omit the block to keep the five original objectives.
+  # Optional. Set both weight and gamma to penalize low within-night variance.
   temporal_variance:
     weight: 0.1
     gamma: 0.2
+  # Optional. Contrast synchronized time tokens using only negatives from the same night.
+  contrastive:
+    weight: 0.05
+    temperature: 0.1
+    anchors_per_night: 32
+    within_night_negatives: 32
+    cross_night_negatives: 0
+    guard_band_tokens: 30
   masked:
     weight: 1.0
   waveform:
@@ -154,6 +162,7 @@ probe:
     val_targets_per_night: 32
 eval_visualizations:
   cls_alignment: {enabled: true}
+  contrastive_heatmap: {enabled: true}
   sigreg: {enabled: true}
   masked_prediction: {enabled: true}
   future_prediction: {enabled: true}

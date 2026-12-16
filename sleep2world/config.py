@@ -440,12 +440,22 @@ class ContrastiveLossConfig:
     cross_night_negatives: int
     guard_band_tokens: int
     _path: InitVar[str] = "loss.contrastive"
+    _within_night_only: InitVar[bool] = False
 
-    def __post_init__(self, _path):
-        if type(self.weight) not in (int, float) or not self.weight >= 0:
-            raise ValueError(f"{_path}.weight must be non-negative.")
+    def __post_init__(self, _path, _within_night_only):
         _positive_number(self.temperature, f"{_path}.temperature")
-        for key in ("anchors_per_night", "within_night_negatives", "cross_night_negatives", "guard_band_tokens"):
+        if _within_night_only:
+            _positive_number(self.weight, f"{_path}.weight")
+            for key in ("weight", "temperature"):
+                if not math.isfinite(getattr(self, key)):
+                    raise ValueError(f"{_path}.{key} must be finite.")
+            if type(self.cross_night_negatives) is not int or self.cross_night_negatives != 0:
+                raise ValueError(f"{_path}.cross_night_negatives must be 0 for CLS pretraining.")
+        else:
+            if type(self.weight) not in (int, float) or not self.weight >= 0:
+                raise ValueError(f"{_path}.weight must be non-negative.")
+            _positive_int(self.cross_night_negatives, f"{_path}.cross_night_negatives")
+        for key in ("anchors_per_night", "within_night_negatives", "guard_band_tokens"):
             _positive_int(getattr(self, key), f"{_path}.{key}")
 
 
@@ -511,6 +521,7 @@ class CLSLossConfig:
     alignment: LossWeightConfig
     sigreg: SIGRegLossConfig
     temporal_variance: TemporalVarianceLossConfig | None = None
+    contrastive: ContrastiveLossConfig | None = None
 
     def __post_init__(self):
         _positive_number(self.masked.weight, "loss.masked.weight")
@@ -771,7 +782,10 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     if cls:
         views = _construct(CLSViewsConfig, data["views"], "data.views")
         raw_loss = _keys(
-            root["loss"], "loss", ("masked", "future", "waveform", "alignment", "sigreg"), ("temporal_variance",)
+            root["loss"],
+            "loss",
+            ("masked", "future", "waveform", "alignment", "sigreg"),
+            ("temporal_variance", "contrastive"),
         )
         loss = CLSLossConfig(
             masked=_construct(LossWeightConfig, raw_loss["masked"], "loss.masked"),
@@ -782,6 +796,11 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
             temporal_variance=(
                 _construct(TemporalVarianceLossConfig, raw_loss["temporal_variance"], "loss.temporal_variance")
                 if "temporal_variance" in raw_loss
+                else None
+            ),
+            contrastive=(
+                _construct(ContrastiveLossConfig, raw_loss["contrastive"], "loss.contrastive", _within_night_only=True)
+                if "contrastive" in raw_loss
                 else None
             ),
         )
@@ -870,8 +889,8 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         raise ValueError("eval_visualizations.single_channel_heatmap.enabled requires model.backbone.hierarchy.")
     if visualizations.waveform_reconstruction.enabled and "waveform" not in raw_loss:
         raise ValueError("eval_visualizations.waveform_reconstruction.enabled requires loss.waveform.")
-    if cls and visualizations.contrastive_heatmap.enabled:
-        raise ValueError("eval_visualizations.contrastive_heatmap requires contrastive learning.")
+    if cls and visualizations.contrastive_heatmap.enabled and loss.contrastive is None:
+        raise ValueError("eval_visualizations.contrastive_heatmap.enabled requires loss.contrastive.")
     if not cls:
         for name in ("cls_alignment", "sigreg", "masked_prediction", "future_prediction", "temporal_diagnostics"):
             if getattr(visualizations, name).enabled:

@@ -117,6 +117,55 @@ def test_sampled_pairs_respect_views_nights_and_guard_band():
             assert valid[4:].all() and (night[vv[4:]] != night[a[row]]).all()
 
 
+def test_disjoint_pairs_match_absolute_times_and_draw_only_from_the_positive_view():
+    # Views 0 and 1 are disjoint. View 2 overlaps both; view 3 belongs to a different night.
+    positions = torch.tensor([[1, 4, 6, 10], [4, 6, 8, 0], [4, 6, 10, 12], [4, 6, 10, 12]])
+    channels = torch.tensor([[1, 1, 0, 0], [0, 0, 1, 1], [0, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.bool)
+    sample = sample_contrastive_pairs(
+        positions,
+        torch.tensor([4, 3, 4, 4]),
+        torch.tensor([0, 0, 0, 1]),
+        torch.tensor([False, True, True, True]),
+        anchors_per_night=16,
+        within_night_negatives=4,
+        cross_night_negatives=0,
+        guard_band_tokens=2,
+        generator=torch.Generator().manual_seed(17),
+        disjoint_channel_mask=channels,
+    )
+    a, b = sample.anchor_view, sample.positive_view
+    pairs = torch.stack((a, sample.anchor_slot, b, sample.positive_slot), dim=1)
+    # At time 6 only the reverse direction has a negative outside the inclusive guard band.
+    assert sorted(pairs.tolist()) == [[0, 1, 1, 0], [1, 0, 0, 1], [1, 1, 0, 2]]
+    assert sample.negative_valid.shape == (3, 4) and sample.negative_valid.all()
+    assert (sample.negative_view == b[:, None]).all()
+    assert (sample.negative_slot[b == 1] == 2).all()
+    times = positions[a, sample.anchor_slot]
+    negatives = positions[sample.negative_view, sample.negative_slot]
+    assert ((negatives - times[:, None]).abs() > 2).all()
+
+
+def test_disjoint_pairs_without_eligible_negatives_give_differentiable_zero():
+    sample = sample_contrastive_pairs(
+        torch.tensor([[3, 4], [3, 4], [3, 9], [3, 9]]),
+        torch.tensor([2, 2, 2, 2]),
+        torch.tensor([0, 0, 1, 1]),
+        torch.tensor([False, True, False, False]),
+        anchors_per_night=4,
+        within_night_negatives=2,
+        cross_night_negatives=0,
+        guard_band_tokens=1,
+        generator=torch.Generator().manual_seed(1),
+        disjoint_channel_mask=torch.eye(2, dtype=torch.bool).repeat(2, 1),
+    )
+    assert sample.anchor_view.numel() == 0
+    z = torch.ones(4, 2, 3, requires_grad=True)
+    loss, accuracy, correct = token_info_nce(z, sample, 0.1, return_correct=True)
+    assert loss == 0 and accuracy == 0 and correct.numel() == 0
+    loss.backward()
+    assert torch.equal(z.grad, torch.zeros_like(z))
+
+
 def test_contrastive_draws_cover_exactly_the_eligible_pools():
     # Night 7 has no pairs; the last crop of night 5 has no overlap with its other views.
     nights = [5, 2, 7, 5, 2, 5]
@@ -224,6 +273,18 @@ def test_info_nce_normalizes_ignores_invalid_negatives_and_counts_strict_wins():
     observed_loss, observed_acc, correct = token_info_nce(z, sample, 0.5, return_correct=True)
     assert torch.equal(loss, observed_loss) and torch.equal(acc, observed_acc)
     assert correct.tolist() == [True, False]
+
+    # Sparse sampling on padded BF16 states must give the same scores and real-token gradients.
+    dense = z.bfloat16().requires_grad_()
+    padded = torch.nn.functional.pad(dense.detach(), (0, 0, 0, 4), value=300).requires_grad_()
+    dense_loss, _ = token_info_nce(dense, sample, 0.5)
+    padded_loss, padded_acc, padded_correct = token_info_nce(padded, sample, 0.5, return_correct=True)
+    torch.testing.assert_close(padded_loss, loss)
+    assert padded_acc == acc and torch.equal(padded_correct, correct)
+    dense_loss.backward()
+    padded_loss.backward()
+    assert dense.grad.abs().sum() > 0 and not padded.grad[:, 2:].any()
+    torch.testing.assert_close(padded.grad[:, :2], dense.grad)
 
 
 def test_cls_midpoint_alignment_and_side_specific_sigreg_match_complex_reference():

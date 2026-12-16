@@ -289,6 +289,7 @@ def test_wandb_groups_cls_losses_with_their_images():
     for section, objective, image in (
         ("Alignment", "alignment", "cls_alignment"),
         ("SIGReg", "sigreg", "sigreg"),
+        ("InfoNCE", "contrastive", "contrastive_acc"),
         ("Waveform", "waveform", "waveform_reconstruction"),
         ("Infill", "masked", "masked_prediction"),
         ("Future", "future", "future_prediction"),

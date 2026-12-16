@@ -43,6 +43,7 @@ class PretrainWandbLogger(WandbLogger):
         "alignment": "Alignment",
         "cls": "Alignment",
         "sigreg": "SIGReg",
+        "contrastive": "InfoNCE",
         "waveform": "Waveform",
         "masked": "Infill",
         "future": "Future",
@@ -80,6 +81,7 @@ class PretrainWandbLogger(WandbLogger):
                 or (self._cls_objectives and key != raw and name.endswith("_loss"))
                 or (self._cls_objectives and raw.endswith("_sigma_mean"))
                 or (key.startswith("Temporal/") and name.endswith("_effective_rank"))
+                or key.startswith("InfoNCE/")
                 or key in self._hidden
                 or raw in self._overview
                 or not isinstance(value, (float, int, torch.Tensor))

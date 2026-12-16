@@ -128,6 +128,7 @@ def sample_contrastive_pairs(
     guard_band_tokens,
     generator,
     channel_ids=None,
+    disjoint_channel_mask=None,
 ) -> ContrastiveSample:
     device = visible_pos.device
     num_views, width = visible_pos.shape
@@ -152,9 +153,17 @@ def sample_contrastive_pairs(
     eligible = (a != b) & (is_crop[a] | is_crop[b])
     if channel_ids is not None:
         eligible &= channel_ids[a] != channel_ids[b]
+    if disjoint_channel_mask is not None:
+        eligible &= ~(disjoint_channel_mask[a] & disjoint_channel_mask[b]).any(dim=1)
     a, b = a[eligible], b[eligible]
     pair, pos = (visible[a] & visible[b]).nonzero(as_tuple=True)
     a, b = a[pair], b[pair]
+    if disjoint_channel_mask is not None:
+        # With only same-view negatives, at least one endpoint must lie outside the guard band.
+        first = visible_pos[b, 0]
+        last = visible_pos[b, visible_len[b] - 1]
+        keep = (pos - first > guard_band_tokens) | (last - pos > guard_band_tokens)
+        a, b, pos = a[keep], b[keep], pos[keep]
 
     # A uniform permutation is uniform within each night. Stable grouping preserves
     # that random order, with nights keyed by their first view in the original batch.
@@ -172,6 +181,8 @@ def sample_contrastive_pairs(
     hi = prefix[b, (pos + guard_band_tokens + 1).clamp_max(num_positions)]
     within_slot, within_valid = _draw_outside_range(lo, hi, visible_len[b], within_night_negatives, generator)
     within_view = b[:, None].expand_as(within_slot).masked_fill(~within_valid, 0)
+    if not cross_night_negatives:
+        return ContrastiveSample(a, slot_of[a, pos], b, slot_of[b, pos], within_view, within_slot, within_valid)
 
     # In the packed list of visible tokens, omit the anchor night's entire range.
     offsets = F.pad(visible_len[order].cumsum(0), (1, 0))
@@ -192,18 +203,27 @@ def sample_contrastive_pairs(
     )
 
 
+def _unit_vectors(z):
+    if z.dtype in (torch.float16, torch.bfloat16):
+        z = z.float()
+    return F.normalize(z, dim=-1)
+
+
 def token_info_nce(z, sample, temperature, *, return_correct=False):
     if sample.anchor_view.numel() == 0:
         zero = z[:0].sum()
         if return_correct:
             return zero, zero.detach(), sample.anchor_view.bool()
         return zero, zero.detach()
-    if z.dtype in (torch.float16, torch.bfloat16):
-        z = z.float()
-    z = F.normalize(z, dim=-1)
+    # For sparse samples, avoid expanding all padded 1024-D time states to float32.
+    sparse = sample.negative_view.numel() + 2 * sample.anchor_view.numel() < z.size(0) * z.size(1)
+    if not sparse:
+        z = _unit_vectors(z)
     anchors = z[sample.anchor_view, sample.anchor_slot]
     positives = z[sample.positive_view, sample.positive_slot]
     negatives = z[sample.negative_view, sample.negative_slot]
+    if sparse:
+        anchors, positives, negatives = map(_unit_vectors, (anchors, positives, negatives))
     positive_logits = (anchors * positives).sum(-1, keepdim=True) / temperature
     negative_logits = (anchors[:, None] * negatives).sum(-1) / temperature
     negative_logits = negative_logits.masked_fill(~sample.negative_valid, -torch.inf)

@@ -1019,7 +1019,12 @@ def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):
     assert cfg.loss.masked.weight == 1 and cfg.loss.future.weight == 0.25 and cfg.loss.waveform.weight == 0.05
     for plot in ("cls_alignment", "sigreg", "waveform_reconstruction", "masked_prediction", "future_prediction"):
         assert getattr(cfg.eval_visualizations, plot).enabled
-    assert not cfg.eval_visualizations.contrastive_heatmap.enabled
+    assert cfg.eval_visualizations.contrastive_heatmap.enabled
+    contrastive = cfg.loss.contrastive
+    assert contrastive.weight == 0.05 and contrastive.temperature == 0.1
+    assert contrastive.anchors_per_night == contrastive.within_night_negatives == 32
+    assert contrastive.cross_night_negatives == 0
+    assert contrastive.guard_band_tokens * cfg.model.backbone.token_seconds == 300
 
     model = yaml.safe_load(CLS_PATH.read_text())["model"]
     del model["backbone"]["chunk_attention"]
@@ -1028,6 +1033,28 @@ def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):
     path = tmp_path / "offline.yaml"
     path.write_text(yaml.safe_dump(raw))
     assert load_finetune_config(path).model.backbone.channel_film
+
+
+def test_cls_contrastive_heatmap_requires_optional_token_loss(tmp_path):
+    raw = yaml.safe_load(CLS_PATH.read_text())
+    path = tmp_path / "cls.yaml"
+    del raw["loss"]["contrastive"]
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="contrastive_heatmap.enabled requires loss.contrastive"):
+        load_pretrain_config(path)
+    del raw["eval_visualizations"]["contrastive_heatmap"]
+    path.write_text(yaml.safe_dump(raw))
+    cfg = load_pretrain_config(path)
+    assert cfg.loss.contrastive is None and not cfg.eval_visualizations.contrastive_heatmap.enabled
+
+
+def test_cls_contrastive_requires_explicit_zero_cross_night_negatives(tmp_path):
+    raw = yaml.safe_load(CLS_PATH.read_text())
+    del raw["loss"]["contrastive"]["cross_night_negatives"]
+    path = tmp_path / "cls.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match="Missing required key loss.contrastive.cross_night_negatives"):
+        load_pretrain_config(path)
 
 
 def test_cls_temporal_diagnostics_are_independent_of_variance_loss(tmp_path):
@@ -1070,9 +1097,15 @@ def test_temporal_variance_and_diagnostics_require_cls(tmp_path, block, key):
         ("loss.temporal_variance.gamma", -1, "loss.temporal_variance.gamma"),
         ("loss.temporal_variance.weight", float("nan"), "loss.temporal_variance.weight"),
         ("loss.temporal_variance.gamma", float("inf"), "loss.temporal_variance.gamma"),
-        ("loss.contrastive", {}, "Unknown key loss.contrastive"),
+        ("loss.contrastive", {}, "Missing required key loss.contrastive.weight"),
+        ("loss.contrastive.weight", 0, "loss.contrastive.weight"),
+        ("loss.contrastive.weight", float("inf"), "loss.contrastive.weight"),
+        ("loss.contrastive.temperature", 0, "loss.contrastive.temperature"),
+        ("loss.contrastive.temperature", float("inf"), "loss.contrastive.temperature"),
+        ("loss.contrastive.cross_night_negatives", 1, "loss.contrastive.cross_night_negatives"),
+        ("loss.contrastive.cross_night_negatives", False, "loss.contrastive.cross_night_negatives"),
+        ("loss.contrastive.within_night_negatives", 0, "loss.contrastive.within_night_negatives"),
         ("loss.rfp", {}, "Unknown key loss.rfp"),
-        ("eval_visualizations.contrastive_heatmap", {"enabled": True}, "contrastive_heatmap"),
     ],
 )
 def test_cls_recipe_rejects_conflicting_branches_and_invalid_scales(tmp_path, setting, value, error):
@@ -1104,6 +1137,7 @@ def test_cls_recipe_rejects_conflicting_branches_and_invalid_scales(tmp_path, se
         ("data.views.crop_hidden_ratio", [0, 0.25], "crop_hidden_ratio"),
         ("loss.masked.weight", 0, "loss.masked.weight"),
         ("loss.future.smooth_l1_beta", 0, "loss.future.smooth_l1_beta"),
+        ("loss.contrastive.cross_night_negatives", 0, "loss.contrastive.cross_night_negatives"),
         ("loss.prediction", {}, "Unknown key loss.prediction"),
         ("probe.predictor.window_tokens", 10, "window_tokens"),
         ("probe.predictor.context_tokens", 181, "context_tokens"),
