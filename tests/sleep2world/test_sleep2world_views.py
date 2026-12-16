@@ -384,3 +384,86 @@ def test_dense_cls_requires_two_channels_shared_across_nights(dense_cfg):
     available = torch.tensor([[True, True, False], [False, True, True]])
     with pytest.raises(ValueError, match="two common channels"):
         ViewGenerator(dense_cfg.views, CHANNELS).generate(torch.tensor([30, 30]), available, [None, None])
+
+
+def test_two_second_training_redraws_four_aligned_windows_and_keeps_whole_validation(monkeypatch):
+    path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_dense_cls_2s_pretrain.yaml"
+    cfg = load_pretrain_config(path)
+    samples = []
+    for i, n in enumerate([53, 2]):
+        seconds = torch.arange(30 * n)
+        samples.append(
+            {
+                "id": i,
+                "length": n,
+                "tokens": {"ecg": seconds.view(n, 30), "spo2": seconds.repeat_interleave(4).view(n, 120)},
+                "probe_labels": torch.arange(n) % 5,
+                "probe_events": {"ah_event": (seconds % 13 == 0).to(torch.int8).view(n, 30)},
+            }
+        )
+    monkeypatch.setattr("sleep2world.data.loaders.NightDataset", lambda **kwargs: samples)
+    train, val = build_pretrain_dataloaders(
+        channel_names=["ecg", "spo2"],
+        channel_input_dims={"ecg": 30, "spo2": 120},
+        channel_aliases={},
+        max_tokens=53,
+        views_cfg=cfg.data.views,
+        token_seconds=cfg.model.backbone.token_seconds,
+        train_window_tokens=cfg.data.train_window_tokens,
+        train_windows_per_night=cfg.data.train_windows_per_night,
+        numeric_channels=tuple(ch.name for ch in cfg.model.channels if ch.normalization),
+        index=None,
+        preset_path=None,
+        batch_size=2,
+        num_workers=0,
+        val_num_workers=0,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(12345)
+        batches = list(train)
+    assert not train.drop_last
+    assert len(batches) == len(train) == 4
+    assert len(val) == 1
+    starts = []
+    for batch in batches:
+        long, short = batch["id"].index(0), batch["id"].index(1)
+        assert batch["length"][[long, short]].tolist() == [600, 30]
+        start = int(batch["tokens"]["ecg"][30 * long, 0])
+        assert start % 30 == 0 and start + 1200 <= 53 * 30
+        starts.append(start)
+        seconds = torch.arange(start, start + 1200)
+        window = slice(30 * long, 30 * long + 600)
+        assert torch.equal(batch["tokens"]["ecg"][window], seconds.view(-1, 2))
+        assert torch.equal(batch["tokens"]["spo2"][window], seconds.repeat_interleave(4).view(-1, 8))
+        assert torch.equal(batch["probe_events"]["ah_event"][long], (seconds % 13 == 0).view(-1, 2))
+        assert torch.equal(batch["probe_labels"][long], seconds[::30] // 30 % 5)
+        assert (batch["probe_labels"][short, 2:] == -1).all()
+        assert (batch["probe_events"]["ah_event"][short, 30:] == -1).all()
+        views = batch["views"]
+        assert not views["dense_mask"][views["dense_channels"] == 1].any()
+        assert views["dense_mask"][views["dense_channels"] == 0].any()
+    assert len(set(starts)) > 1
+    whole = next(iter(val))
+    assert whole["length"].tolist() == [53 * 15, 30]
+    assert torch.equal(whole["tokens"]["ecg"][: 53 * 15], torch.arange(53 * 30).view(-1, 2))
+
+
+@pytest.mark.parametrize("nights,batch_size,world", [(7, 2, 2), (19, 4, 4), (13, 4, 4), (7, 3, 3)])
+def test_window_sampler_keeps_tail_without_self_negatives(monkeypatch, nights, batch_size, world):
+    from sleep2world.data.loaders import _NightWindowSampler
+
+    draws = []
+    sampler = _NightWindowSampler(range(nights), 4, batch_size)
+    for rank in range(world):
+        monkeypatch.setattr("sleep2world.data.loaders.get_rank_world_size", lambda: (rank, world))
+        part = list(sampler)
+        assert len(part) == len(sampler) == (4 * nights + world - 1) // world
+        assert part == list(sampler)
+        for i in range(0, len(part), batch_size):
+            assert len(set(part[i : i + batch_size])) == min(batch_size, len(part) - i)
+        draws.extend(part)
+    counts = np.bincount(draws, minlength=nights)
+    assert (counts >= 4).all()
+    assert int(counts.sum()) - nights * 4 < world
+    sampler.set_epoch(1)
+    assert list(sampler) != part

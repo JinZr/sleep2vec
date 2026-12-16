@@ -4,7 +4,7 @@ from torch.nn.utils.rnn import pad_sequence
 
 from sleep2world.checkpoints import load_pretrained_encoder_state_dict
 from sleep2world.config import FinetuneModelConfig
-from sleep2world.data.collate import split_ten_second_tokens
+from sleep2world.data.collate import split_short_tokens
 from sleep2world.modules.predictor import LatentPredictor
 from sleep2world.pretrain_model import Sleep2worldEncoder
 
@@ -98,10 +98,10 @@ class Sleep2worldDownstreamModel(nn.Module):
                 raise ValueError("Forecast logits require night, target_pos and context_tokens.")
             return self.head(self.predict_future(batch, night, target_pos, context_tokens, all_leads=all_leads))
         backbone = self.model_config.backbone
-        inputs = split_ten_second_tokens(batch) if backbone.token_seconds == 10 else batch
+        inputs = split_short_tokens(batch, backbone.token_seconds) if backbone.token_seconds < 30 else batch
         hidden = self.backbone.encode_night(inputs, chunk_tokens=backbone.chunk_tokens)
-        if backbone.token_seconds == 10:
-            hidden = hidden.unflatten(1, (-1, 3)).mean(2)
+        if backbone.token_seconds < 30:
+            hidden = hidden.unflatten(1, (-1, 30 // backbone.token_seconds)).mean(2)
         if not self.is_seq:
             hidden = self.temporal_agg(hidden, batch["length"])
         return self.head(hidden)

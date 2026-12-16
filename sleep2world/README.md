@@ -56,6 +56,18 @@ The two channels share the encoder and SimCLR projection. Each gets independent 
 
 Three clean histories alternate between the two channels, starting on a random side. Each is encoded separately up to its cutoff with the configured chunk attention. The predictor matches the same channel's full-attention EMA states over a 30-second, 1-minute, 2-minute or 5-minute future block. The loss adds 0.25 times horizon-balanced Smooth L1 to InfoNCE. Teacher standard deviation is monitored only. The online probes report each configured input independently and compare its forecast with copying its last state.
 
+### Two-second states and random feature prediction
+
+The [two-second recipe](../configs/sleep2world/sleep2world_dense_cls_2s_pretrain.yaml) keeps dense CLS contrast and same-channel forecasts. It requires Sundial2 and channel FiLM. Each 30-second row splits into 15 tokens. Every encoder layer learns a scale and shift per channel, initialized to the identity. The position table covers the full validation night plus CLS.
+
+Training draws four 20-minute windows per night per epoch (`train_windows_per_night` and `train_window_tokens` are required). Starts are independently sampled on the 30-second grid and may overlap. Each visit reads the night again. Shorter nights stay whole. Each local batch has distinct nights, and the sampler pads across ranks only when the total number of draws is indivisible by the world size. Validation visits whole nights once, excluding sampler padding from scores.
+
+For numeric channels, `normalization` specifies the input unit and fixed center and scale. The recipe uses `(SpO₂ − 95) / 5` for percentages and `(60 / RR_seconds − 70) / 30` for heartbeat intervals, clipping both results to [−10, 10]. The same mapping applies to student, EMA and downstream inputs. These channels have no random masking or random feature prediction (RFP). Other channels use the original waveform with 15% masking on the contrastive path only.
+
+For each selected waveform, RFP samples up to 16 visible time states per night. Fresh random filters and projections measure 32 time-domain, 32 log-spectrum and 16 autocorrelation features of each corresponding two-second input. Within each rank, split nights into two groups. Standardize on one group, fit a differentiable ridge regression there and score mean squared error on the other group, then swap groups. The signal targets are detached. Average across waveform streams, with zero contribution for an all-numeric pair or fewer than two eligible nights. Validation uses fixed random draws and reports only the sampled pairs. The W&B RFP section logs the unweighted training and validation losses.
+
+The objective is InfoNCE + RFP + 0.25 × forecast Smooth L1. Both `loss.rfp.weight` and `loss.rfp.ridge` are required and set to 1. Three clean histories of 10–15 minutes sample future blocks of 10, 30, 60, 120 or 300 seconds. The clinical probe reads 15 minutes to predict the next 5 minutes and skips shorter windows. Stage probes and offline finetuning average 15 successive states per 30-second label. Event probes retain two one-second labels per state.
+
 ### Ten-second states with read-only CLS
 
 The [CLS recipe](../configs/sleep2world/sleep2world_cls_10s_pretrain.yaml) uses `model.projection.name: cls`, `model.backbone.channel_film: true` and `model.cross_modal: false`. It keeps the three-hour training interval, full validation nights and the 10-second grid. Each Sundial2 tokenizer receives a third of a 30-second record. Each RoFormer layer applies a learned scale and shift initialized to the identity. Mixed views average the FiLM parameters of their visible channels. Matching downstream encoders also need `channel_film: true`.

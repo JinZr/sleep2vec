@@ -59,11 +59,28 @@ class TokenizerConfig:
 
 
 @dataclass
+class ChannelNormalization:
+    unit: str
+    center: float
+    scale: float
+
+    def __post_init__(self):
+        if self.unit not in ("percent", "rr_seconds"):
+            raise ValueError("channel.normalization.unit must be percent or rr_seconds.")
+        if type(self.center) not in (int, float) or not math.isfinite(self.center):
+            raise ValueError("channel.normalization.center must be finite.")
+        _positive_number(self.scale, "channel.normalization.scale")
+        if not math.isfinite(self.scale):
+            raise ValueError("channel.normalization.scale must be finite.")
+
+
+@dataclass
 class ChannelConfig:
     name: str
     input_dim: int
     tokenizer: TokenizerConfig
     alias: str | None = None
+    normalization: ChannelNormalization | None = None
 
 
 @dataclass
@@ -117,12 +134,14 @@ class BackboneConfig:
             raise ValueError("model.backbone.name must be roformer.")
         if self.attention_backend not in ("eager", "sdpa"):
             raise ValueError("model.backbone.attention_backend must be eager or sdpa.")
-        if type(self.token_seconds) is not int or self.token_seconds not in (10, 30):
-            raise ValueError("model.backbone.token_seconds must be 10 or 30.")
+        if type(self.token_seconds) is not int or self.token_seconds not in (2, 10, 30):
+            raise ValueError("model.backbone.token_seconds must be 2, 10 or 30.")
         if type(self.channel_film) is not bool:
             raise ValueError("model.backbone.channel_film must be a boolean.")
-        if self.channel_film and self.token_seconds != 10:
-            raise ValueError("model.backbone.channel_film requires 10-second tokens.")
+        if self.channel_film and self.token_seconds == 30:
+            raise ValueError("model.backbone.channel_film requires 2- or 10-second tokens.")
+        if self.token_seconds == 2 and not self.channel_film:
+            raise ValueError("2-second tokens require model.backbone.channel_film=true.")
 
 
 def _build_backbone_config(raw, *, pretrain):
@@ -147,12 +166,13 @@ def _build_backbone_config(raw, *, pretrain):
 
 
 def _check_position_capacity(backbone, max_tokens, *, cls_token=False):
-    if backbone.token_seconds == 10:
+    if backbone.token_seconds < 30:
+        positions = max_tokens * (30 // backbone.token_seconds)
         capacity = backbone.config_overrides.get("max_position_embeddings")
         _positive_int(capacity, "model.backbone.config_overrides.max_position_embeddings")
-        if capacity < max_tokens * 3:
-            raise ValueError("max_position_embeddings must cover three 10-second tokens per 30-second data epoch.")
-        if cls_token and capacity == max_tokens * 3:
+        if capacity < positions:
+            raise ValueError(f"max_position_embeddings must cover {positions} tokens for data.max_tokens.")
+        if cls_token and capacity == positions:
             raise ValueError("max_position_embeddings must also cover the CLS token.")
 
 
@@ -209,31 +229,45 @@ def channel_feature_dim(channels: list[ChannelConfig]) -> int:
 def validate_model_config(model_cfg: ModelConfig | FinetuneModelConfig) -> int:
     width = channel_feature_dim(model_cfg.channels)
     hierarchy = model_cfg.backbone.hierarchy
+    seconds = model_cfg.backbone.token_seconds
+    if seconds != 2 and any(ch.normalization is not None for ch in model_cfg.channels):
+        raise ValueError("model.channels[].normalization requires 2-second tokens.")
     if isinstance(model_cfg, ModelConfig):
         projection = model_cfg.projection.name
         cls = projection in ("cls", "dense_cls")
-        if (projection == "cls") != model_cfg.backbone.channel_film:
+        if seconds == 2 and projection != "dense_cls":
+            raise ValueError("2-second pretraining requires model.projection.name=dense_cls.")
+        if seconds != 2 and (projection == "cls") != model_cfg.backbone.channel_film:
             raise ValueError("model.projection.name=cls and model.backbone.channel_film must be enabled together.")
-        if projection == "dense_cls" and model_cfg.backbone.token_seconds != 10:
-            raise ValueError("model.projection.name=dense_cls requires model.backbone.token_seconds=10.")
+        if projection == "dense_cls" and seconds == 30:
+            raise ValueError("model.projection.name=dense_cls requires model.backbone.token_seconds=2 or 10.")
         if cls and (model_cfg.cross_modal or len(model_cfg.channels) < 2):
             raise ValueError(
                 f"model.projection.name={projection} requires at least two model.channels and model.cross_modal=false."
             )
-        if model_cfg.backbone.token_seconds == 10 and not (cls or model_cfg.cross_modal):
+        if seconds == 10 and not (cls or model_cfg.cross_modal):
             raise ValueError("model.backbone.token_seconds=10 requires cross-modal pretraining or CLS projection.")
-    if model_cfg.backbone.token_seconds == 10:
+    if seconds < 30:
         if isinstance(model_cfg, FinetuneModelConfig) and (model_cfg.infill or model_cfg.forecast or hierarchy):
-            raise ValueError("10-second finetuning does not support model.infill, model.forecast or hierarchy.")
+            raise ValueError(f"{seconds}-second finetuning does not support model.infill, model.forecast or hierarchy.")
         if hierarchy is not None:
-            raise ValueError("10-second tokens do not support model.backbone.hierarchy.")
+            raise ValueError(f"{seconds}-second tokens do not support model.backbone.hierarchy.")
+        multiple = 15 if seconds == 2 else 120
         for channel in model_cfg.channels:
+            if seconds == 2:
+                unit = {"heartbeat": "rr_seconds", "spo2": "percent"}.get(channel.name)
+                if unit and (channel.normalization is None or channel.normalization.unit != unit):
+                    raise ValueError(f"{channel.name}.normalization.unit must be {unit}.")
             _positive_int(channel.input_dim, f"{channel.name}.input_dim")
-            if channel.input_dim % 120:
-                raise ValueError(f"{channel.name}.input_dim must contain a multiple of 120 samples per 30 seconds.")
+            if channel.input_dim % multiple:
+                raise ValueError(
+                    f"{channel.name}.input_dim must contain a multiple of {multiple} samples per 30 seconds."
+                )
             tokenizer = channel.tokenizer
             if tokenizer.name == "sundial2":
                 continue
+            if seconds == 2:
+                raise ValueError("2-second tokens require tokenizer.name=sundial2.")
             if tokenizer.name != "multiscale_cnn_pool":
                 raise ValueError("10-second tokens require multiscale_cnn_pool or sundial2.")
             _positive_int(tokenizer.kwargs.get("local_dim"), f"{channel.name}.tokenizer.kwargs.local_dim")
@@ -262,11 +296,11 @@ def _build_channels(raw) -> list[ChannelConfig]:
         raise ValueError("model.channels must be a non-empty list.")
     channels = []
     for raw_channel in raw:
-        ch = _keys(raw_channel, "model.channels[]", ("name", "input_dim", "tokenizer"), ("alias",))
-        tokenizer = _construct(TokenizerConfig, ch["tokenizer"], "channel.tokenizer")
-        channels.append(
-            ChannelConfig(name=ch["name"], input_dim=ch["input_dim"], tokenizer=tokenizer, alias=ch.get("alias"))
-        )
+        ch = _construct(ChannelConfig, raw_channel, "model.channels[]")
+        ch.tokenizer = _construct(TokenizerConfig, ch.tokenizer, "channel.tokenizer")
+        if ch.normalization is not None:
+            ch.normalization = _construct(ChannelNormalization, ch.normalization, "channel.normalization")
+        channels.append(ch)
     counts = Counter(channel.name for channel in channels)
     duplicates = [name for name, count in counts.items() if count > 1]
     if duplicates:
@@ -438,13 +472,17 @@ class HierarchicalViewsConfig:
 class PretrainDataConfig:
     max_tokens: int
     views: MaskedViewsConfig | HierarchicalViewsConfig | DenseCLSViewsConfig
+    token_seconds: InitVar[int]
     train_window_tokens: int | None = None
+    train_windows_per_night: int = 1
 
-    def __post_init__(self):
+    def __post_init__(self, token_seconds):
         _positive_int(self.max_tokens, "data.max_tokens")
-        if isinstance(self.views, (TenSecondViewsConfig, DenseCLSViewsConfig)):
+        if token_seconds < 30:
+            per_epoch = 30 // token_seconds
             _positive_int(self.train_window_tokens, "data.train_window_tokens")
-            if self.train_window_tokens % 3 or self.train_window_tokens > self.max_tokens * 3:
+            _positive_int(self.train_windows_per_night, "data.train_windows_per_night")
+            if self.train_window_tokens % per_epoch or self.train_window_tokens > self.max_tokens * per_epoch:
                 raise ValueError("data.train_window_tokens must cover whole 30-second epochs and fit data.max_tokens.")
             if isinstance(self.views, CLSViewsConfig) and self.views.cls_window_tokens > self.train_window_tokens:
                 raise ValueError("data.views.cls_window_tokens must fit data.train_window_tokens.")
@@ -575,6 +613,23 @@ class DenseContrastiveLossConfig(LossWeightConfig):
 class DenseCLSLossConfig:
     contrastive: DenseContrastiveLossConfig
     future: PredictionLossConfig
+
+
+@dataclass
+class RFPLossConfig(LossWeightConfig):
+    ridge: float
+
+    def __post_init__(self):
+        for key, value in vars(self).items():
+            path = f"loss.rfp.{key}"
+            _positive_number(value, path)
+            if not math.isfinite(value):
+                raise ValueError(f"{path} must be finite.")
+
+
+@dataclass
+class DenseRFPLossConfig(DenseCLSLossConfig):
+    rfp: RFPLossConfig
 
 
 @dataclass
@@ -725,7 +780,7 @@ def _parse_probe(raw, model, data):
         if "chunk_tokens" in raw["teacher"]:
             _positive_int(probe.teacher.chunk_tokens, "probe.teacher.chunk_tokens")
     if "predictor" in raw:
-        if model.cross_modal or model.backbone.token_seconds == 10:
+        if model.cross_modal or model.backbone.token_seconds < 30:
             probe.predictor = _construct(
                 ClinicalProbeConfig, raw["predictor"], "probe.predictor", token_seconds=model.backbone.token_seconds
             )
@@ -826,16 +881,23 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     dense_cls = model.projection.name == "dense_cls"
     if (model.cross_modal or cls or dense_cls) and "adapt" in root:
         raise ValueError("adapt does not support model.cross_modal or CLS projection.")
-    ten_seconds = model.backbone.token_seconds == 10
-    required_data = ("max_tokens", "views", "train_window_tokens") if ten_seconds else ("max_tokens", "views")
+    seconds = model.backbone.token_seconds
+    required_data = ("max_tokens", "views")
+    if seconds < 30:
+        required_data += ("train_window_tokens",)
+    if seconds == 2:
+        required_data += ("train_windows_per_night",)
     data = _keys(root["data"], "data", required_data)
     if dense_cls:
         views = _construct(DenseCLSViewsConfig, data["views"], "data.views")
-        raw_loss = _keys(root["loss"], "loss", ("contrastive", "future"))
-        loss = DenseCLSLossConfig(
-            contrastive=_construct(DenseContrastiveLossConfig, raw_loss["contrastive"], "loss.contrastive"),
-            future=_construct(PredictionLossConfig, raw_loss["future"], "loss.future", _path="loss.future"),
-        )
+        required_loss = ("contrastive", "future", "rfp") if seconds == 2 else ("contrastive", "future")
+        raw_loss = _keys(root["loss"], "loss", required_loss)
+        contrastive = _construct(DenseContrastiveLossConfig, raw_loss["contrastive"], "loss.contrastive")
+        future = _construct(PredictionLossConfig, raw_loss["future"], "loss.future", _path="loss.future")
+        if seconds == 2:
+            loss = DenseRFPLossConfig(contrastive, future, _construct(RFPLossConfig, raw_loss["rfp"], "loss.rfp"))
+        else:
+            loss = DenseCLSLossConfig(contrastive, future)
     elif cls:
         views = _construct(CLSViewsConfig, data["views"], "data.views")
         raw_loss = _keys(
@@ -861,7 +923,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
                 else None
             ),
         )
-    elif ten_seconds:
+    elif seconds == 10:
         views = _construct(TenSecondViewsConfig, data["views"], "data.views")
         raw_loss = _keys(root["loss"], "loss", ("masked", "future", "contrastive", "waveform"))
         loss = TenSecondLossConfig(
@@ -938,7 +1000,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
         plot.enabled = options.get("enabled", plot.enabled)
         if type(plot.enabled) is not bool:
             raise ValueError(f"{path}.enabled must be a boolean.")
-    data_config = PretrainDataConfig(data["max_tokens"], views, data.get("train_window_tokens"))
+    data_config = PretrainDataConfig(**{**data, "views": views}, token_seconds=seconds)
     _check_position_capacity(model.backbone, data_config.max_tokens, cls_token=dense_cls)
     if visualizations.hierarchy.enabled and hierarchy is None:
         raise ValueError("eval_visualizations.hierarchy.enabled requires model.backbone.hierarchy.")

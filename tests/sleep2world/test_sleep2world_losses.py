@@ -7,12 +7,86 @@ from sleep2world.losses import (
     dense_info_nce,
     latent_prediction_loss,
     masked_and_future_losses,
+    random_feature_loss,
     sample_contrastive_pairs,
     teacher_sigma,
     temporal_variance,
     token_info_nce,
     waveform_loss,
 )
+
+
+def test_random_feature_loss_matches_two_way_night_held_out_ridge_and_gradients(monkeypatch):
+    # Two eligible nights make the support/query split unambiguous in either order.
+    monkeypatch.setattr("sleep2world.losses._random_waveform_features", lambda signal, generator: signal)
+    rng = torch.Generator().manual_seed(11)
+    valid = torch.tensor([[True] * 6, [False] * 6, [True, False, True, True, False, False]])
+    states = torch.randn(3, 6, 4, generator=rng, requires_grad=True)
+    signals = torch.randn(3, 6, 8, generator=rng)
+    lengths = torch.tensor([6, 4, 5])
+    packed = signals[torch.arange(6) < lengths[:, None]]
+    loss = random_feature_loss(states, packed, lengths, valid, generator=rng, ridge=0.25)
+
+    # The two support sizes exercise the primal and dual systems. Always use primal here.
+    errors = []
+    for src, dst in ((0, 2), (2, 0)):
+        pairs = []
+        for values in (states.double(), signals.double()):
+            train, test = values[src, valid[src]], values[dst, valid[dst]]
+            mean, std = train.mean(0), train.std(0, unbiased=False)
+            pairs.append(((train - mean) / std, (test - mean) / std))
+        (x, query), (y, target) = pairs
+        weights = torch.linalg.solve(x.T @ x / len(x) + 0.25 * torch.eye(4), x.T @ y / len(x))
+        errors.append((query @ weights - target).square().mean())
+    reference = sum(errors) / 2
+    torch.testing.assert_close(loss, reference.float())
+    grad = torch.autograd.grad(loss, states)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(reference, states)[0])
+    assert not grad[~valid].any() and grad[valid].abs().sum(1).gt(0).all()
+
+
+def test_random_waveform_supervision_is_local_frozen_reproducible_and_bounded_under_autocast():
+    rng = torch.Generator().manual_seed(7)
+    for width in (8, 256):
+        states = torch.randn(4, 21, 6, generator=rng, dtype=torch.bfloat16, requires_grad=True)
+        signals = torch.randn(4, 21, width, generator=rng, requires_grad=True)
+        valid = torch.arange(21) < torch.tensor([21, 18, 10, 0])[:, None]
+        seed = torch.Generator().manual_seed(9)
+        before = torch.get_rng_state()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            loss = random_feature_loss(
+                states, signals.flatten(0, 1), torch.full((4,), 21), valid, generator=seed, ridge=1.0
+            )
+        assert loss.dtype == torch.float32 and torch.isfinite(loss)
+        assert torch.equal(before, torch.get_rng_state())
+        loss.backward()
+        assert signals.grad is None and states.grad.isfinite().all()
+        assert states.grad.any(-1).sum(1).tolist() == [16, 16, 10, 0]
+
+        with torch.no_grad():
+            states[~valid] = float("nan")
+            signals[~valid] = float("nan")
+            replay = random_feature_loss(
+                states, signals.flatten(0, 1), torch.full((4,), 21), valid, generator=seed.manual_seed(9), ridge=1.0
+            )
+            assert torch.equal(replay, loss)
+            assert (
+                random_feature_loss(
+                    states, signals.flatten(0, 1), torch.full((4,), 21), valid, generator=seed, ridge=1.0
+                )
+                != loss
+            )
+
+
+def test_random_feature_loss_skips_batches_without_disjoint_nights():
+    states = torch.ones(2, 4, 3, requires_grad=True)
+    valid = torch.tensor([[True] * 4, [False] * 4])
+    loss = random_feature_loss(
+        states, torch.ones(8, 8), torch.tensor([4, 4]), valid, generator=torch.Generator(), ridge=1.0
+    )
+    assert loss == 0
+    loss.backward()
+    assert not states.grad.any()
 
 
 def test_temporal_variance_hinge_uses_population_sd_with_equal_night_weight_and_no_padding_gradient():

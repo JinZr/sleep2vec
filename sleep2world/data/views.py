@@ -78,6 +78,7 @@ class ViewGenerator:
         channel_names,
         *,
         new_channels=None,
+        numeric_channels=(),
     ):
         self.cfg = views_cfg
         self.channel_groups = None
@@ -90,6 +91,8 @@ class ViewGenerator:
         )
         if isinstance(views_cfg, HierarchicalViewsConfig):
             self.fixed_mask = torch.tensor([name in views_cfg.fixed_channels for name in channel_names])
+        if isinstance(views_cfg, DenseCLSViewsConfig):
+            self.numeric_mask = torch.tensor([name in numeric_channels for name in channel_names])
 
     def _hierarchical_history(self, n, generator):
         cfg = self.cfg
@@ -122,7 +125,7 @@ class ViewGenerator:
         hierarchical = isinstance(cfg, HierarchicalViewsConfig)
         dense = isinstance(cfg, DenseCLSViewsConfig)
         waveform = isinstance(cfg, TenSecondViewsConfig)
-        ten_seconds = waveform or dense
+        short_tokens = waveform or dense
         cls = isinstance(cfg, CLSViewsConfig)
         waveform_masks = []
         cls_pairs = []
@@ -195,20 +198,20 @@ class ViewGenerator:
                     # Draw last so switching on alignment leaves all prediction views unchanged.
                     alignment_masks.append(_alignment_pair(present, len(available), generator))
                 continue
-            if ten_seconds:
+            if short_tokens:
                 # Reserve the complete future first. A very short night may not have a valid future.
                 horizons = [k for k in cfg.future_tokens if k < n]
             for view in view_types:
                 start, end = 0, n
                 horizon = 0
                 if view > 0:
-                    if ten_seconds and horizons:
+                    if short_tokens and horizons:
                         horizon = horizons[_randint(0, len(horizons) - 1, generator)]
                     width = min(_randint(*cfg.crop_tokens, generator), n - horizon)
                     if torch.rand((), generator=generator).item() >= cfg.crop_start_at_zero_ratio:
                         start = _randint(0, n - horizon - width, generator)
                     end = start + width
-                    if not ten_seconds:
+                    if not short_tokens:
                         horizon = cfg.future_tokens[_randint(0, len(cfg.future_tokens) - 1, generator)]
 
                 if self.channel_groups is not None:
@@ -221,7 +224,7 @@ class ViewGenerator:
                 if dense:
                     dense_sides.append((first_side + view - 1) % 2)
                     hidden = torch.zeros(end - start, dtype=torch.bool)
-                elif ten_seconds and view == 0:
+                elif short_tokens and view == 0:
                     hidden = _short_hidden_mask(n, cfg, generator)
                 else:
                     ratio_bounds = cfg.crop_hidden_ratio if view > 0 else cfg.whole_night_hidden_ratio
@@ -270,6 +273,7 @@ class ViewGenerator:
             side = torch.tensor(dense_sides)
             views["dense_channels"] = pair.expand(len(length), 2)
             views["dense_mask"] = pad_sequence(dense_masks, batch_first=True).transpose(1, 2).contiguous()
+            views["dense_mask"][:, self.numeric_mask[pair]] = False
             views["stream"] = 2 * views["night"] + side
             views["channel_mask"] = pair[side, None] == torch.arange(available_channel_mask.size(1))
         elif paired:

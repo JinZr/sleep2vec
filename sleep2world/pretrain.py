@@ -47,6 +47,7 @@ class PretrainWandbLogger(WandbLogger):
         "waveform": "Waveform",
         "masked": "Infill",
         "future": "Future",
+        "rfp": "RFP",
         "temporal": "Temporal",
         "student": "Temporal",
     }
@@ -140,6 +141,9 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         channel_aliases=args.channel_aliases,
         max_tokens=config.data.max_tokens,
         train_window_tokens=config.data.train_window_tokens,
+        train_windows_per_night=config.data.train_windows_per_night,
+        token_seconds=config.model.backbone.token_seconds,
+        numeric_channels=tuple(ch.name for ch in config.model.channels if ch.normalization is not None),
         views_cfg=config.data.views,
         index=args.pretrain_data_index,
         preset_path=args.pretrain_preset_path,

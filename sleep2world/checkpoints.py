@@ -97,6 +97,9 @@ def validate_checkpoint_channels(checkpoint, model_config) -> None:
 
 def checkpoint_model_config(model_config):
     stored = asdict(model_config)
+    for channel in stored["channels"]:
+        if channel["normalization"] is None:
+            del channel["normalization"]
     if not stored["backbone"]["channel_film"]:
         del stored["backbone"]["channel_film"]
     if stored["backbone"]["token_seconds"] == 30:
@@ -121,9 +124,14 @@ def _checkpoint_backbone(checkpoint):
     }
 
 
+def _checkpoint_channels(checkpoint):
+    return [{"normalization": None, **channel} for channel in checkpoint["model_config"]["channels"]]
+
+
 def validate_pretrain_resume_checkpoint(checkpoint, model_config) -> None:
     validate_checkpoint_channels(checkpoint, model_config)
     stored = {"cross_modal": False, **checkpoint["model_config"]}
+    stored["channels"] = _checkpoint_channels(checkpoint)
     if isinstance(stored.get("backbone"), dict):
         stored["backbone"] = _checkpoint_backbone(checkpoint)
     differing = [field for field, value in asdict(model_config).items() if stored.get(field) != value]
@@ -134,7 +142,7 @@ def validate_pretrain_resume_checkpoint(checkpoint, model_config) -> None:
 def validate_downstream_checkpoint(checkpoint, model_config, *, offline_head=False) -> None:
     validate_checkpoint_channels(checkpoint, model_config)
     stored = checkpoint["model_config"]
-    if stored["channels"] != [asdict(channel) for channel in model_config.channels]:
+    if _checkpoint_channels(checkpoint) != [asdict(channel) for channel in model_config.channels]:
         raise ValueError("Checkpoint and downstream config differ in model.channels.")
     if _checkpoint_backbone(checkpoint) != asdict(model_config.backbone):
         raise ValueError("Checkpoint and downstream config differ in model.backbone.")
@@ -170,6 +178,7 @@ def load_pretrained_encoder_state_dict(ckpt_path: Path | str, model_config) -> d
         raise ValueError(
             "A cross-modal checkpoint supports encoder-only initialization, not an unconditioned predictor."
         )
+    stored["channels"] = _checkpoint_channels(ckpt)
     expected = asdict(model_config)
     training_attention = stored["backbone"]["chunk_attention"]
     for config in (stored, expected):
@@ -222,7 +231,7 @@ def load_adapt_init_weights(module, ckpt_path, model_config, new_channels) -> Pr
     for field in ("backbone", "projection", "predictor"):
         if stored.get(field) != asdict(getattr(model_config, field)):
             raise ValueError(f"Adaptation checkpoint model_config differs in {field}.")
-    for channel in stored["channels"]:
+    for channel in _checkpoint_channels(ckpt):
         name = channel["name"]
         if name not in current:
             raise ValueError(f"Checkpoint channel {name!r} is missing from the adaptation model.")

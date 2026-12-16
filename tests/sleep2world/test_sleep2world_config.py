@@ -22,6 +22,7 @@ CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / 
 TEN_SECOND_PATH = CONFIG_PATH.with_name("sleep2world_cross_modal_10s_pretrain.yaml")
 CLS_PATH = CONFIG_PATH.with_name("sleep2world_cls_10s_pretrain.yaml")
 DENSE_CLS_PATH = CONFIG_PATH.with_name("sleep2world_dense_cls_10s_pretrain.yaml")
+TWO_SECOND_PATH = CONFIG_PATH.with_name("sleep2world_dense_cls_2s_pretrain.yaml")
 CODEBOOK_PATH = CONFIG_PATH.with_name("sleep2world_large_codebook.yaml")
 PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_continuous.yaml")
 AR_PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_ar_k256.yaml")
@@ -1035,10 +1036,80 @@ def test_dense_cls_recipe_preserves_probes_and_only_two_objectives():
     }
 
 
-def test_dense_cls_reserves_one_extra_position(tmp_path):
-    raw = yaml.safe_load(DENSE_CLS_PATH.read_text())
+def test_two_second_dense_recipe_and_downstream_share_channel_units(tmp_path):
+    check_config_file(TWO_SECOND_PATH)
+    cfg = load_pretrain_config(TWO_SECOND_PATH)
+    seconds = cfg.model.backbone.token_seconds
+    assert seconds == cfg.probe.predictor.token_seconds == 2
+    assert cfg.model.backbone.channel_film and cfg.model.projection.name == "dense_cls"
+    assert cfg.data.train_windows_per_night == 4
+    assert cfg.data.train_window_tokens * seconds == 20 * 60
+    assert cfg.probe.predictor.window_tokens * seconds == 300
+    assert cfg.probe.predictor.context_tokens * seconds == 900
+    assert cfg.loss.rfp.weight > 0 and cfg.loss.rfp.ridge > 0
+    assert {c.name: vars(c.normalization) for c in cfg.model.channels if c.normalization} == {
+        "spo2": {"unit": "percent", "center": 95, "scale": 5},
+        "heartbeat": {"unit": "rr_seconds", "center": 70, "scale": 30},
+    }
+
+    pretrain = yaml.safe_load(TWO_SECOND_PATH.read_text())["model"]
+    del pretrain["backbone"]["chunk_attention"]
+    raw = yaml.safe_load(FINETUNE_PATH.read_text())
+    raw["model"].update(backbone=pretrain["backbone"], channels=pretrain["channels"])
+    raw["data"]["input_channels"] = ["heartbeat", "spo2"]
+    path = tmp_path / "offline.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    downstream = load_finetune_config(path)
+    assert downstream.model.channels == cfg.model.channels
+    assert downstream.model.backbone.token_seconds == seconds and downstream.model.backbone.channel_film
+
+
+@pytest.mark.parametrize("block,key", [("data", "train_windows_per_night"), ("loss", "rfp")])
+def test_two_second_recipe_requires_sampling_and_rfp(tmp_path, block, key):
+    raw = yaml.safe_load(TWO_SECOND_PATH.read_text())
+    del raw[block][key]
+    path = tmp_path / "dense.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"Missing required key {block}.{key}"):
+        load_pretrain_config(path)
+
+
+@pytest.mark.parametrize(
+    "setting,value",
+    [
+        ("model.backbone.channel_film", False),
+        ("model.projection.name", "cls"),
+        ("data.train_window_tokens", 603),
+        ("data.train_windows_per_night", 0),
+        ("loss.rfp.ridge", 0),
+        ("loss.rfp.weight", float("inf")),
+        ("channel.input_dim", 121),
+        ("channel.tokenizer.name", "multiscale_cnn_pool"),
+        ("channel.normalization", None),
+        ("channel.normalization.unit", "percent"),
+        ("channel.normalization.unit", "bpm"),
+        ("channel.normalization.center", float("nan")),
+        ("channel.normalization.scale", 0),
+    ],
+)
+def test_two_second_recipe_rejects_invalid_config(tmp_path, setting, value):
+    raw = yaml.safe_load(TWO_SECOND_PATH.read_text())
+    block = raw
+    *parents, name = setting.split(".")
+    for key in parents:
+        block = raw["model"]["channels"][0] if key == "channel" else block[key]
+    block[name] = value
+    path = tmp_path / "dense.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=setting.removeprefix("channel.")):
+        load_pretrain_config(path)
+
+
+@pytest.mark.parametrize("recipe,per_epoch", [(DENSE_CLS_PATH, 3), (TWO_SECOND_PATH, 15)])
+def test_dense_cls_reserves_one_extra_position(tmp_path, recipe, per_epoch):
+    raw = yaml.safe_load(recipe.read_text())
     positions = raw["model"]["backbone"]["config_overrides"]
-    positions["max_position_embeddings"] = raw["data"]["max_tokens"] * 3
+    positions["max_position_embeddings"] = raw["data"]["max_tokens"] * per_epoch
     path = tmp_path / "dense_cls.yaml"
     path.write_text(yaml.safe_dump(raw))
     with pytest.raises(ValueError, match="max_position_embeddings"):

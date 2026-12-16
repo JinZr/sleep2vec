@@ -26,6 +26,7 @@ from sleep2world.losses import (
     hierarchical_prediction_losses,
     latent_prediction_loss,
     masked_and_future_losses,
+    random_feature_loss,
     sample_contrastive_pairs,
     teacher_sigma,
     temporal_variance,
@@ -52,14 +53,14 @@ class Sleep2worldPretraining(pl.LightningModule):
         self.loss_config = config_bundle.loss
         self.hierarchy = self.model_config.backbone.hierarchy
         self.token_seconds = self.model_config.backbone.token_seconds
-        self.ten_seconds = self.token_seconds == 10
+        self.short_tokens = self.token_seconds < 30
         self.dense_cls = self.model_config.projection.name == "dense_cls"
         self.cls_window = (
             config_bundle.data.views.cls_window_tokens if self.model_config.projection.name == "cls" else None
         )
         self.plots = config_bundle.eval_visualizations
         self.mixed_alignment = self.hierarchy is not None and config_bundle.data.views.mixed_alignment_pairs
-        if self.ten_seconds:
+        if self.short_tokens:
             self.prediction_cfg = self.loss_config.future
         else:
             self.prediction_cfg = self.loss_config.state if self.hierarchy else self.loss_config.prediction
@@ -80,7 +81,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         if cfg is not None:
             plots = config_bundle.eval_visualizations
             if cfg.predictor is not None:
-                if self.ten_seconds or self.model_config.cross_modal:
+                if self.short_tokens or self.model_config.cross_modal:
                     self.forecast_probe = ClinicalForecastProbe(
                         cfg,
                         self.val_seed,
@@ -90,7 +91,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                     )
                 else:
                     self.forecast_probe = ForecastProbe(cfg, self.val_seed, plot=plots.probe_forecast.enabled)
-            channels = self.probe_channels if self.model_config.cross_modal or self.ten_seconds else [""]
+            channels = self.probe_channels if self.model_config.cross_modal or self.short_tokens else [""]
             self.channel_probes = {channel: {} for channel in channels}
             if cfg.teacher is not None:
                 self.teacher_stage, self.teacher_events = split_probe_tasks(cfg.teacher.tasks)
@@ -162,7 +163,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             and self.global_step > self._last_diagnostic_step
             and (
                 self.global_step % 250 == 0
-                or (self.ten_seconds and self.global_step == 1)
+                or (self.short_tokens and self.global_step == 1)
                 or ((self.cls_window or self.dense_cls) and self.global_step <= 60 and self.global_step % 10 == 0)
             )
         ):
@@ -287,8 +288,8 @@ class Sleep2worldPretraining(pl.LightningModule):
                 readout = features
                 if task == self.teacher_stage:
                     labels = remap_stage_labels(batch["probe_labels"], task)
-                    if self.ten_seconds:
-                        readout = features.unflatten(1, (-1, 3)).mean(2)
+                    if self.short_tokens:
+                        readout = features.unflatten(1, (-1, 30 // self.token_seconds)).mean(2)
                 else:
                     labels = batch["probe_events"][task]
                 if prefix == "train":
@@ -307,6 +308,32 @@ class Sleep2worldPretraining(pl.LightningModule):
                 self.forecast_probe.update(
                     teacher, inputs[0], full_target, batch, count, sigma, train_epoch=train_epoch
                 )
+
+    def _rfp_loss(self, batch, student, count, prefix, batch_idx):
+        generator = None
+        if prefix != "train":
+            generator = torch.Generator(device=student.device).manual_seed((self.val_seed + batch_idx) % (2**64))
+        views = batch["views"]
+        lengths = batch["length"][:count]
+        real = torch.arange(student.size(1), device=student.device) < lengths[:, None]
+        losses = []
+        # The two streams use the same channel pair across the local batch.
+        for side, index in enumerate(views["dense_channels"][0].tolist()):
+            channel = self.model_config.channels[index]
+            if channel.normalization is not None:
+                continue
+            valid = real & ~views["dense_mask"][:count, side, : student.size(1)]
+            losses.append(
+                random_feature_loss(
+                    student[side::2],
+                    batch["tokens"][channel.name],
+                    lengths,
+                    valid,
+                    generator=generator,
+                    ridge=self.loss_config.rfp.ridge,
+                )
+            )
+        return torch.stack(losses).mean() if losses else student.new_zeros((), dtype=torch.float32)
 
     def _cls_objectives(self, pooled, *, training):
         if len(pooled) < 2:
@@ -367,7 +394,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         generator = None
         if prefix != "train":
             generator = torch.Generator().manual_seed((self.val_seed + batch_idx) % (2**64))
-        if (self.hierarchy or self.ten_seconds) and prefix == "val":
+        if (self.hierarchy or self.short_tokens) and prefix == "val":
             # Remove sampler padding from the negative pool as well as the anchors.
             lengths = lengths.masked_fill(night >= count, 0)
         sample = sample_contrastive_pairs(
@@ -383,7 +410,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             channel_ids=views.get("stream"),
             disjoint_channel_mask=views["channel_mask"] if self.cls_window else None,
         )
-        if (self.hierarchy or self.ten_seconds) and prefix == "val":
+        if (self.hierarchy or self.short_tokens) and prefix == "val":
             eligible = sample.negative_valid.any(1)
             sample = ContrastiveSample(**{key: value[eligible] for key, value in vars(sample).items()})
         if pair_results is None and not (self.mixed_alignment and prefix == "val"):
@@ -428,11 +455,15 @@ class Sleep2worldPretraining(pl.LightningModule):
                 inputs = teacher.night_inputs(teacher_batch, single_channels=channels)
             else:
                 inputs = teacher.night_inputs(teacher_batch) if share_inputs else None
-            full_target = teacher.encode_night(teacher_batch) if inputs is None else teacher.encode_inputs(*inputs)
+            if two_streams and self.model_config.backbone.channel_film:
+                mask = F.one_hot(channels.flatten(), len(self.model_config.channels)).bool()
+                full_target = teacher.encode_inputs(*inputs, channel_mask=mask)
+            else:
+                full_target = teacher.encode_night(teacher_batch) if inputs is None else teacher.encode_inputs(*inputs)
             count = len(batch["length"])
             timelines = None
             if prefix == "val" and (
-                self.hierarchy or self.ten_seconds or self.channel_probes or pair_results is not None
+                self.hierarchy or self.short_tokens or self.channel_probes or pair_results is not None
             ):
                 sampler = self._val_sampler
                 if sampler is not None:
@@ -459,7 +490,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             sigma = None if self.cls_window or self.dense_cls else sigma[stream, None]
             target = full_target[stream[:, None], views["target_pos"]]
             target_mask = torch.arange(target.shape[1], device=target.device) < views["target_len"][:, None]
-            if self.ten_seconds and prefix == "val":
+            if self.short_tokens and prefix == "val":
                 # The distributed sampler may repeat the first nights to fill the last batch.
                 self._val_batch_size = count
                 target_mask &= night[:, None] < count
@@ -507,6 +538,9 @@ class Sleep2worldPretraining(pl.LightningModule):
                 *projected.unbind(1), batch["length"][:count], contrastive_cfg.temperature
             )
             terms = {"contrastive": contrastive_loss}
+            if self.token_seconds == 2:
+                terms["rfp"] = self._rfp_loss(batch, student, count, prefix, batch_idx)
+            student = student.detach()
             components["contrastive_acc"] = correct.sum() / max(1, correct.numel())
             components["contrastive_pairs"] = correct.new_tensor(correct.numel(), dtype=torch.long)
             if pair_results is not None:
@@ -549,7 +583,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             if self.cls_window:
                 terms["contrastive"] = contrastive_loss
                 components["contrastive_pairs"] = hidden.new_tensor(pairs, dtype=torch.long)
-        if self.ten_seconds:
+        if self.short_tokens:
             args = (target, sigma, target_mask, views["target_horizon"], self.horizons, beta)
             masked, future, by_horizon = masked_and_future_losses(
                 prediction, *args, smooth_masked=bool(self.cls_window)
@@ -576,7 +610,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 prediction, target, sigma, target_mask, beta, views["target_horizon"], self.horizons
             )
             terms = dict(local=local, observation=observation, alignment=contrastive_loss, state=state, future=future)
-        if self.hierarchy or self.ten_seconds:
+        if self.hierarchy or self.short_tokens:
             if not self.dense_cls and self.loss_config.waveform is not None:
                 channel_losses = []
                 if paired:
@@ -593,7 +627,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                             signal,
                             mask,
                             self.loss_config.waveform.difference_weight,
-                            smooth_difference=self.ten_seconds,
+                            smooth_difference=self.short_tokens,
                         )
                     )
                     if prefix == "val":
@@ -603,6 +637,9 @@ class Sleep2worldPretraining(pl.LightningModule):
             weighted = {name: getattr(self.loss_config, name).weight * value for name, value in terms.items()}
             total_loss = sum(weighted.values())
             if prefix == "diagnostic":
+                # A pair of numeric streams has no waveform target or RFP gradient direction.
+                if "rfp" in weighted and not weighted["rfp"].requires_grad:
+                    del weighted["rfp"]
                 backbone = self.model.encoder.parameters() if self.cls_window or self.dense_cls else ()
                 return total_loss.detach(), gradient_metrics(
                     weighted, self.model.tokenizer_mapping.parameters(), backbone=backbone
@@ -633,7 +670,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             persistence = full_target[stream, views["crop_end"] - 1][:, None].expand_as(target)
             for k in self.horizons:
                 mask = target_mask & (views["target_horizon"] == k)
-                if self.ten_seconds:
+                if self.short_tokens:
                     pred = by_horizon.get(k, future.new_zeros(()))
                     if paired and k in by_horizon:
                         pred = (pred + cross_by_horizon[k]) / 2
@@ -654,7 +691,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         return total_loss, {f"{prefix}_{key}": value for key, value in metrics.items()}
 
     def training_step(self, batch, batch_idx):
-        if (self.hierarchy or self.ten_seconds) and self.global_rank == 0 and self._gradient_batch is None:
+        if (self.hierarchy or self.short_tokens) and self.global_rank == 0 and self._gradient_batch is None:
             self._save_gradient_batch(batch)
         loss, metrics = self.shared_step(batch, batch_idx, "train")
         self.log_dict(metrics, on_step=True, on_epoch=False, batch_size=len(batch["length"]))
@@ -678,20 +715,22 @@ class Sleep2worldPretraining(pl.LightningModule):
             )
         if self.cls_window or self.dense_cls:
             self._val_cls = []
-            self._temporal = TemporalDiagnostics(self.device)
+            self._temporal = TemporalDiagnostics(self.device, self.token_seconds)
             self._prediction_examples = {}
             self._component_names = () if self.dense_cls else ("val_masked_loss",)
+            if self.token_seconds == 2:
+                self._component_names = ("val_rfp_loss",)
             if self.loss_config.contrastive is not None:
                 self._token_totals = torch.zeros(3, device=self.device, dtype=torch.float64)
-        elif self.ten_seconds:
+        elif self.short_tokens:
             self._component_names = ("val_masked_loss", "val_contrastive_loss")
-        if self.hierarchy or self.ten_seconds:
+        if self.hierarchy or self.short_tokens:
             if not self.dense_cls and self.loss_config.waveform is not None:
                 self._waveforms = WaveformDiagnostics(
                     self.model.tokenizer_mapping,
                     self.device,
                     plot=self.plot_waveforms,
-                    smooth_difference=self.ten_seconds,
+                    smooth_difference=self.short_tokens,
                 )
             self._component_totals = torch.zeros(
                 len(self._component_names) + 1, device=self.device, dtype=torch.float64
@@ -700,7 +739,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             self.forecast_probe.fit()
         self._timelines = {}
         self._val_horizon_totals = torch.zeros(len(self.horizons), 4, device=self.device, dtype=torch.float64)
-        if self.hierarchy or self.ten_seconds or self.channel_probes or self.contrastive_heatmap:
+        if self.hierarchy or self.short_tokens or self.channel_probes or self.contrastive_heatmap:
             loader = self.trainer.val_dataloaders if self._trainer is not None else None
             sampler = getattr(loader, "sampler", None)
             self._val_sampler = sampler if isinstance(sampler, DistributedSampler) else None
@@ -714,12 +753,12 @@ class Sleep2worldPretraining(pl.LightningModule):
         pair_results = {} if self.contrastive_heatmap else None
         loss, metrics = self.shared_step(batch, batch_idx, "val", pair_results=pair_results)
         with torch.no_grad():
-            size = self._val_batch_size if self.ten_seconds else len(batch["length"])
+            size = self._val_batch_size if self.short_tokens else len(batch["length"])
             horizons = batch["views"]["target_horizon"]
             if size < len(batch["length"]):
                 horizons = horizons[batch["views"]["night"] < size]
-            if self.hierarchy or self.ten_seconds:
-                if self.ten_seconds:
+            if self.hierarchy or self.short_tokens:
+                if self.short_tokens:
                     metrics.pop("val_future_loss")
                 if self.cls_window:
                     # Both distribution-dependent losses are recomputed over all validation pairs.
@@ -790,7 +829,7 @@ class Sleep2worldPretraining(pl.LightningModule):
         for channel, probe in self._probes():
             for name, value in probe.metrics().items():
                 metrics[f"{channel}/{name}" if channel else name] = value
-        if self.hierarchy or self.ten_seconds:
+        if self.hierarchy or self.short_tokens:
             if is_torch_distributed_ready():
                 torch.distributed.all_reduce(self._component_totals)
             values = self._component_totals[:-1] / self._component_totals[-1].clamp_min(1)
@@ -812,7 +851,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                 metrics.update({f"val_{key}_loss": value for key, value in terms.items()})
                 metrics["val_cls_pairs"] = len(pooled)
                 self._cls_example = (projected, channels, projections)
-            if self.ten_seconds:
+            if self.short_tokens:
                 metrics["val_future_loss"] = pred[count > 0].mean() if count.any() else pred_sum.sum()
             else:
                 metrics.update(self._slots.metrics())

@@ -307,6 +307,8 @@ def test_temporal_curves_show_scales_and_ranks_and_keep_lags_in_wandb_history():
     run = Mock()
     logger = pretrain.PretrainWandbLogger(experiment=run, cls_objectives=True)
     metrics = {
+        "train_rfp_loss": 0.7,
+        "val_rfp_loss": 0.8,
         "train_student_sigma_mean": 0.2,
         "train_teacher_sigma_mean": 0.3,
         "val_student_sigma_mean": 0.4,
@@ -317,7 +319,7 @@ def test_temporal_curves_show_scales_and_ranks_and_keep_lags_in_wandb_history():
     }
     logger.log_metrics(metrics, step=5)
     expected = {
-        ("Teacher/" if key.endswith("teacher_sigma_mean") else "Temporal/") + key: value
+        ("RFP/" if "rfp" in key else "Teacher/" if key.endswith("teacher_sigma_mean") else "Temporal/") + key: value
         for key, value in metrics.items()
     }
     run.log.assert_called_once_with({**expected, "trainer/global_step": 5})

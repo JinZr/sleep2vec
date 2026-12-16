@@ -6,12 +6,13 @@ from torch.nn.utils.rnn import pad_sequence
 from sleep2world.config import DenseCLSViewsConfig, TenSecondViewsConfig
 
 
-def split_ten_second_tokens(batch):
+def split_short_tokens(batch, token_seconds):
     # The packed rows are whole 30-second epochs, even for channels missing from some nights.
+    stride = 30 // token_seconds
     return {
         **batch,
-        "length": batch["length"] * 3,
-        "tokens": {name: signal.reshape(len(signal) * 3, -1) for name, signal in batch["tokens"].items()},
+        "length": batch["length"] * stride,
+        "tokens": {name: signal.reshape(len(signal) * stride, -1) for name, signal in batch["tokens"].items()},
     }
 
 
@@ -33,13 +34,21 @@ def _training_window(sample, length):
 
 
 def collate_nights(
-    samples, channel_names, view_generator=None, *, deterministic: bool = False, train_window_tokens=None
+    samples,
+    channel_names,
+    view_generator=None,
+    *,
+    deterministic: bool = False,
+    train_window_tokens=None,
+    token_seconds=None,
 ) -> dict:
-    ten_seconds = view_generator is not None and isinstance(
-        view_generator.cfg, (TenSecondViewsConfig, DenseCLSViewsConfig)
-    )
-    if ten_seconds and not deterministic and train_window_tokens is not None:
-        samples = [_training_window(s, train_window_tokens // 3) for s in samples]
+    if token_seconds is None:
+        short = view_generator is not None and isinstance(
+            view_generator.cfg, (TenSecondViewsConfig, DenseCLSViewsConfig)
+        )
+        token_seconds = 10 if short else 30
+    if token_seconds < 30 and not deterministic and train_window_tokens is not None:
+        samples = [_training_window(s, train_window_tokens * token_seconds // 30) for s in samples]
     ids = [sample["id"] for sample in samples]
     length = torch.tensor([sample["length"] for sample in samples], dtype=torch.long)
     tokens = {}
@@ -65,11 +74,11 @@ def collate_nights(
             name: pad_sequence([s["probe_events"][name] for s in samples], batch_first=True, padding_value=-1)
             for name in samples[0]["probe_events"]
         }
-    if ten_seconds:
-        batch = split_ten_second_tokens(batch)
+    if token_seconds < 30:
+        batch = split_short_tokens(batch, token_seconds)
         if "probe_events" in batch:
             batch["probe_events"] = {
-                name: events.reshape(len(samples), -1, 10) for name, events in batch["probe_events"].items()
+                name: events.reshape(len(samples), -1, token_seconds) for name, events in batch["probe_events"].items()
             }
     if view_generator is None and "labels" in samples[0]:
         labels = [sample["labels"] for sample in samples]

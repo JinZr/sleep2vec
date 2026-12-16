@@ -13,10 +13,15 @@ from sleep2world.modules.hierarchy import FactorizedEncoder, MultiscaleTokenizer
 from sleep2world.modules.predictor import LatentPredictor
 
 
-def _checkpoint_rows(module, *args):
+def _checkpoint_rows(module, *args, **kwargs):
     # Bound activation memory for the two full timelines and the three independent forecast histories.
-    blocks = zip(*(arg.split(32) for arg in args), strict=True)
-    return torch.cat([checkpoint(module, *block, use_reentrant=False) for block in blocks])
+    outputs = []
+    for start in range(0, len(args[0]), 32):
+        part = slice(start, start + 32)
+        block = (arg[part] for arg in args)
+        options = {name: value[part] for name, value in kwargs.items()}
+        outputs.append(checkpoint(module, *block, use_reentrant=False, **options))
+    return torch.cat(outputs)
 
 
 def _view_groups(views):
@@ -48,9 +53,11 @@ class Sleep2worldEncoder(nn.Module):
             width = backbone_config.hidden_size // self.hierarchy.num_slots
             self.embedding_projection = nn.Linear(width, width)
             return
-        if backbone_config.token_seconds == 10:
-            # Channel dimensions describe the original 30 s records. Encode each third independently.
-            channels = [replace(channel, input_dim=channel.input_dim // 3) for channel in channels]
+        self.normalization = {ch.name: ch.normalization for ch in channels if ch.normalization is not None}
+        if backbone_config.token_seconds < 30:
+            # Channel dimensions describe the original 30 s records.
+            stride = 30 // backbone_config.token_seconds
+            channels = [replace(channel, input_dim=channel.input_dim // stride) for channel in channels]
         tokenizers, feature_dim = build_tokenizers_and_dim(channels, device="cpu")
         self.tokenizer_mapping = nn.ModuleDict(tokenizers)
         film_shape = None
@@ -73,6 +80,11 @@ class Sleep2worldEncoder(nn.Module):
                 continue
             # Each channel concatenates only the nights that have it, in batch order.
             raw = batch["tokens"][name][starts[nights, i] + times]
+            if name in self.normalization:
+                spec = self.normalization[name]
+                if spec.unit == "rr_seconds":
+                    raw = 60.0 / raw
+                raw = ((raw - spec.center) / spec.scale).clamp(-10, 10)
             if self.channel_film and self.training and torch.is_grad_enabled():
                 encoded = checkpoint(tokenizer, raw.unsqueeze(0), use_reentrant=False)
             else:
@@ -176,6 +188,22 @@ class Sleep2worldEncoder(nn.Module):
         return dense, local_error, observation_error, waveforms
 
     def encode_inputs(self, inputs, position_ids, attention_mask, chunk_tokens=None, *, channel_mask=None):
+        # A whole two-second validation night can exceed 23k tokens. Bound the quadratic
+        # attention mask without splitting any night or shrinking the contrastive pool.
+        if inputs.size(1) > 4608 and len(inputs) > 1:
+            chunks = None if chunk_tokens is None else torch.as_tensor(chunk_tokens).expand(len(inputs))
+            return torch.cat(
+                [
+                    self.encode_inputs(
+                        inputs[i : i + 1],
+                        position_ids[i : i + 1],
+                        attention_mask[i : i + 1],
+                        None if chunks is None else chunks[i],
+                        channel_mask=None if channel_mask is None else channel_mask[i : i + 1],
+                    )
+                    for i in range(len(inputs))
+                ]
+            )
         if chunk_tokens is not None:
             block = position_ids // torch.as_tensor(chunk_tokens, device=position_ids.device).reshape(-1, 1)
             attention_mask = attention_mask[:, None, :] & (block[:, None, :] <= block[:, :, None])
@@ -237,7 +265,7 @@ class Sleep2worldEncoder(nn.Module):
             if "pair_channels" in views:
                 view_inputs = inputs[views["stream"][rows, None], pos]
             elif self.channel_film:
-                # Bound the live gathered channel matrices on long ten-second views.
+                # Bound the live gathered channel matrices on long views.
                 parts = []
                 for r, p in zip(rows.split(16), pos.split(16), strict=True):
                     args = (channel_tokens, night[r], p, views["channel_mask"][r])
@@ -343,7 +371,14 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
         cls = self.proj_head.cls_token.to(inputs.dtype).expand(len(inputs), 1, -1)
         args = (torch.cat((cls, masked), 1), F.pad(positions + 1, (1, 0)), F.pad(valid, (1, 0), value=True))
         recompute = self.training and torch.is_grad_enabled()
-        states = _checkpoint_rows(self.encode_inputs, *args) if recompute else self.encode_inputs(*args)
+        options = {}
+        if self.channel_film:
+            options["channel_mask"] = F.one_hot(channels.flatten(), len(self.tokenizer_mapping)).bool()
+        states = (
+            _checkpoint_rows(self.encode_inputs, *args, **options)
+            if recompute
+            else self.encode_inputs(*args, **options)
+        )
         states = states[: 2 * count]
         real = args[2][: 2 * count : 2]
         sides = []
@@ -359,8 +394,14 @@ class Sleep2worldPretrainModel(Sleep2worldEncoder):
         history = (inputs[views["stream"][:, None], pos], pos, visible)
         if "chunk_tokens" in views:
             history += (views["chunk_tokens"],)
-        hidden = _checkpoint_rows(self.encode_inputs, *history) if recompute else self.encode_inputs(*history)
-        return hidden, states[:, 1:].detach(), torch.stack(sides, dim=1)
+        if self.channel_film:
+            options["channel_mask"] = views["channel_mask"]
+        hidden = (
+            _checkpoint_rows(self.encode_inputs, *history, **options)
+            if recompute
+            else self.encode_inputs(*history, **options)
+        )
+        return hidden, states[:, 1:], torch.stack(sides, dim=1)
 
     def encode_local_views(self, batch, window_tokens):
         views = batch["views"]

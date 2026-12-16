@@ -62,6 +62,16 @@ def test_temporal_diagnostics_keep_physical_lags_exclude_padding_and_center_each
     assert values.mask[1].all()
 
 
+def test_two_second_diagnostics_use_five_tokens_for_ten_seconds():
+    pooled = TemporalDiagnostics("cpu", token_seconds=2)
+    states = torch.tensor([[[1.0], [-1.0], [-1.0], [-1.0], [-1.0], [1.0]]])
+    pooled.update(states, torch.arange(6)[None], [6], states, [6], None)
+    values = pooled.metrics()
+    for role in ("student", "teacher"):
+        assert values[f"val_temporal_{role}_raw_cosine_10s"] == 1
+        assert f"val_temporal_{role}_raw_cosine_60s" not in values
+
+
 def test_slot_statistics_ignore_padding_and_between_night_offsets(monkeypatch):
     first = torch.tensor([[2, 0], [-2, 0], [0, 1], [0, -1]], dtype=torch.float32)
     hidden = torch.stack((torch.cat([first, -first, torch.ones_like(first)], -1), torch.full((4, 6), 90.0)))

@@ -376,7 +376,7 @@ class ClinicalForecastProbe:
         names = list(teacher.tokenizer_mapping)
         for rows, positions in zip(night.split(128), target.split(128), strict=True):
             mask = None
-            if self.fused:
+            if self.fused or self.same_channel:
                 mask = F.one_hot(torch.full_like(rows, names.index(source)), len(names)).bool()
             history = _forecast_history(
                 teacher, inputs, rows, positions, self.cfg, self.cfg.window_tokens, channel_mask=mask

@@ -11,7 +11,7 @@ TEMPORAL_LAGS_SECONDS = (10, 60, 300, 1800)
 
 
 @torch.no_grad()
-def _night_dynamics(states, positions, width):
+def _night_dynamics(states, positions, width, token_seconds):
     # Participation ratio of the centered covariance, without an eigendecomposition.
     x = states.double()
     variance, mean = torch.var_mean(x, dim=0, unbiased=False)
@@ -30,7 +30,7 @@ def _night_dynamics(states, positions, width):
     values = [torch.stack((variance.sqrt().mean(), rank))]
     counts = [torch.ones_like(values[0])]
     for seconds in TEMPORAL_LAGS_SECONDS:
-        lag = seconds // 10
+        lag = seconds // token_seconds
         pairs = valid[:, :-lag] & valid[:, lag:]
         dot = (unit[:, :-lag] * unit[:, lag:]).sum(-1)
         # Only include nights with at least one defined pair for this lag and centering.
@@ -40,7 +40,8 @@ def _night_dynamics(states, positions, width):
 
 
 class TemporalDiagnostics:
-    def __init__(self, device):
+    def __init__(self, device, token_seconds=10):
+        self.token_seconds = token_seconds
         self.names = ["sigma_mean", "effective_rank"] + [
             f"{kind}_cosine_{seconds}s" for seconds in TEMPORAL_LAGS_SECONDS for kind in ("raw", "centered")
         ]
@@ -55,8 +56,8 @@ class TemporalDiagnostics:
         for i, (visible, length) in enumerate(zip(visible_lengths, lengths, strict=True)):
             self.totals += torch.stack(
                 (
-                    _night_dynamics(student[i, :visible], positions[i, :visible], length),
-                    _night_dynamics(teacher[i, :length], None, length),
+                    _night_dynamics(student[i, :visible], positions[i, :visible], length, self.token_seconds),
+                    _night_dynamics(teacher[i, :length], None, length, self.token_seconds),
                 ),
                 dim=1,
             )

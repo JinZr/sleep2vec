@@ -1494,6 +1494,7 @@ def test_resume_with_matching_channels_preserves_ema_restore(module, pretrain_ch
     if has_teacher:
         state[f"ema_model.{key}"] = teacher
     pretrain_checkpoint["state_dict"] = state
+    assert all("normalization" not in ch for ch in pretrain_checkpoint["model_config"]["channels"])
     module.on_load_checkpoint(pretrain_checkpoint)
     assert torch.equal(state[f"ema_model.{key}"], teacher if has_teacher else student)
 
@@ -2442,17 +2443,24 @@ def test_clinical_forecast_uses_only_history_and_predicts_all_ten_tokens(cross_m
 def test_dense_cls_clinical_forecast_reads_only_its_own_clean_history(dense_cls, monkeypatch):
     teacher = Sleep2worldPretrainModel(dense_cls.model).eval()
     probe = ClinicalForecastProbe(dense_cls.probe, 0, same_channel=True)
-    batch = _ten_second_batch(dense_cls)
+    batch = _short_token_batch(dense_cls)
     source = "breath"
     channel = torch.full((len(batch["length"]), 1), list(teacher.tokenizer_mapping).index(source))
     inputs = teacher.night_inputs(batch, single_channels=channel)[0]
-    visible = torch.arange(3, 33)[None]
-    length = torch.tensor([30])
-    hidden = teacher.encode_inputs(inputs[:1, 3:33], visible, torch.ones_like(visible, dtype=torch.bool))
-    block = teacher.predictor(hidden, visible, length, visible + 30, length)
+    width = probe.cfg.window_tokens
+    cutoff = 3 + width
+    visible = torch.arange(3, cutoff)[None]
+    length = torch.tensor([width])
+    if teacher.channel_film:
+        teacher.fusion.channel_film.normal_(0, 0.1)
+    mask = F.one_hot(channel[0], len(teacher.tokenizer_mapping)).bool()
+    hidden = teacher.encode_inputs(
+        inputs[:1, 3:cutoff], visible, torch.ones_like(visible, dtype=torch.bool), channel_mask=mask
+    )
+    block = teacher.predictor(hidden, visible, length, visible + width, length)
     predict = Mock(wraps=teacher.predictor.forward)
     monkeypatch.setattr(teacher.predictor, "forward", predict)
-    night, target = torch.tensor([0]), torch.tensor([62])
+    night, target = torch.tensor([0]), torch.tensor([cutoff + width - 1])
     actual = probe._features(teacher, inputs, night, target, source=source)
     predict.assert_called_once()
     assert "target_channel" not in predict.call_args.kwargs
@@ -2462,7 +2470,7 @@ def test_dense_cls_clinical_forecast_reads_only_its_own_clean_history(dense_cls,
     for name, tokens in batch["tokens"].items():
         if name == source:
             tokens[:3].normal_()
-            tokens[33:].normal_()
+            tokens[cutoff:].normal_()
         else:
             tokens.normal_()
     perturbed = teacher.night_inputs(batch, single_channels=channel)[0]
@@ -2663,21 +2671,21 @@ def test_cross_modal_cnn_reuses_student_views_for_both_predictions_under_autocas
 
 @pytest.fixture
 def ten_seconds(tmp_path):
-    return _small_ten_second_config(tmp_path, "cross_modal")
+    return _small_short_token_config(tmp_path, "cross_modal")
 
 
 @pytest.fixture
 def cls_recipe(tmp_path):
-    return _small_ten_second_config(tmp_path, "cls")
+    return _small_short_token_config(tmp_path, "cls")
 
 
-@pytest.fixture
-def dense_cls(tmp_path):
-    return _small_ten_second_config(tmp_path, "dense_cls")
+@pytest.fixture(params=[10, 2])
+def dense_cls(tmp_path, request):
+    return _small_short_token_config(tmp_path, "dense_cls", request.param)
 
 
-def _small_ten_second_config(tmp_path, recipe):
-    source = Path(__file__).resolve().parents[2] / f"configs/sleep2world/sleep2world_{recipe}_10s_pretrain.yaml"
+def _small_short_token_config(tmp_path, recipe, seconds=10):
+    source = Path(__file__).resolve().parents[2] / f"configs/sleep2world/sleep2world_{recipe}_{seconds}s_pretrain.yaml"
     raw = yaml.safe_load(source.read_text())
     model = raw["model"]
     model["channels"] = model["channels"][:3]
@@ -2702,7 +2710,10 @@ def _small_ten_second_config(tmp_path, recipe):
         raw["loss"]["sigreg"]["num_projections"] = 16
         raw["loss"]["contrastive"].update(anchors_per_night=4, within_night_negatives=3, guard_band_tokens=1)
     elif recipe == "dense_cls":
-        model["backbone"]["config_overrides"]["max_position_embeddings"] += 1
+        model["backbone"]["config_overrides"]["max_position_embeddings"] = 40 * (30 // seconds) + 1
+        if seconds == 2:
+            raw["data"]["train_window_tokens"] = 600
+            raw["probe"]["predictor"].update(context_tokens=150, train_targets_per_night=2, val_targets_per_night=4)
     else:
         raw["loss"]["contrastive"].update(
             anchors_per_night=4, within_night_negatives=2, cross_night_negatives=3, guard_band_tokens=1
@@ -2712,7 +2723,7 @@ def _small_ten_second_config(tmp_path, recipe):
     return load_pretrain_config(path)
 
 
-def _ten_second_batch(bundle):
+def _short_token_batch(bundle):
     names = [ch.name for ch in bundle.model.channels]
     samples = _samples(bundle, lengths=(32, 31, 32))
     for sample in samples:
@@ -2721,7 +2732,14 @@ def _ten_second_batch(bundle):
         events = torch.zeros(length, 30, dtype=torch.int8)
         events[21, 6:22] = 1
         sample["probe_events"] = {"ah_event": events, "arousal_coarse": events.roll(3, dims=0)}
-    return collate_nights(samples, names, ViewGenerator(bundle.data.views, names), deterministic=True)
+    numeric = [ch.name for ch in bundle.model.channels if ch.normalization is not None]
+    return collate_nights(
+        samples,
+        names,
+        ViewGenerator(bundle.data.views, names, numeric_channels=numeric),
+        deterministic=True,
+        token_seconds=bundle.model.backbone.token_seconds,
+    )
 
 
 @torch.no_grad()
@@ -2729,10 +2747,13 @@ def test_dense_cls_forecast_uses_clean_history_and_matching_unmasked_teacher(den
     dense_cls.probe = None
     dense_cls.model.backbone.chunk_attention = None
     module = Sleep2worldPretraining(SimpleNamespace(), dense_cls).eval()
-    batch = _ten_second_batch(dense_cls)
+    batch = _short_token_batch(dense_cls)
     views = batch["views"]
     assert (views["crop_end"] == 10).all()
     module.ema_model.embedding_projection.bias.add_(torch.arange(dense_cls.model.backbone.hidden_size))
+    if module.token_seconds == 2:
+        module.ema_model.fusion.channel_film.normal_(0, 0.1)
+        module.model.fusion.channel_film.normal_(0, 0.1)
     calls = []
     module.model.predictor.register_forward_hook(lambda _, args, output: calls.append((args[0], output)))
     _, metrics = module.shared_step(batch, 0, "train")
@@ -2746,7 +2767,7 @@ def test_dense_cls_forecast_uses_clean_history_and_matching_unmasked_teacher(den
         mask[:, channel] = True
         single = {**batch, "available_channel_mask": mask}
         inputs = module.model.night_inputs(single)
-        truncated = module.model.encode_inputs(*(x[:, :10] for x in inputs))
+        truncated = module.model.encode_inputs(*(x[:, :10] for x in inputs), channel_mask=mask)
         torch.testing.assert_close(history[selected], truncated[views["night"][selected]])
         teacher = module.ema_model.encode_night(single)
         targets[selected] = teacher[views["night"][selected, None], views["target_pos"][selected]]
@@ -2767,13 +2788,70 @@ def test_dense_cls_forecast_uses_clean_history_and_matching_unmasked_teacher(den
     assert changed["train_future_loss"] != metrics["train_future_loss"]
 
 
-def test_dense_cls_backpropagates_only_contrastive_and_future_losses(dense_cls):
+def test_two_second_numeric_pair_preserves_levels_without_masks_or_rfp(tmp_path, monkeypatch):
+    config = _small_short_token_config(tmp_path, "dense_cls", 2)
+    config.probe = None
+    heartbeat = config.model.channels[0]
+    spo2 = replace(
+        heartbeat,
+        name="spo2",
+        alias=None,
+        normalization=replace(heartbeat.normalization, unit="percent", center=95, scale=5),
+    )
+    config.model.channels = [heartbeat, spo2]
+    module = Sleep2worldPretraining(SimpleNamespace(), config).eval()
+    batch = _short_token_batch(config)
+    batch["tokens"]["heartbeat"][:] = torch.tensor([1.0, 0.6]).repeat(4)
+    batch["tokens"]["spo2"][:] = torch.tensor([95.0, 100.0]).repeat(4)
+    original = deepcopy(batch["tokens"])
+    observed = {}
+    for name, tokenizer in module.model.tokenizer_mapping.items():
+        tokenizer.register_forward_pre_hook(lambda _, args, name=name: observed.update({name: args[0].detach()}))
+    rfp = Mock(side_effect=AssertionError("Numeric input used as a waveform"))
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.random_feature_loss", rfp)
+    assert not batch["views"]["dense_mask"].any()
+    loss, metrics = module.shared_step(batch, 0, "train")
+    assert metrics["train_rfp_loss"] == 0 and loss.isfinite()
+    torch.testing.assert_close(observed["heartbeat"][0, 0], torch.tensor([-1 / 3, 1.0]).repeat(4))
+    torch.testing.assert_close(observed["spo2"][0, 0], torch.tensor([0.0, 1.0]).repeat(4))
+    torch.testing.assert_close(batch["tokens"], original)
+    _, norms = module.shared_step(batch, 0, "diagnostic")
+    assert not any("rfp" in k for k in norms)
+    rfp.assert_not_called()
+
+
+@torch.no_grad()
+def test_two_second_downstream_retains_normalization_and_pools_fifteen_states(tmp_path):
+    bundle = _small_short_token_config(tmp_path, "dense_cls", 2)
+    config = bundle.model
+    module = Sleep2worldPretraining(SimpleNamespace(), bundle).eval()
+    module.ema_model.fusion.channel_film.normal_(0, 0.1)
+    head = HeadConfig("classification", None, 0.0, TemporalAggConfig("mean"))
+    checkpoint = {"model_config": checkpoint_model_config(config), "state_dict": module.state_dict()}
+    path = tmp_path / "teacher.ckpt"
+    torch.save(checkpoint, path)
+    downstream = Sleep2worldDownstreamModel(
+        FinetuneModelConfig(config.channels, replace(config.backbone, chunk_attention=None), head),
+        output_dim=5,
+        is_seq=True,
+    ).eval()
+    downstream.load_pretrained_backbone(path)
+    raw = collate_nights(_samples(bundle, lengths=(32, 31, 32)), list(module.model.tokenizer_mapping))
+    expected = module.ema_model.encode_night(_short_token_batch(bundle)).unflatten(1, (-1, 15)).mean(2)
+    torch.testing.assert_close(downstream(raw), downstream.head(expected))
+    checkpoint["model_config"]["channels"][0]["normalization"]["scale"] = 20
+    torch.save(checkpoint, path)
+    with pytest.raises(ValueError, match="channels"):
+        downstream.load_pretrained_backbone(path)
+
+
+def test_dense_cls_backpropagates_each_configured_objective(dense_cls):
     dense_cls.probe = None
     module = Sleep2worldPretraining(SimpleNamespace(), dense_cls).eval()
-    batch = _ten_second_batch(dense_cls)
+    batch = _short_token_batch(dense_cls)
     module._save_gradient_batch(batch)
     _, norms = module.shared_step(module._gradient_batch, 0, "diagnostic")
-    for branch in ("contrastive", "future"):
+    for branch in vars(dense_cls.loss):
         assert norms[f"train_grad_norm_{branch}"] > 0
         assert norms[f"train_grad_norm_backbone_{branch}"] > 0
     assert all(param.grad is None for param in module.parameters())
@@ -2786,6 +2864,11 @@ def test_dense_cls_backpropagates_only_contrastive_and_future_losses(dense_cls):
     torch.testing.assert_close(loss, expected)
     loss.backward()
     model = module.model
+    if module.token_seconds == 2:
+        assert model.fusion.channel_film.grad.isfinite().all()
+        assert model.fusion.channel_film.grad.abs().sum() > 0
+    else:
+        assert "train_rfp_loss" not in metrics
     for param in (
         model.proj_head.cls_token,
         model.proj_head.mask_tokens,
@@ -2806,7 +2889,7 @@ def test_dense_cls_validation_counts_unpadded_pairs_in_both_heatmap_directions(d
     )
     logged = {}
     monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
-    batch = _ten_second_batch(dense_cls)
+    batch = _short_token_batch(dense_cls)
     names = list(module.model.tokenizer_mapping)
     callback = pair_acc_logger.PairAccLoggerCallback(names)
     module.on_validation_epoch_start()
@@ -2833,12 +2916,15 @@ def test_dense_cls_validation_counts_unpadded_pairs_in_both_heatmap_directions(d
     module.on_validation_epoch_end()
     for key in ("val_future_loss", "val_contrastive_loss", "val_teacher_sigma_mean", "val_student_sigma_mean"):
         torch.testing.assert_close(before[key], logged[key])
+    if module.token_seconds == 2:
+        assert logged["val_rfp_loss"] > 0
+        torch.testing.assert_close(before["val_rfp_loss"], logged["val_rfp_loss"])
 
 
 @torch.no_grad()
 def test_dense_cls_probes_log_independent_channels_and_same_channel_forecasts(dense_cls, monkeypatch):
     module = Sleep2worldPretraining(SimpleNamespace(), dense_cls).eval()
-    batch = _ten_second_batch(dense_cls)
+    batch = _short_token_batch(dense_cls)
     logger = Mock(spec=WandbLogger)
     module.trainer = SimpleNamespace(
         val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=9
@@ -2862,7 +2948,7 @@ def test_dense_cls_probes_log_independent_channels_and_same_channel_forecasts(de
 
 
 def test_ten_second_local_waveforms_and_forecasts_cannot_read_hidden_samples(ten_seconds):
-    batch = _ten_second_batch(ten_seconds)
+    batch = _short_token_batch(ten_seconds)
     model = Sleep2worldPretrainModel(ten_seconds.model).eval()
     views = batch["views"]
     original = list(model.local_waveforms(batch))
@@ -2896,7 +2982,7 @@ def test_ten_second_local_waveforms_and_forecasts_cannot_read_hidden_samples(ten
 def test_ten_second_objectives_reach_shared_cnn_and_checkpoint_pools_to_stage_epochs(ten_seconds, tmp_path):
     ten_seconds.probe = None
     module = Sleep2worldPretraining(SimpleNamespace(), ten_seconds).eval()
-    batch = _ten_second_batch(ten_seconds)
+    batch = _short_token_batch(ten_seconds)
     module._save_gradient_batch(batch)
     _, gradients = module.shared_step(module._gradient_batch, 0, "diagnostic")
     assert not any("backbone" in key for key in gradients)
@@ -2932,7 +3018,7 @@ def test_ten_second_objectives_reach_shared_cnn_and_checkpoint_pools_to_stage_ep
 @torch.no_grad()
 def test_ten_second_validation_reports_aligned_probes_horizons_and_waveforms(ten_seconds, monkeypatch):
     module = Sleep2worldPretraining(SimpleNamespace(), ten_seconds).eval()
-    batch = _ten_second_batch(ten_seconds)
+    batch = _short_token_batch(ten_seconds)
     logger = Mock(spec=WandbLogger)
     module.trainer = SimpleNamespace(
         val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=9
@@ -2970,7 +3056,7 @@ def test_ten_second_validation_reports_aligned_probes_horizons_and_waveforms(ten
 def test_ten_second_validation_ignores_distributed_padding_in_losses_and_teacher_scale(ten_seconds, monkeypatch):
     ten_seconds.probe = None
     ten_seconds.eval_visualizations.probe_event_timeline.enabled = False
-    batch = _ten_second_batch(ten_seconds)
+    batch = _short_token_batch(ten_seconds)
     module = Sleep2worldPretraining(SimpleNamespace(), ten_seconds).eval()
     sampler = DistributedSampler(range(5), num_replicas=2, rank=1, shuffle=False)
     module.trainer = SimpleNamespace(
@@ -2997,13 +3083,13 @@ def test_ten_second_validation_ignores_distributed_padding_in_losses_and_teacher
 @pytest.mark.parametrize(
     "recipe,expected",
     [
-        ("cls_recipe", [1, 10, 20, 30, 40, 50, 60, 250, 500]),
+        ("cls", [1, 10, 20, 30, 40, 50, 60, 250, 500]),
         ("dense_cls", [1, 10, 20, 30, 40, 50, 60, 250, 500]),
-        ("ten_seconds", [1, 250, 500]),
+        ("cross_modal", [1, 250, 500]),
     ],
 )
-def test_gradient_diagnostics_run_once_per_scheduled_optimizer_step(request, monkeypatch, recipe, expected):
-    module = Sleep2worldPretraining(SimpleNamespace(), request.getfixturevalue(recipe))
+def test_gradient_diagnostics_run_once_per_scheduled_optimizer_step(tmp_path, monkeypatch, recipe, expected):
+    module = Sleep2worldPretraining(SimpleNamespace(), _small_short_token_config(tmp_path, recipe))
     module.trainer = SimpleNamespace(global_step=0)
     module._gradient_batch = {}
     observed = []
@@ -3022,7 +3108,7 @@ def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, mon
     # Force the hinge active even on the tiny random encoder.
     cls_recipe.loss.temporal_variance.gamma = 2.0
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe)
-    batch = _ten_second_batch(cls_recipe)
+    batch = _short_token_batch(cls_recipe)
     monkeypatch.setattr("sleep2world.sleep2world_modelling.sample_contrastive_pairs", Mock(side_effect=AssertionError))
     module._save_gradient_batch(batch)
     # Rank zero runs this check alone. It cannot wait for the other ranks.
@@ -3053,7 +3139,7 @@ def test_cls_token_infonce_reaches_encoder_without_changing_prediction_or_cls_lo
     cls_recipe.probe = None
     cls_recipe.loss.temporal_variance.gamma = 2.0
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
-    batch = _ten_second_batch(cls_recipe)
+    batch = _short_token_batch(cls_recipe)
     views = batch["views"]
     views["channel_mask"][:, 0] = ~views["is_crop"]
     views["channel_mask"][:, 1:] = views["is_crop"][:, None]
@@ -3124,7 +3210,7 @@ def test_cls_infonce_validation_uses_real_pairs_and_counts_them_across_batches(c
     module.on_validation_epoch_start()
     wins, pairs = 0, 0
     for index, eligible in enumerate((0, 1, 3)):
-        batch = _ten_second_batch(cls_recipe)
+        batch = _short_token_batch(cls_recipe)
         views = batch["views"]
         active = views["is_crop"] & (views["night"] < eligible)
         views["channel_mask"][:, 0] = ~active
@@ -3148,7 +3234,7 @@ def test_temporal_variance_only_updates_visible_student_long_view_positions(cls_
     cls_recipe.loss.contrastive = None
     cls_recipe.eval_visualizations.contrastive_heatmap.enabled = False
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
-    batch = _ten_second_batch(cls_recipe)
+    batch = _short_token_batch(cls_recipe)
     views = batch["views"]
     hidden = module.model.encode_views(batch).detach().requires_grad_()
     monkeypatch.setattr(module.model, "encode_views", lambda batch: hidden)
@@ -3177,7 +3263,7 @@ def test_cls_probes_and_objective_images_use_matching_validation_examples(cls_re
     cls_recipe.loss.contrastive = None
     cls_recipe.eval_visualizations.contrastive_heatmap.enabled = False
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
-    batch = _ten_second_batch(cls_recipe)
+    batch = _short_token_batch(cls_recipe)
     logger = Mock(spec=WandbLogger)
     module.trainer = SimpleNamespace(
         val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=9
@@ -3243,7 +3329,7 @@ def test_cls_validation_without_temporal_options_still_logs_diagnostics_with_fiv
     logged = {}
     monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
     module.on_validation_epoch_start()
-    module.validation_step(_ten_second_batch(cls_recipe), 0)
+    module.validation_step(_short_token_batch(cls_recipe), 0)
     module.on_validation_epoch_end()
     assert "val_temporal_variance_loss" not in logged
     assert "val_temporal_student_effective_rank" in logged
@@ -3264,7 +3350,7 @@ def test_cls_validation_removes_padding_and_uses_raw_temporal_residuals(cls_reci
     )
     logged = {}
     monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
-    batch = _ten_second_batch(cls_recipe)
+    batch = _short_token_batch(cls_recipe)
     views = batch["views"]
 
     def validate():

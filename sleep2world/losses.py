@@ -61,6 +61,60 @@ def cls_losses(projected, directions):
     return alignment, sigreg, projections.detach()
 
 
+@torch.no_grad()
+def _random_waveform_features(signal, generator):
+    # One fresh set of filters for all support and query tokens of this channel.
+    kernels = torch.randn(8, 1, 5, device=signal.device, generator=generator)
+    wave = F.leaky_relu(F.conv1d(signal[:, None], kernels, padding=2))
+    features = [F.adaptive_avg_pool1d(wave, 4).flatten(1)]
+
+    # Zero padding prevents circular wraparound at the token boundary.
+    width = signal.size(1)
+    centered = signal - signal.mean(1, keepdim=True)
+    amplitude = torch.fft.rfft(centered, n=2 * width).abs()
+    correlation = torch.fft.irfft(amplitude.square())[:, :width]
+    correlation = correlation / correlation[:, :1].clamp_min(1e-12)
+    for values, size in ((amplitude.log1p(), 32), (correlation, 16)):
+        weights = torch.randn(values.size(1), size, device=signal.device, generator=generator)
+        features.append(F.leaky_relu(values @ weights))
+    return torch.cat(features, dim=1)
+
+
+def random_feature_loss(states, signals, lengths, valid, *, generator, ridge):
+    """Predict local waveform measurements across disjoint support and query nights."""
+    nights = valid.any(dim=1).nonzero().flatten()
+    if len(nights) < 2:
+        return states[:0].float().sum()
+    nights = nights[torch.randperm(len(nights), device=states.device, generator=generator)]
+    # Sample up to 16 visible tokens per night without replacement, even for full-night validation.
+    valid = valid[nights]
+    keys = torch.rand(valid.shape, device=states.device, generator=generator)
+    slots = keys.masked_fill(~valid, -1).topk(min(16, valid.size(1)), dim=1).indices
+    rows, cols = valid.gather(1, slots).nonzero(as_tuple=True)
+    indices = nights[rows], slots[rows, cols]
+    with torch.autocast(device_type=states.device.type, enabled=False):
+        # Both selected channels are present in every night, packed in batch order.
+        offsets = lengths.cumsum(0) - lengths
+        targets = _random_waveform_features(signals[offsets[indices[0]] + indices[1]].float(), generator)
+        samples = torch.cat((states[indices].float(), targets), dim=1)
+        first = rows < len(nights) // 2
+        losses = []
+        for support in (first, ~first):
+            # Support-only centering fits an unpenalized intercept. Differentiate through the fit.
+            std, mean = torch.std_mean(samples[support], dim=0, unbiased=False)
+            normalized = (samples - mean) / std.masked_fill(std < 1e-6, 1.0)
+            x, y = normalized.split((states.size(-1), targets.size(-1)), dim=1)
+            design = x[support]
+            dual = len(design) < design.size(1)
+            gram = design @ design.T if dual else design.T @ design
+            gram.diagonal().add_(len(design) * ridge)
+            weights = torch.linalg.solve(gram, y[support] if dual else design.T @ y[support])
+            if dual:
+                weights = design.T @ weights
+            losses.append(F.mse_loss(x[~support] @ weights, y[~support]))
+        return torch.stack(losses).mean()
+
+
 def hierarchical_prediction_losses(prediction, target, sigma, mask, beta, horizon, bands):
     state = latent_prediction_loss(prediction, target, sigma, mask & (horizon == 0), beta)
     # Each lead belongs to one band. Short nights may have no targets in the later bands.
