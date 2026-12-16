@@ -8,9 +8,27 @@ from sleep2world.losses import (
     masked_and_future_losses,
     sample_contrastive_pairs,
     teacher_sigma,
+    temporal_variance,
     token_info_nce,
     waveform_loss,
 )
+
+
+def test_temporal_variance_hinge_uses_population_sd_with_equal_night_weight_and_no_padding_gradient():
+    states = torch.tensor(
+        [[[3.0, 4.0], [3.0, 8.0], [100.0, 100.0]], [[-3.0, 9.0], [-2.0, 9.0], [-1.0, 9.0]]],
+        requires_grad=True,
+    )
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        sigma, losses = temporal_variance(states.bfloat16(), [2, 3], gamma=1.0)
+    assert not sigma.requires_grad and losses.dtype == torch.float32
+    torch.testing.assert_close(sigma, torch.tensor([1.0, math.sqrt(2 / 3) / 2]))
+    torch.testing.assert_close(losses, torch.tensor([0.9999, 0.9999 + 1 - math.sqrt(2 / 3 + 1e-8)]) / 2)
+    losses.mean().backward()
+    assert states.grad.isfinite().all()
+    assert not states.grad[0].any() and not states.grad[1, :, 1].any()
+    assert states.grad[1, 0, 0] > 0 and states.grad[1, 2, 0] < 0
+    assert temporal_variance(states.detach(), [2, 3], gamma=None)[1] is None
 
 
 def test_ten_second_completion_scales_mse_and_forecast_gives_equal_weight_to_active_horizons():

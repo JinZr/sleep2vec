@@ -18,7 +18,7 @@ from sleep2world.data.views import ViewGenerator
 
 CONFIG = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_hierarchical_pretrain.yaml"
 SINGLE_SLOT = CONFIG.with_name("sleep2world_hierarchical_single_slot_pretrain.yaml")
-CLS_ONLY_PLOTS = {"cls_alignment", "sigreg", "masked_prediction", "future_prediction"}
+CLS_ONLY_PLOTS = {"cls_alignment", "sigreg", "masked_prediction", "future_prediction", "temporal_diagnostics"}
 
 
 @pytest.mark.parametrize(

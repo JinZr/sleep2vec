@@ -112,6 +112,10 @@ loss:
   sigreg:
     weight: 0.02
     num_projections: 256
+  # Optional. Set both weight and gamma, or omit the block to keep the five original objectives.
+  temporal_variance:
+    weight: 0.1
+    gamma: 0.2
   masked:
     weight: 1.0
   waveform:
@@ -150,6 +154,8 @@ eval_visualizations:
   sigreg: {enabled: true}
   masked_prediction: {enabled: true}
   future_prediction: {enabled: true}
+  # Optional and independent of loss.temporal_variance. Omission disables this plot.
+  temporal_diagnostics: {enabled: true}
   probe_feature_planes: {enabled: true}
   probe_event_curves: {enabled: true}
   probe_event_timeline: {enabled: true}

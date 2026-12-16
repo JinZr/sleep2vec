@@ -3,6 +3,7 @@ from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 import numpy as np
 
+from sleep2world.hierarchy_diagnostics import TEMPORAL_LAGS_SECONDS
 from sleep2world.visualization import theme
 from sleep2world.visualization.events import _TEAL, _rgb
 from sleep2world.visualization.heatmaps import render_matrix_heatmap
@@ -68,6 +69,58 @@ def sigreg_image(projections):
             ax.set_xlim(-4, 4)
             ax.legend(loc="upper right", fontsize=10)
         fig.axes[0].set_ylabel("Density", fontsize=11)
+        return _rgb(fig)
+
+
+def temporal_image(metrics, gamma):
+    roles = ("student", "teacher")
+    labels = ("Student\nvisible", "EMA\nfull")
+    with mpl.rc_context():
+        theme.use_openai_like_theme()
+        fig = Figure(figsize=(12, 6.2), layout="constrained")
+        fig.suptitle("Within-night dynamics   ·   Validation   ·   Equal weight per night", fontsize=15)
+        axes = fig.subplots(2, 2)
+        for ax, title, key in (
+            (axes[0, 0], "Mean temporal SD", "val_{}_sigma_mean"),
+            (axes[0, 1], "Effective rank", "val_temporal_{}_effective_rank"),
+        ):
+            theme.style_axes(ax, show_grid=True)
+            values = [float(metrics[key.format(role)]) for role in roles]
+            bars = ax.barh(labels, values, color=[theme._PRIMARY_DARK, _TEAL], height=0.52)
+            ax.bar_label(
+                bars,
+                labels=[f"{v:.4g}" for v in values],
+                padding=6,
+                bbox=dict(facecolor="white", edgecolor="none", pad=1),
+            )
+            ax.invert_yaxis()
+            ax.set_title(title, fontsize=13)
+            ax.margins(x=0.3, y=0.25)
+        if gamma is not None:
+            ax = axes[0, 0]
+            ax.axvline(gamma, ymin=0.5, color=theme._TEXT_COLOR, linestyle="--", linewidth=1)
+            ax.text(gamma, 0.5, f" γ = {gamma:g}", va="center", fontsize=10)
+
+        cmap = mpl.colors.LinearSegmentedColormap.from_list("cosine", [theme._PRIMARY_DARK, "#FFFFFF", _TEAL])
+        cmap.set_bad(theme._GRID_COLOR)
+        for ax, kind, label in zip(axes[1], ("raw", "centered"), ("Raw", "Night-centered"), strict=True):
+            values = np.array(
+                [
+                    [
+                        float(metrics.get(f"val_temporal_{role}_{kind}_cosine_{s}s", np.nan))
+                        for s in TEMPORAL_LAGS_SECONDS
+                    ]
+                    for role in roles
+                ]
+            )
+            image = ax.imshow(values, cmap=cmap, vmin=-1, vmax=1, aspect="auto")
+            ax.set_title(f"{label} cosine similarity", fontsize=13, pad=10)
+            ax.set_yticks(range(2), labels)
+            ax.set_xticks(range(4), ["10 s", "1 min", "5 min", "30 min"])
+            for (i, j), value in np.ndenumerate(values):
+                color = "white" if abs(value) > 0.65 else theme._TEXT_COLOR
+                ax.text(j, i, f"{value:.3f}" if np.isfinite(value) else "—", ha="center", va="center", color=color)
+        fig.colorbar(image, ax=axes[1], ticks=[-1, 0, 1], shrink=0.9)
         return _rgb(fig)
 
 

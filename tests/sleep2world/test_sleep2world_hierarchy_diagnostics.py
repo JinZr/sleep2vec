@@ -5,8 +5,61 @@ import pytest
 import torch
 
 from sleep2world import hierarchy_diagnostics
-from sleep2world.hierarchy_diagnostics import SlotDiagnostics, WaveformDiagnostics, gradient_metrics
+from sleep2world.hierarchy_diagnostics import (
+    SlotDiagnostics,
+    TemporalDiagnostics,
+    WaveformDiagnostics,
+    gradient_metrics,
+)
 from sleep2world.visualization import cls, hierarchy
+
+
+def test_temporal_diagnostics_keep_physical_lags_exclude_padding_and_center_each_night(monkeypatch):
+    # The four valid pairs all start at zero. The rest are separated by masked gaps.
+    positions = torch.tensor([[0, 1, 6, 30, 180, 0], [0, 1, 2, 3, 0, 0]])
+    student = torch.tensor(
+        [
+            [[3, 0], [1, 0], [3, 0], [1, 0], [3, 0], [100, 100]],
+            [[9, 8], [7, 8], [8, 9], [8, 7], [100, 100], [100, 100]],
+        ],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    teacher = torch.full((2, 181, 2), 10.0)
+    teacher[1, 4:] = -10
+    penalty = torch.tensor([0.2, 0.4])
+    pooled = TemporalDiagnostics("cpu")
+    pooled.update(student, positions, [5, 4], teacher, [181, 4], penalty)
+    metrics = pooled.metrics()
+    assert all(not v.requires_grad for v in metrics.values())
+    assert metrics["val_temporal_variance_loss"] == pytest.approx(0.3)
+    assert metrics["val_temporal_student_effective_rank"] == pytest.approx(1.5)
+    assert metrics["val_temporal_teacher_effective_rank"] == 0
+    assert metrics["val_teacher_sigma_mean"] == 0
+    assert metrics["val_student_sigma_mean"] == pytest.approx((math.sqrt(0.96) / 2 + math.sqrt(0.5)) / 2)
+    for lag, value in ((60, 1), (300, -1), (1800, 1)):
+        assert metrics[f"val_temporal_student_raw_cosine_{lag}s"] == pytest.approx(1)
+        assert metrics[f"val_temporal_student_centered_cosine_{lag}s"] == pytest.approx(value)
+        assert f"val_temporal_teacher_centered_cosine_{lag}s" not in metrics
+    assert metrics["val_temporal_student_centered_cosine_10s"] == pytest.approx((-1 - 2 / 3) / 2)
+
+    local, remote = TemporalDiagnostics("cpu"), TemporalDiagnostics("cpu")
+    local.update(student[:1], positions[:1], [5], teacher[:1], [181], penalty[:1])
+    remote.update(student[1:], positions[1:], [4], teacher[1:], [4], penalty[1:])
+    monkeypatch.setattr(hierarchy_diagnostics, "is_torch_distributed_ready", lambda: True)
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda t: t.add_(remote.loss if t.ndim == 1 else remote.totals)
+    )
+    torch.testing.assert_close(local.metrics(), metrics)
+
+    monkeypatch.setattr(cls, "_rgb", lambda fig: fig)
+    sigma, rank, raw, centered, _ = cls.temporal_image(metrics, gamma=0.2).axes
+    assert sigma.lines[0].get_xdata()[0] == 0.2
+    assert rank.patches[0].get_width() == 1.5
+    assert raw.images[0].get_array()[0, 3] == 1
+    values = centered.images[0].get_array()
+    np.testing.assert_allclose(values[0], [-5 / 6, 1, -1, 1])
+    assert values.mask[1].all()
 
 
 def test_slot_statistics_ignore_padding_and_between_night_offsets(monkeypatch):

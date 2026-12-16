@@ -492,12 +492,25 @@ class SIGRegLossConfig(LossWeightConfig):
 
 
 @dataclass
+class TemporalVarianceLossConfig(LossWeightConfig):
+    gamma: float
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            path = f"loss.temporal_variance.{name}"
+            _positive_number(value, path)
+            if not math.isfinite(value):
+                raise ValueError(f"{path} must be finite.")
+
+
+@dataclass
 class CLSLossConfig:
     masked: LossWeightConfig
     future: PredictionLossConfig
     waveform: WaveformLossConfig
     alignment: LossWeightConfig
     sigreg: SIGRegLossConfig
+    temporal_variance: TemporalVarianceLossConfig | None = None
 
     def __post_init__(self):
         _positive_number(self.masked.weight, "loss.masked.weight")
@@ -685,6 +698,7 @@ class EvalVisualizationsConfig:
     sigreg: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     masked_prediction: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
     future_prediction: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
+    temporal_diagnostics: EvalVisualizationPlotConfig = field(default_factory=EvalVisualizationPlotConfig)
 
 
 @dataclass
@@ -756,13 +770,20 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     data = _keys(root["data"], "data", required_data)
     if cls:
         views = _construct(CLSViewsConfig, data["views"], "data.views")
-        raw_loss = _keys(root["loss"], "loss", ("masked", "future", "waveform", "alignment", "sigreg"))
+        raw_loss = _keys(
+            root["loss"], "loss", ("masked", "future", "waveform", "alignment", "sigreg"), ("temporal_variance",)
+        )
         loss = CLSLossConfig(
             masked=_construct(LossWeightConfig, raw_loss["masked"], "loss.masked"),
             future=_construct(PredictionLossConfig, raw_loss["future"], "loss.future", _path="loss.future"),
             waveform=_construct(WaveformLossConfig, raw_loss["waveform"], "loss.waveform"),
             alignment=_construct(LossWeightConfig, raw_loss["alignment"], "loss.alignment"),
             sigreg=_construct(SIGRegLossConfig, raw_loss["sigreg"], "loss.sigreg"),
+            temporal_variance=(
+                _construct(TemporalVarianceLossConfig, raw_loss["temporal_variance"], "loss.temporal_variance")
+                if "temporal_variance" in raw_loss
+                else None
+            ),
         )
     elif ten_seconds:
         views = _construct(TenSecondViewsConfig, data["views"], "data.views")
@@ -852,7 +873,7 @@ def _parse_pretrain_config(root) -> PretrainConfigBundle:
     if cls and visualizations.contrastive_heatmap.enabled:
         raise ValueError("eval_visualizations.contrastive_heatmap requires contrastive learning.")
     if not cls:
-        for name in ("cls_alignment", "sigreg", "masked_prediction", "future_prediction"):
+        for name in ("cls_alignment", "sigreg", "masked_prediction", "future_prediction", "temporal_diagnostics"):
             if getattr(visualizations, name).enabled:
                 raise ValueError(f"eval_visualizations.{name}.enabled requires model.projection.name=cls.")
     probe = _parse_probe(root["probe"], model, data_config) if "probe" in root else None

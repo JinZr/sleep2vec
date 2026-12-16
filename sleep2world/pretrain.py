@@ -46,6 +46,8 @@ class PretrainWandbLogger(WandbLogger):
         "waveform": "Waveform",
         "masked": "Infill",
         "future": "Future",
+        "temporal": "Temporal",
+        "student": "Temporal",
     }
 
     def __init__(self, *, cls_objectives=False, **kwargs):
@@ -76,6 +78,8 @@ class PretrainWandbLogger(WandbLogger):
             if (
                 key.startswith("Gradients/")
                 or (self._cls_objectives and key != raw and name.endswith("_loss"))
+                or (self._cls_objectives and raw.endswith("_sigma_mean"))
+                or (key.startswith("Temporal/") and name.endswith("_effective_rank"))
                 or key in self._hidden
                 or raw in self._overview
                 or not isinstance(value, (float, int, torch.Tensor))

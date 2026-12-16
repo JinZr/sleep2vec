@@ -283,7 +283,7 @@ def test_wandb_hides_details_without_filtering_metric_history():
         assert call.kwargs == dict(step_metric="trainer/global_step", step_sync=True, hidden=True)
 
 
-def test_wandb_groups_five_cls_losses_with_their_images():
+def test_wandb_groups_cls_losses_with_their_images():
     run = Mock()
     logger = pretrain.PretrainWandbLogger(experiment=run, cls_objectives=True)
     for section, objective, image in (
@@ -292,6 +292,7 @@ def test_wandb_groups_five_cls_losses_with_their_images():
         ("Waveform", "waveform", "waveform_reconstruction"),
         ("Infill", "masked", "masked_prediction"),
         ("Future", "future", "future_prediction"),
+        ("Temporal", "temporal_variance", "temporal_diagnostics"),
     ):
         metrics = {f"train_{objective}_loss": 1.0, f"val_{objective}_loss": 2.0, f"val_{image}": [Mock()]}
         logger.log_metrics(metrics, step=3)
@@ -299,3 +300,29 @@ def test_wandb_groups_five_cls_losses_with_their_images():
             {**{f"{section}/{key}": value for key, value in metrics.items()}, "trainer/global_step": 3}
         )
     run.define_metric.assert_not_called()
+
+
+def test_temporal_curves_show_scales_and_ranks_and_keep_lags_in_wandb_history():
+    run = Mock()
+    logger = pretrain.PretrainWandbLogger(experiment=run, cls_objectives=True)
+    metrics = {
+        "train_student_sigma_mean": 0.2,
+        "train_teacher_sigma_mean": 0.3,
+        "val_student_sigma_mean": 0.4,
+        "val_teacher_sigma_mean": 0.5,
+        "val_temporal_teacher_effective_rank": 12,
+        "val_temporal_student_effective_rank": 18,
+        "val_temporal_student_centered_cosine_60s": 0.6,
+    }
+    logger.log_metrics(metrics, step=5)
+    expected = {
+        ("Teacher/" if key.endswith("teacher_sigma_mean") else "Temporal/") + key: value
+        for key, value in metrics.items()
+    }
+    run.log.assert_called_once_with({**expected, "trainer/global_step": 5})
+    run.define_metric.assert_called_once_with(
+        "Temporal/val_temporal_student_centered_cosine_60s",
+        step_metric="trainer/global_step",
+        step_sync=True,
+        hidden=True,
+    )

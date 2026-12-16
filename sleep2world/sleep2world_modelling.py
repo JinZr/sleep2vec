@@ -14,6 +14,7 @@ from sleep2world.distributed import get_rank_world_size, is_torch_distributed_re
 from sleep2world.forecast_probe import ClinicalForecastProbe, ForecastProbe
 from sleep2world.hierarchy_diagnostics import (
     SlotDiagnostics,
+    TemporalDiagnostics,
     WaveformDiagnostics,
     gradient_metrics,
     single_channel_alignment,
@@ -26,6 +27,7 @@ from sleep2world.losses import (
     masked_and_future_losses,
     sample_contrastive_pairs,
     teacher_sigma,
+    temporal_variance,
     token_info_nce,
     waveform_loss,
     waveform_target,
@@ -483,8 +485,26 @@ class Sleep2worldPretraining(pl.LightningModule):
         if self.cls_window:
             pooled, signals = self.model.encode_local_views(batch, self.cls_window)
             terms = self._local_terms(pooled, views, count, prefix)
-            if prefix == "val" and self.global_rank == 0:
-                self._select_prediction_examples(prediction, target, target_mask, views)
+            temporal = self.loss_config.temporal_variance
+            # Each night starts with its long view. Take a strided view without copying the hidden states.
+            views_per_night = len(lengths) // len(teacher_lengths)
+            student = hidden[::views_per_night]
+            visible = lengths[::views_per_night].tolist()
+            student_sigma, penalty = temporal_variance(student, visible, temporal.gamma if temporal else None)
+            components["student_sigma_mean"] = student_sigma[:count].sum() / max(count, 1)
+            if penalty is not None:
+                terms["temporal_variance"] = penalty[:count].sum() / max(count, 1)
+            if prefix == "val":
+                self._temporal.update(
+                    student,
+                    views["visible_pos"][::views_per_night],
+                    visible[:count],
+                    full_target,
+                    teacher_lengths[:count].tolist(),
+                    penalty[:count] if penalty is not None else None,
+                )
+                if self.global_rank == 0:
+                    self._select_prediction_examples(prediction, target, target_mask, views)
         else:
             contrastive_loss, contrastive_acc = self._contrastive(
                 batch, hidden, lengths, count, prefix, batch_idx, contrastive_cfg, pair_results
@@ -614,6 +634,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             )
         if self.cls_window:
             self._val_cls = []
+            self._temporal = TemporalDiagnostics(self.device)
             self._prediction_examples = {}
             self._component_names = ("val_masked_loss",)
         elif self.ten_seconds:
@@ -658,6 +679,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                     # Both distribution-dependent losses are recomputed over all validation pairs.
                     metrics.pop("val_alignment_loss")
                     metrics.pop("val_sigreg_loss")
+                    # Temporal statistics are averaged per real night, unlike token-weighted infill.
+                    metrics.pop("val_temporal_variance_loss", None)
+                    metrics.pop("val_student_sigma_mean")
+                    metrics.pop("val_teacher_sigma_mean")
                 if self.mixed_alignment:
                     metrics.pop("val_contrastive_acc")
                 if self.loss_config.waveform is not None:
@@ -715,6 +740,7 @@ class Sleep2worldPretraining(pl.LightningModule):
             values = self._component_totals[:-1] / self._component_totals[-1].clamp_min(1)
             metrics.update(zip(self._component_names, values, strict=True))
             if self.cls_window:
+                metrics.update(self._temporal.metrics())
                 pooled, channels = (torch.cat(xs) for xs in zip(*self._val_cls))
                 self._val_cls.clear()
                 terms, projected, projections = self._cls_objectives(pooled, training=False)
@@ -747,6 +773,7 @@ class Sleep2worldPretraining(pl.LightningModule):
                     cfg.weight
                     * metrics["val_contrastive_loss" if self.hierarchy and name == "alignment" else f"val_{name}_loss"]
                     for name, cfg in vars(self.loss_config).items()
+                    if cfg is not None
                 )
         if self.forecast_probe is not None:
             metrics.update(self.forecast_probe.metrics())
@@ -772,7 +799,12 @@ class Sleep2worldPretraining(pl.LightningModule):
     def _log_probe_images(self, logger, metrics):
         epoch = self.current_epoch
         if self.cls_window:
-            from sleep2world.visualization.cls import cls_alignment_image, prediction_image, sigreg_image
+            from sleep2world.visualization.cls import (
+                cls_alignment_image,
+                prediction_image,
+                sigreg_image,
+                temporal_image,
+            )
 
             projected, channels, projections = self._cls_example
             if self.plots.cls_alignment.enabled and projected is not None:
@@ -780,6 +812,10 @@ class Sleep2worldPretraining(pl.LightningModule):
                 logger.log_image(key="val_cls_alignment", images=[image], step=self.global_step)
             if self.plots.sigreg.enabled and projections is not None:
                 logger.log_image(key="val_sigreg", images=[sigreg_image(projections.cpu())], step=self.global_step)
+            if self.plots.temporal_diagnostics.enabled:
+                temporal = self.loss_config.temporal_variance
+                image = temporal_image(metrics, temporal.gamma if temporal else None)
+                logger.log_image(key="val_temporal_diagnostics", images=[image], step=self.global_step)
             for future, example in self._prediction_examples.items():
                 key = "val_future_prediction" if future else "val_masked_prediction"
                 image = prediction_image(*example, future=future, token_seconds=self.token_seconds)

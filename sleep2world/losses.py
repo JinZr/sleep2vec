@@ -10,6 +10,14 @@ def teacher_sigma(target, length):
     return torch.stack([row[:n].std(dim=0, unbiased=False) for row, n in zip(target, length.tolist())])
 
 
+def temporal_variance(hidden, lengths, gamma):
+    # Keep the population SD exact for monitoring. Only the training penalty needs a stabilized square root.
+    variance = torch.stack([row[:n].float().var(dim=0, unbiased=False) for row, n in zip(hidden, lengths, strict=True)])
+    sigma = variance.detach().sqrt().mean(dim=1)
+    penalty = None if gamma is None else F.relu(gamma - (variance + 1e-8).sqrt()).mean(dim=1)
+    return sigma, penalty
+
+
 def latent_prediction_loss(prediction, target, sigma, mask, beta):
     if sigma is None:
         residual = prediction[mask].float() - target[mask].float()

@@ -2815,8 +2815,10 @@ def test_ten_second_validation_ignores_distributed_padding_in_losses_and_teacher
     torch.testing.assert_close(validate(), expected)
 
 
-def test_cls_five_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, monkeypatch):
+def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, monkeypatch):
     cls_recipe.probe = None
+    # Force the hinge active even on the tiny random encoder.
+    cls_recipe.loss.temporal_variance.gamma = 2.0
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe)
     batch = _ten_second_batch(cls_recipe)
     monkeypatch.setattr("sleep2world.sleep2world_modelling.sample_contrastive_pairs", Mock(side_effect=AssertionError))
@@ -2841,8 +2843,35 @@ def test_cls_five_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe
     assert all(p.grad is None for p in module.ema_model.parameters())
 
 
+def test_temporal_variance_only_updates_visible_student_long_view_positions(cls_recipe, monkeypatch):
+    cls_recipe.probe = None
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
+    batch = _ten_second_batch(cls_recipe)
+    views = batch["views"]
+    hidden = module.model.encode_views(batch).detach().requires_grad_()
+    monkeypatch.setattr(module.model, "encode_views", lambda batch: hidden)
+    cls_recipe.loss.temporal_variance.gamma = 2
+    torch.manual_seed(7)
+    loss, metrics = module.shared_step(batch, 0, "train")
+    cls_recipe.loss.temporal_variance = None
+    torch.manual_seed(7)
+    baseline, original = module.shared_step(batch, 0, "train")
+    assert "train_temporal_variance_loss" not in original
+    long = ~views["is_crop"]
+    std = torch.stack(
+        [row[:n].std(0, unbiased=False) for row, n in zip(hidden[long], views["visible_len"][long], strict=True)]
+    )
+    expected = (2 - (std.square() + 1e-8).sqrt()).relu().mean()
+    torch.testing.assert_close(metrics["train_student_sigma_mean"], std.mean())
+    torch.testing.assert_close(loss - baseline, 0.1 * expected)
+    (grad,) = torch.autograd.grad(loss - baseline, hidden)
+    real = long[:, None] & (torch.arange(hidden.size(1)) < views["visible_len"][:, None])
+    assert not grad[~real].any() and grad[real].norm() > 0
+    torch.testing.assert_close(grad, torch.autograd.grad(0.1 * expected, hidden)[0])
+
+
 @torch.no_grad()
-def test_cls_probes_and_five_objective_images_use_matching_validation_examples(cls_recipe, monkeypatch):
+def test_cls_probes_and_objective_images_use_matching_validation_examples(cls_recipe, monkeypatch):
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
     batch = _ten_second_batch(cls_recipe)
     logger = Mock(spec=WandbLogger)
@@ -2860,6 +2889,7 @@ def test_cls_probes_and_five_objective_images_use_matching_validation_examples(c
     assert {
         "val_cls_alignment",
         "val_sigreg",
+        "val_temporal_diagnostics",
         "val_masked_prediction",
         "val_future_prediction",
         "val_waveform_reconstruction",
@@ -2875,6 +2905,11 @@ def test_cls_probes_and_five_objective_images_use_matching_validation_examples(c
         assert key + "to_fused_night_auprc" in logged and key + "copy_night_auprc" in logged
         assert key + "to_breath_night_auprc" not in logged
     assert logged["val_cls_pairs"] == 3
+    for role in ("student", "teacher"):
+        assert logged[f"val_{role}_sigma_mean"] > 0
+        assert logged[f"val_temporal_{role}_effective_rank"] >= 1
+        assert f"val_temporal_{role}_centered_cosine_300s" in logged
+        assert f"val_temporal_{role}_raw_cosine_1800s" not in logged
     assert "val_contrastive_loss" not in logged
     pooled, _ = module.model.encode_local_views(batch, module.cls_window)
     var, mean = torch.var_mean(pooled, dim=0, unbiased=False)
@@ -2887,6 +2922,29 @@ def test_cls_probes_and_five_objective_images_use_matching_validation_examples(c
         assert len(positions) and prediction.isfinite().all() and target.isfinite().all()
         if future:
             assert len(positions) in module.horizons and (positions.diff() == 1).all()
+
+
+@torch.no_grad()
+def test_cls_validation_without_temporal_options_still_logs_diagnostics_with_five_losses(cls_recipe, monkeypatch):
+    cls_recipe.probe = None
+    cls_recipe.loss.temporal_variance = None
+    cls_recipe.eval_visualizations.temporal_diagnostics.enabled = False
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
+    logger = Mock(spec=WandbLogger)
+    module.trainer = SimpleNamespace(
+        val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=0
+    )
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    module.on_validation_epoch_start()
+    module.validation_step(_ten_second_batch(cls_recipe), 0)
+    module.on_validation_epoch_end()
+    assert "val_temporal_variance_loss" not in logged
+    assert "val_temporal_student_effective_rank" in logged
+    assert "val_temporal_diagnostics" not in {call.kwargs["key"] for call in logger.log_image.call_args_list}
+    names = ("alignment", "sigreg", "masked", "future", "waveform")
+    expected = sum(getattr(cls_recipe.loss, name).weight * logged[f"val_{name}_loss"] for name in names)
+    torch.testing.assert_close(logged["val_loss"], expected)
 
 
 @torch.no_grad()
@@ -2909,7 +2967,9 @@ def test_cls_validation_removes_padding_and_uses_raw_temporal_residuals(cls_reci
         module.on_validation_epoch_end()
         assert logged["val_cls_pairs"] == 2
         assert module._component_totals[-1] == views["target_len"][(views["night"] < 2) & ~views["is_crop"]].sum()
-        return {k: logged[f"val_{k}_loss"] for k in vars(cls_recipe.loss)}
+        return {k: logged[f"val_{k}_loss"] for k in vars(cls_recipe.loss)} | {
+            k: v for k, v in logged.items() if k.startswith("val_temporal_") or k.endswith("_sigma_mean")
+        }
 
     before = validate()
     for x in batch["tokens"].values():

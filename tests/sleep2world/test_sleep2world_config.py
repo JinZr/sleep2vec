@@ -1014,6 +1014,8 @@ def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):
     assert cfg.probe == baseline.probe
     assert cfg.loss.alignment.weight == 0.98 and cfg.loss.sigreg.weight == 0.02
     assert cfg.loss.sigreg.num_projections == 256
+    assert cfg.loss.temporal_variance.weight == 0.1 and cfg.loss.temporal_variance.gamma == 0.2
+    assert cfg.eval_visualizations.temporal_diagnostics.enabled
     assert cfg.loss.masked.weight == 1 and cfg.loss.future.weight == 0.25 and cfg.loss.waveform.weight == 0.05
     for plot in ("cls_alignment", "sigreg", "waveform_reconstruction", "masked_prediction", "future_prediction"):
         assert getattr(cfg.eval_visualizations, plot).enabled
@@ -1028,6 +1030,29 @@ def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):
     assert load_finetune_config(path).model.backbone.channel_film
 
 
+def test_cls_temporal_diagnostics_are_independent_of_variance_loss(tmp_path):
+    raw = yaml.safe_load(CLS_PATH.read_text())
+    path = tmp_path / "cls.yaml"
+    del raw["loss"]["temporal_variance"]
+    path.write_text(yaml.safe_dump(raw))
+    cfg = load_pretrain_config(path)
+    assert cfg.loss.temporal_variance is None and cfg.eval_visualizations.temporal_diagnostics.enabled
+    del raw["eval_visualizations"]["temporal_diagnostics"]
+    path.write_text(yaml.safe_dump(raw))
+    cfg = load_pretrain_config(path)
+    assert cfg.loss.temporal_variance is None and not cfg.eval_visualizations.temporal_diagnostics.enabled
+
+
+@pytest.mark.parametrize("block,key", [("loss", "temporal_variance"), ("eval_visualizations", "temporal_diagnostics")])
+def test_temporal_variance_and_diagnostics_require_cls(tmp_path, block, key):
+    raw = yaml.safe_load(TEN_SECOND_PATH.read_text())
+    raw[block][key] = yaml.safe_load(CLS_PATH.read_text())[block][key]
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=f"{block}.{key}"):
+        load_pretrain_config(path)
+
+
 @pytest.mark.parametrize(
     "setting,value,error",
     [
@@ -1039,6 +1064,12 @@ def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):
         ("data.views.single_channel_view_ratio", -0.1, "single_channel_view_ratio"),
         ("loss.alignment.weight", 0, "loss.alignment.weight"),
         ("loss.sigreg.num_projections", 0, "num_projections"),
+        ("loss.temporal_variance", {"gamma": 0.2}, "Missing required key loss.temporal_variance.weight"),
+        ("loss.temporal_variance", {"weight": 0.1}, "Missing required key loss.temporal_variance.gamma"),
+        ("loss.temporal_variance.weight", 0, "loss.temporal_variance.weight"),
+        ("loss.temporal_variance.gamma", -1, "loss.temporal_variance.gamma"),
+        ("loss.temporal_variance.weight", float("nan"), "loss.temporal_variance.weight"),
+        ("loss.temporal_variance.gamma", float("inf"), "loss.temporal_variance.gamma"),
         ("loss.contrastive", {}, "Unknown key loss.contrastive"),
         ("loss.rfp", {}, "Unknown key loss.rfp"),
         ("eval_visualizations.contrastive_heatmap", {"enabled": True}, "contrastive_heatmap"),

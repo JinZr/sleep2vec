@@ -7,6 +7,73 @@ from sleep2world.distributed import get_rank_world_size, is_torch_distributed_re
 from sleep2world.losses import sample_contrastive_pairs, token_info_nce, waveform_difference_error
 
 OBJECTIVES = ("local", "observation", "alignment", "state", "future")
+TEMPORAL_LAGS_SECONDS = (10, 60, 300, 1800)
+
+
+@torch.no_grad()
+def _night_dynamics(states, positions, width):
+    # Participation ratio of the centered covariance, without an eigendecomposition.
+    x = states.double()
+    variance, mean = torch.var_mean(x, dim=0, unbiased=False)
+    centered = x - mean
+    gram = centered.T @ centered if len(x) >= x.size(1) else centered @ centered.T
+    rank = gram.trace().square() / gram.square().sum().clamp_min(torch.finfo(gram.dtype).tiny)
+
+    # Leave holes at masked positions so lag always means elapsed time, not packed slot distance.
+    vectors = torch.stack((x, centered)).float()
+    unit = F.normalize(vectors, dim=-1)
+    if positions is not None:
+        timeline = unit.new_zeros(2, width, unit.size(-1))
+        timeline[:, positions] = unit
+        unit = timeline
+    valid = unit.ne(0).any(-1)
+    values = [torch.stack((variance.sqrt().mean(), rank))]
+    counts = [torch.ones_like(values[0])]
+    for seconds in TEMPORAL_LAGS_SECONDS:
+        lag = seconds // 10
+        pairs = valid[:, :-lag] & valid[:, lag:]
+        dot = (unit[:, :-lag] * unit[:, lag:]).sum(-1)
+        # Only include nights with at least one defined pair for this lag and centering.
+        counts.append(pairs.sum(1))
+        values.append(dot.sum(1) / counts[-1].clamp_min(1))
+    return torch.stack((torch.cat(values), torch.cat(counts) > 0))
+
+
+class TemporalDiagnostics:
+    def __init__(self, device):
+        self.names = ["sigma_mean", "effective_rank"] + [
+            f"{kind}_cosine_{seconds}s" for seconds in TEMPORAL_LAGS_SECONDS for kind in ("raw", "centered")
+        ]
+        self.totals = torch.zeros(2, 2, len(self.names), device=device, dtype=torch.float64)
+        self.loss = torch.zeros(2, device=device, dtype=torch.float64)
+
+    @torch.no_grad()
+    def update(self, student, positions, visible_lengths, teacher, lengths, penalty):
+        if penalty is not None:
+            self.loss[0] += penalty.sum()
+            self.loss[1] += len(penalty)
+        for i, (visible, length) in enumerate(zip(visible_lengths, lengths, strict=True)):
+            self.totals += torch.stack(
+                (
+                    _night_dynamics(student[i, :visible], positions[i, :visible], length),
+                    _night_dynamics(teacher[i, :length], None, length),
+                ),
+                dim=1,
+            )
+
+    def metrics(self):
+        if is_torch_distributed_ready():
+            torch.distributed.all_reduce(self.totals)
+            torch.distributed.all_reduce(self.loss)
+        metrics = {}
+        if self.loss[1]:
+            metrics["val_temporal_variance_loss"] = self.loss[0] / self.loss[1]
+        for role, sums, counts in zip(("student", "teacher"), *self.totals, strict=True):
+            for name, value, count in zip(self.names, sums, counts.tolist(), strict=True):
+                if count:
+                    prefix = "val" if name == "sigma_mean" else "val_temporal"
+                    metrics[f"{prefix}_{role}_{name}"] = value / count
+        return metrics
 
 
 @torch.no_grad()
