@@ -113,7 +113,7 @@ loss:
   alignment:
     weight: 0.98
   sigreg:
-    weight: 0.02
+    weight: 0.002
     num_projections: 256
   # Optional. Set both weight and gamma to penalize low within-night variance.
   temporal_variance:

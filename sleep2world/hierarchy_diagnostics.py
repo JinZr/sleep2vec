@@ -240,9 +240,11 @@ class WaveformDiagnostics:
         return metrics
 
 
-def gradient_metrics(losses, parameters):
+def gradient_metrics(losses, parameters, *, backbone=()):
     params = tuple(p for p in parameters if p.requires_grad)
-    gradients, norms, metrics = {}, {}, {}
+    split = len(params)
+    params += tuple(p for p in backbone if p.requires_grad)
+    gradients, metrics = {}, {}
 
     def dot(left, right):
         # The branches need not use all the same parameters. Missing coordinates contribute zero.
@@ -254,8 +256,14 @@ def gradient_metrics(losses, parameters):
         if loss.requires_grad:
             values = torch.autograd.grad(loss, params, allow_unused=True, retain_graph=True)
             gradients[name] = {i: g.flatten().float() for i, g in enumerate(values) if g is not None}
-        norms[name] = dot(gradients[name], gradients[name]).sqrt()
-        metrics[f"train_grad_norm_{name}"] = norms[name]
-    for a, b in combinations(losses, 2):
-        metrics[f"train_grad_cosine_{a}_{b}"] = dot(gradients[a], gradients[b]) / (norms[a] * norms[b])
+    # One backward pass per objective covers both groups without mixing their gradient scales.
+    for prefix, indices in (("", range(split)), ("backbone_", range(split, len(params)))):
+        if not indices:
+            continue
+        group = {name: {i: g for i, g in grads.items() if i in indices} for name, grads in gradients.items()}
+        norms = {name: dot(g, g).sqrt() for name, g in group.items()}
+        for name, norm in norms.items():
+            metrics[f"train_grad_norm_{prefix}{name}"] = norm
+        for a, b in combinations(losses, 2):
+            metrics[f"train_grad_cosine_{prefix}{a}_{b}"] = dot(group[a], group[b]) / (norms[a] * norms[b])
     return metrics

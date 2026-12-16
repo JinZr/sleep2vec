@@ -2722,6 +2722,7 @@ def test_ten_second_objectives_reach_shared_cnn_and_checkpoint_pools_to_stage_ep
     batch = _ten_second_batch(ten_seconds)
     module._save_gradient_batch(batch)
     _, gradients = module.shared_step(module._gradient_batch, 0, "diagnostic")
+    assert not any("backbone" in key for key in gradients)
     for name in ("masked", "future", "contrastive", "waveform"):
         value = gradients[f"train_grad_norm_{name}"]
         assert torch.isfinite(value) and value > 0
@@ -2816,6 +2817,23 @@ def test_ten_second_validation_ignores_distributed_padding_in_losses_and_teacher
     torch.testing.assert_close(validate(), expected)
 
 
+@pytest.mark.parametrize(
+    "recipe,expected",
+    [("cls_recipe", [1, 10, 20, 30, 40, 50, 60, 250, 500]), ("ten_seconds", [1, 250, 500])],
+)
+def test_gradient_diagnostics_run_once_per_scheduled_optimizer_step(request, monkeypatch, recipe, expected):
+    module = Sleep2worldPretraining(SimpleNamespace(), request.getfixturevalue(recipe))
+    module.trainer = SimpleNamespace(global_step=0)
+    module._gradient_batch = {}
+    observed = []
+    monkeypatch.setattr(module.model_averager, "on_train_batch_end", Mock())
+    monkeypatch.setattr(module, "_log_gradient_diagnostics", lambda: observed.append(module.global_step))
+    for i, step in enumerate([0, 1, 1, 2, 9, 10, 10, 20, 30, 40, 50, 60, 61, 70, 100, 249, 250, 250, 500]):
+        module.trainer.global_step = step
+        module.on_train_batch_end(None, {}, i)
+    assert observed == expected
+
+
 def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, monkeypatch):
     cls_recipe.probe = None
     cls_recipe.loss.contrastive = None
@@ -2834,6 +2852,10 @@ def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, mon
     for name in terms:
         norm = norms[f"train_grad_norm_{name}"]
         assert norm.isfinite() and norm > 0
+        backbone = norms[f"train_grad_norm_backbone_{name}"]
+        assert backbone.isfinite() and backbone > 0
+    assert "train_grad_norm_backbone_contrastive" not in norms
+    assert -1 <= norms["train_grad_cosine_backbone_alignment_sigreg"] <= 1
     with torch.autocast("cpu", dtype=torch.bfloat16):
         loss, logged = module.shared_step(batch, 0, "train")
     assert "train_contrastive_loss" not in logged and "train_contrastive_acc" not in logged
@@ -2848,17 +2870,13 @@ def test_cls_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, mon
 
 def test_cls_token_infonce_reaches_encoder_without_changing_prediction_or_cls_losses(cls_recipe, monkeypatch):
     cls_recipe.probe = None
+    cls_recipe.loss.temporal_variance.gamma = 2.0
     module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
     batch = _ten_second_batch(cls_recipe)
     views = batch["views"]
     views["channel_mask"][:, 0] = ~views["is_crop"]
     views["channel_mask"][:, 1:] = views["is_crop"][:, None]
     cfg = cls_recipe.loss.contrastive
-    module._save_gradient_batch(batch)
-    _, norms = module.shared_step(module._gradient_batch, 0, "diagnostic")
-    assert norms["train_grad_norm_contrastive"].isfinite() and norms["train_grad_norm_contrastive"] > 0
-    encode = Mock(wraps=module.model.encode_views)
-    monkeypatch.setattr(module.model, "encode_views", encode)
     objective = []
 
     def capture(states, sample, temperature):
@@ -2867,6 +2885,24 @@ def test_cls_token_infonce_reaches_encoder_without_changing_prediction_or_cls_lo
         return loss, accuracy
 
     monkeypatch.setattr("sleep2world.sleep2world_modelling.token_info_nce", capture)
+    module._save_gradient_batch(batch)
+    saved = module.model.encoder.embeddings.layer_norm.weight
+    saved.grad = torch.ones_like(saved)
+    _, norms = module.shared_step(module._gradient_batch, 0, "diagnostic")
+    assert torch.equal(saved.grad, torch.ones_like(saved))
+    saved.grad = None
+    assert all(p.grad is None for p in module.parameters())
+    assert norms["train_grad_norm_contrastive"].isfinite() and norms["train_grad_norm_contrastive"] > 0
+    params = [p for p in module.model.encoder.parameters() if p.requires_grad]
+    grads = torch.autograd.grad(cfg.weight * objective.pop(), params, allow_unused=True)
+    expected = torch.cat([g.flatten() for g in grads if g is not None]).norm()
+    assert expected > 0
+    torch.testing.assert_close(norms["train_grad_norm_backbone_contrastive"], expected)
+    angles = [v for k, v in norms.items() if k.startswith("train_grad_cosine_backbone_")]
+    assert len(angles) == 21 and all(-1 <= value <= 1 for value in angles)
+    assert "train_grad_cosine_backbone_temporal_variance_contrastive" in norms
+    encode = Mock(wraps=module.model.encode_views)
+    monkeypatch.setattr(module.model, "encode_views", encode)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         torch.manual_seed(14)
         loss, logs = module.shared_step(batch, 0, "train")

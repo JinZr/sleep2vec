@@ -154,7 +154,11 @@ class Sleep2worldPretraining(pl.LightningModule):
         if (
             self._gradient_batch is not None
             and self.global_step > self._last_diagnostic_step
-            and (self.global_step % 250 == 0 or (self.ten_seconds and self.global_step == 1))
+            and (
+                self.global_step % 250 == 0
+                or (self.ten_seconds and self.global_step == 1)
+                or (self.cls_window and self.global_step <= 60 and self.global_step % 10 == 0)
+            )
         ):
             self._last_diagnostic_step = self.global_step
             self._log_gradient_diagnostics()
@@ -569,7 +573,10 @@ class Sleep2worldPretraining(pl.LightningModule):
             weighted = {name: getattr(self.loss_config, name).weight * value for name, value in terms.items()}
             total_loss = sum(weighted.values())
             if prefix == "diagnostic":
-                return total_loss.detach(), gradient_metrics(weighted, self.model.tokenizer_mapping.parameters())
+                backbone = self.model.encoder.parameters() if self.cls_window else ()
+                return total_loss.detach(), gradient_metrics(
+                    weighted, self.model.tokenizer_mapping.parameters(), backbone=backbone
+                )
             components.update(
                 {
                     f"{key}_loss": value.detach()

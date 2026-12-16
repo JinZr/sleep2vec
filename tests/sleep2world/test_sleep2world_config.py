@@ -1012,7 +1012,7 @@ def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):
     assert cfg.data.train_window_tokens == baseline.data.train_window_tokens
     assert all(getattr(cfg.data.views, key) == value for key, value in vars(baseline.data.views).items())
     assert cfg.probe == baseline.probe
-    assert cfg.loss.alignment.weight == 0.98 and cfg.loss.sigreg.weight == 0.02
+    assert cfg.loss.alignment.weight == 0.98 and cfg.loss.sigreg.weight == 0.002
     assert cfg.loss.sigreg.num_projections == 256
     assert cfg.loss.temporal_variance.weight == 0.1 and cfg.loss.temporal_variance.gamma == 0.2
     assert cfg.eval_visualizations.temporal_diagnostics.enabled

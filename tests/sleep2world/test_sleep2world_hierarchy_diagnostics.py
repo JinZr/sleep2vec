@@ -100,6 +100,12 @@ def test_gradient_cosines_preserve_disconnected_parameters_and_optimizer_gradien
     assert stats["train_grad_cosine_observation_state"] == 0
     assert stats["train_grad_norm_future"] == 0
     assert stats["train_grad_cosine_state_future"].isnan()
+    separate = gradient_metrics(losses, [x], backbone=[y, unused])
+    assert separate["train_grad_norm_local"] == pytest.approx(0.75)
+    assert separate["train_grad_norm_backbone_local"] == pytest.approx(1.0)
+    assert separate["train_grad_cosine_backbone_local_alignment"] == pytest.approx(-1)
+    assert separate["train_grad_norm_backbone_observation"] == 0
+    assert separate["train_grad_cosine_backbone_observation_state"].isnan()
     assert x.grad == 8 and y.grad is None and unused.grad is None
     sum(losses.values()).backward()
     assert x.grad == pytest.approx(6.75)
