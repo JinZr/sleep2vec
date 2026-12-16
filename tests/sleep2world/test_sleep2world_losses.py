@@ -206,3 +206,28 @@ def test_info_nce_normalizes_ignores_invalid_negatives_and_counts_strict_wins():
     observed_loss, observed_acc, correct = token_info_nce(z, sample, 0.5, return_correct=True)
     assert torch.equal(loss, observed_loss) and torch.equal(acc, observed_acc)
     assert correct.tolist() == [True, False]
+
+
+def test_cls_midpoint_alignment_and_side_specific_sigreg_match_complex_reference():
+    from sleep2world.losses import cls_losses
+
+    z = torch.tensor(
+        [[[1.0, 2.0], [0.0, 1.0]], [[2.0, -3.0], [2.0, 0.0]], [[2.0, 2.0], [0.0, 0.0]]], requires_grad=True
+    )
+    directions = torch.tensor([[2.0, 0.0, 3.0], [0.0, 1.0, 4.0]])
+    loss, penalty, projections = cls_losses(z, directions)
+    midpoint = z.mean(dim=1, keepdim=True)
+    torch.testing.assert_close(loss, (z - midpoint).square().mean())
+    t = torch.linspace(0, 3, 17)
+    reference = torch.exp(-t.square() / 2)
+    values = []
+    for side in (0, 1):
+        for direction in directions.T:
+            projection = z[:, side] @ (direction / direction.norm())
+            empirical = torch.exp(1j * projection[:, None] * t).mean(0)
+            values.append(640 * torch.trapezoid(reference * (empirical - reference).abs().square(), t))
+    torch.testing.assert_close(penalty, torch.stack(values).mean())
+    torch.testing.assert_close(projections[:, :, 2], z[:, :, 0] * 0.6 + z[:, :, 1] * 0.8)
+    for objective in (loss, penalty):
+        grad = torch.autograd.grad(objective, z)[0]
+        assert grad.isfinite().all() and grad.abs().sum((0, 2)).gt(0).all()

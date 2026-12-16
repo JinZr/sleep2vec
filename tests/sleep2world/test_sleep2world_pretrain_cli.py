@@ -281,3 +281,21 @@ def test_wandb_hides_details_without_filtering_metric_history():
     assert {call.args[0] for call in run.define_metric.call_args_list} == {sections.get(key, key) for key in details}
     for call in run.define_metric.call_args_list:
         assert call.kwargs == dict(step_metric="trainer/global_step", step_sync=True, hidden=True)
+
+
+def test_wandb_groups_five_cls_losses_with_their_images():
+    run = Mock()
+    logger = pretrain.PretrainWandbLogger(experiment=run, cls_objectives=True)
+    for section, objective, image in (
+        ("Alignment", "alignment", "cls_alignment"),
+        ("SIGReg", "sigreg", "sigreg"),
+        ("Waveform", "waveform", "waveform_reconstruction"),
+        ("Infill", "masked", "masked_prediction"),
+        ("Future", "future", "future_prediction"),
+    ):
+        metrics = {f"train_{objective}_loss": 1.0, f"val_{objective}_loss": 2.0, f"val_{image}": [Mock()]}
+        logger.log_metrics(metrics, step=3)
+        run.log.assert_called_with(
+            {**{f"{section}/{key}": value for key, value in metrics.items()}, "trainer/global_step": 3}
+        )
+    run.define_metric.assert_not_called()

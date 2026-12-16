@@ -5,7 +5,7 @@ from torch import nn
 
 
 class ChannelSetFusion(nn.Module):
-    def __init__(self, feature_dim: int, num_channels: int):
+    def __init__(self, feature_dim: int, num_channels: int, *, film_shape=None):
         super().__init__()
         self.query = nn.Parameter(torch.empty(feature_dim))
         self.key_norm = nn.LayerNorm(feature_dim)
@@ -13,6 +13,12 @@ class ChannelSetFusion(nn.Module):
         self.channel_embedding = nn.Embedding(num_channels, feature_dim)
         self.output_norm = nn.LayerNorm(feature_dim)
         nn.init.normal_(self.query, std=feature_dim**-0.5)
+        self.channel_film = None if film_shape is None else nn.Parameter(torch.zeros(num_channels, *film_shape))
+
+    def modulation(self, channel_mask):
+        # Average the selected channels' per-layer (scale delta, shift) pairs.
+        weights = channel_mask.to(self.channel_film.dtype) / channel_mask.sum(1, keepdim=True)
+        return (weights @ self.channel_film.flatten(1)).view(len(weights), *self.channel_film.shape[1:])
 
     def single_channel(self, tokens):
         # With one visible channel its softmax weight is exactly one.

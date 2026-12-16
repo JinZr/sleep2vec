@@ -39,8 +39,18 @@ class PretrainWandbLogger(WandbLogger):
         "val_pred_skill_vs_night_mean",
     }
 
-    def __init__(self, **kwargs):
+    _objectives = {
+        "alignment": "Alignment",
+        "cls": "Alignment",
+        "sigreg": "SIGReg",
+        "waveform": "Waveform",
+        "masked": "Infill",
+        "future": "Future",
+    }
+
+    def __init__(self, *, cls_objectives=False, **kwargs):
         super().__init__(**kwargs)
+        self._cls_objectives = cls_objectives
         self._hidden = set()
 
     @rank_zero_only
@@ -50,6 +60,10 @@ class PretrainWandbLogger(WandbLogger):
             name = raw.split("/", 1)[-1] if not raw.startswith(("train_", "val_")) else raw
             # Keep one W&B section per role, without changing Lightning or CSV metric keys.
             key = raw
+            if self._cls_objectives and raw.startswith(("train_", "val_")):
+                section = self._objectives.get(raw.split("_", 2)[1])
+                if section:
+                    key = f"{section}/{raw}"
             if name.startswith(("val_forecast_", "val_pred_skill")) or (
                 name.startswith("val_probe_") and any(part in name for part in ("_forecast", "_lead", "_matched"))
             ):
@@ -61,6 +75,7 @@ class PretrainWandbLogger(WandbLogger):
             grouped[key] = value
             if (
                 key.startswith("Gradients/")
+                or (self._cls_objectives and key != raw and name.endswith("_loss"))
                 or key in self._hidden
                 or raw in self._overview
                 or not isinstance(value, (float, int, torch.Tensor))
@@ -147,6 +162,7 @@ def sleep2world_pretrain(args, *, adapt_config=None):
         save_dir=str(exp_dir),
         id=run_name if args.ckpt_path else None,
         resume="allow" if args.ckpt_path else None,
+        **({"cls_objectives": config.model.projection.name == "cls"} if adapt_config is None else {}),
     )
     # No logged validation metric reliably ranks representation quality: val_pred_skill fell as downstream probes rose.
     # Keep every epoch and train for the full --epochs.

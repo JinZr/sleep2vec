@@ -48,6 +48,26 @@ Only visible samples set the local waveform mean and scale. The waveform head us
 
 The stage probe and matching encoder-only finetuning average consecutive triples before reading 30-second labels. The event probes read ten one-second labels per token. Five-minute prediction probes use 180 history tokens and 30 forecast tokens, with cutoffs on 30-second boundaries. The standalone codebook and predictor workflows still require 30-second checkpoints.
 
+### Ten-second states with read-only CLS
+
+The [CLS recipe](../configs/sleep2world/sleep2world_cls_10s_pretrain.yaml) uses `model.projection.name: cls`, `model.backbone.channel_film: true` and `model.cross_modal: false`. It keeps the three-hour training interval, full validation nights and the 10-second grid. Each Sundial2 tokenizer receives a third of a 30-second record. Each RoFormer layer applies a learned scale and shift initialized to the identity. Mixed views average the FiLM parameters of their visible channels. Matching downstream encoders also need `channel_film: true`.
+
+Each night contributes one synchronized pair of different channels for a short window (`data.views.cls_window_tokens: 6`). Each channel has independent 1–3 second gaps per token. Visible samples set the local mean and scale. The two channels run separately through the same encoder. A learned CLS query pools each side's final time states by attention. No time state reads CLS. Nights with only one channel contribute waveform and temporal targets but no pair.
+
+| Required loss | Initial weight | Supervision | W&B section and validation plot |
+| --- | ---: | --- | --- |
+| `alignment` | 0.98 | Mean squared difference between synchronized CLS projections divided by four | Alignment · directed channel-pair error and pair counts |
+| `sigreg` | 0.02 | Compare each side's projected distribution with a standard Gaussian | SIGReg · projection histograms and median within-direction SD |
+| `waveform` | 0.05 | Decode each short-window time state to its own channel. Apply smooth L1 to hidden samples and first differences, including gap edges | Waveform · examples, gap detail and channel metrics |
+| `masked` | 1 | Predict the fused EMA states at missing positions in the long window, masking 15–20% in blocks of 10–60 seconds | Infill · student and teacher features at gaps plus absolute error |
+| `future` | 0.25 | Predict a complete 30-second, 1-, 2- or 5-minute block from a clean, independently encoded history | Future · student and teacher trajectories plus absolute error by lead |
+
+The first two terms follow [LingSante-Pulse, Appendix A.4](https://arxiv.org/html/2611.27206v1#A1.SS4). The two sides use separate batch statistics over valid pairs gathered across ranks, with no affine transform or running averages. A shared 1024 → 512 → 256 MLP projects both sides. SIGReg uses 256 random directions, a reference count of 320 and 17 integration points from 0 to 3. With fewer than two pairs both terms contribute zero. Validation recomputes them over all real validation pairs using fixed directions. The fixed two-night tokenizer gradient diagnostic uses only those two nights for normalization, so its magnitudes can differ substantially from the training batch. This recipe uses neither negative pairs nor random-feature prediction.
+
+The long views share the student weights with the short views. They use raw inputs, sampled single channels or groups, and dynamic chunk attention. The teacher sees every available channel over the supplied interval with full attention. Both temporal losses and the Copy and night-mean references use smooth L1 in the original embedding units. The `sigma_floor` threshold only counts low-variation teacher coordinates. Compare these losses and skills within this recipe. Earlier runs scaled residuals by temporal standard deviation.
+
+The optional `eval_visualizations` switches are `cls_alignment`, `sigreg`, `waveform_reconstruction`, `masked_prediction` and `future_prediction`, each with an `enabled` field. The template enables all five. Independent teacher probes still score breath, heartbeat and EEG with full and causal attention. Each five-minute predictor probe compares one source-to-fused forecast with that source's Copy baseline. These probes do not update the encoder.
+
 ## Backbone change
 
 The RoFormer accepts optional absolute `position_ids` of shape `[batch, length]`. Each row can retain different time steps while preserving their original rotary positions. Omitting the IDs uses the original consecutive positions.

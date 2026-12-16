@@ -2630,14 +2630,24 @@ def test_cross_modal_cnn_reuses_student_views_for_both_predictions_under_autocas
 
 @pytest.fixture
 def ten_seconds(tmp_path):
-    source = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_cross_modal_10s_pretrain.yaml"
+    return _small_ten_second_config(tmp_path, "cross_modal")
+
+
+@pytest.fixture
+def cls_recipe(tmp_path):
+    return _small_ten_second_config(tmp_path, "cls")
+
+
+def _small_ten_second_config(tmp_path, recipe):
+    source = Path(__file__).resolve().parents[2] / f"configs/sleep2world/sleep2world_{recipe}_10s_pretrain.yaml"
     raw = yaml.safe_load(source.read_text())
     model = raw["model"]
     model["channels"] = model["channels"][:3]
     model["channels"][2]["input_dim"] = 240
     for ch in model["channels"]:
         ch["tokenizer"]["out_dim"] = 8
-        ch["tokenizer"]["kwargs"]["local_dim"] = 8
+        if recipe == "cross_modal":
+            ch["tokenizer"]["kwargs"]["local_dim"] = 8
     model["backbone"].update(
         hidden_size=12,
         num_hidden_layers=1,
@@ -2649,9 +2659,13 @@ def ten_seconds(tmp_path):
     raw["data"].update(max_tokens=40, train_window_tokens=90)
     raw["data"]["views"].update(crop_tokens=[10, 10], crop_start_at_zero_ratio=1)
     raw["probe"]["predictor"].update(context_tokens=30, train_targets_per_night=32)
-    raw["loss"]["contrastive"].update(
-        anchors_per_night=4, within_night_negatives=2, cross_night_negatives=3, guard_band_tokens=1
-    )
+    if recipe == "cls":
+        raw["data"]["views"]["channel_groups"] = {"all": [ch["name"] for ch in model["channels"]]}
+        raw["loss"]["sigreg"]["num_projections"] = 16
+    else:
+        raw["loss"]["contrastive"].update(
+            anchors_per_night=4, within_night_negatives=2, cross_night_negatives=3, guard_band_tokens=1
+        )
     path = tmp_path / "short.yaml"
     path.write_text(yaml.safe_dump(raw))
     return load_pretrain_config(path)
@@ -2799,3 +2813,137 @@ def test_ten_second_validation_ignores_distributed_padding_in_losses_and_teacher
     for raw in batch["tokens"].values():
         raw[-batch["length"][-1] :] = 0
     torch.testing.assert_close(validate(), expected)
+
+
+def test_cls_five_losses_reach_the_encoder_without_teacher_or_infonce(cls_recipe, monkeypatch):
+    cls_recipe.probe = None
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe)
+    batch = _ten_second_batch(cls_recipe)
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.sample_contrastive_pairs", Mock(side_effect=AssertionError))
+    module._save_gradient_batch(batch)
+    # Rank zero runs this check alone. It cannot wait for the other ranks.
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.is_torch_distributed_ready", lambda: True)
+    _, norms = module.shared_step(module._gradient_batch, 0, "diagnostic")
+    monkeypatch.setattr("sleep2world.sleep2world_modelling.is_torch_distributed_ready", lambda: False)
+    terms = vars(cls_recipe.loss)
+    for name in terms:
+        norm = norms[f"train_grad_norm_{name}"]
+        assert norm.isfinite() and norm > 0
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss, logged = module.shared_step(batch, 0, "train")
+    assert "train_contrastive_loss" not in logged and "train_contrastive_acc" not in logged
+    torch.testing.assert_close(loss, sum(cfg.weight * logged[f"train_{name}_loss"] for name, cfg in terms.items()))
+    loss.backward()
+    for param in (module.model.proj_head.query, module.model.fusion.channel_film):
+        assert param.grad.isfinite().all() and param.grad.abs().sum() > 0
+    for part in (module.model.encoder, module.model.waveform_heads, module.model.predictor):
+        assert any(p.grad is not None and p.grad.isfinite().all() and p.grad.norm() > 0 for p in part.parameters())
+    assert all(p.grad is None for p in module.ema_model.parameters())
+
+
+@torch.no_grad()
+def test_cls_probes_and_five_objective_images_use_matching_validation_examples(cls_recipe, monkeypatch):
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
+    batch = _ten_second_batch(cls_recipe)
+    logger = Mock(spec=WandbLogger)
+    module.trainer = SimpleNamespace(
+        val_dataloaders=None, loggers=[logger], global_rank=0, current_epoch=0, global_step=9
+    )
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    module.on_train_epoch_start()
+    module.shared_step(batch, 0, "train")
+    module.on_validation_epoch_start()
+    module.validation_step(batch, 0)
+    module.on_validation_epoch_end()
+    images = {c.kwargs["key"] for c in logger.log_image.call_args_list}
+    assert {
+        "val_cls_alignment",
+        "val_sigreg",
+        "val_masked_prediction",
+        "val_future_prediction",
+        "val_waveform_reconstruction",
+        "val_waveform_zoom",
+        "val_waveform_metrics",
+        "val_forecast_respiratory_onset",
+        "breath/val_probe_event_timeline",
+    } <= images
+    for source in ("breath", "heartbeat", "eeg_original"):
+        assert f"{source}/val_probe_stage5_macro_f1" in logged
+        assert f"{source}/val_probe_ah_event_chunk1_auprc" in logged
+        key = f"val_forecast_respiratory_onset_5min_{source}_"
+        assert key + "to_fused_night_auprc" in logged and key + "copy_night_auprc" in logged
+        assert key + "to_breath_night_auprc" not in logged
+    assert logged["val_cls_pairs"] == 3
+    assert "val_contrastive_loss" not in logged
+    pooled, _ = module.model.encode_local_views(batch, module.cls_window)
+    var, mean = torch.var_mean(pooled, dim=0, unbiased=False)
+    projected = module.model.proj_head((pooled - mean) / (var + 1e-5).sqrt())
+    torch.testing.assert_close(logged["val_alignment_loss"], F.mse_loss(projected[:, 0], projected[:, 1]) / 4)
+    expected = sum(cfg.weight * logged[f"val_{name}_loss"] for name, cfg in vars(cls_recipe.loss).items())
+    torch.testing.assert_close(logged["val_loss"], expected)
+    assert expected.isfinite()
+    for future, (prediction, target, positions) in module._prediction_examples.items():
+        assert len(positions) and prediction.isfinite().all() and target.isfinite().all()
+        if future:
+            assert len(positions) in module.horizons and (positions.diff() == 1).all()
+
+
+@torch.no_grad()
+def test_cls_validation_removes_padding_and_uses_raw_temporal_residuals(cls_recipe, monkeypatch):
+    cls_recipe.probe = None
+    cls_recipe.eval_visualizations.probe_event_timeline.enabled = False
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
+    sampler = DistributedSampler(range(5), num_replicas=2, rank=1, shuffle=False)
+    module.trainer = SimpleNamespace(
+        val_dataloaders=SimpleNamespace(sampler=sampler), loggers=[], global_rank=1, current_epoch=0
+    )
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    batch = _ten_second_batch(cls_recipe)
+    views = batch["views"]
+
+    def validate():
+        module.on_validation_epoch_start()
+        module.validation_step(batch, 0)
+        module.on_validation_epoch_end()
+        assert logged["val_cls_pairs"] == 2
+        assert module._component_totals[-1] == views["target_len"][(views["night"] < 2) & ~views["is_crop"]].sum()
+        return {k: logged[f"val_{k}_loss"] for k in vars(cls_recipe.loss)}
+
+    before = validate()
+    for x in batch["tokens"].values():
+        x[-batch["length"][-1] :].normal_(0, 30)
+    module.prediction_cfg.sigma_floor = 1000
+    after = validate()
+    torch.testing.assert_close(before, after)
+    assert logged["val_teacher_sigma_floor_frac"] == 1
+    h = views["target_horizon"]
+    mean = torch.stack(
+        [logged[f"val_pred_loss_h{k}"] for k in module.horizons if (h[views["night"] < 2] == k).any()]
+    ).mean()
+    torch.testing.assert_close(after["future"], mean)
+
+
+@torch.no_grad()
+def test_cls_epoch_uses_paired_nights_across_batches_and_handles_single_channel_nights(cls_recipe, monkeypatch):
+    cls_recipe.probe = None
+    cls_recipe.eval_visualizations.probe_event_timeline.enabled = False
+    module = Sleep2worldPretraining(SimpleNamespace(), cls_recipe).eval()
+    names = list(module.model.tokenizer_mapping)
+    samples = _samples(cls_recipe, lengths=(32, 30, 31), available=[names[:1], names[1:], names[:2]])
+    logged = {}
+    monkeypatch.setattr(module, "log_dict", lambda values, **kwargs: logged.update(values))
+    module.on_validation_epoch_start()
+    pairs = []
+    for index, sample in enumerate(samples):
+        batch = collate_nights([sample], names, ViewGenerator(cls_recipe.data.views, names), deterministic=True)
+        module.validation_step(batch, index)
+        if index:
+            pairs.append(module.model.encode_local_views(batch, module.cls_window)[0])
+    module.on_validation_epoch_end()
+    assert logged["val_cls_pairs"] == 2
+    expected, _, _ = module._cls_objectives(torch.cat(pairs), training=False)
+    for term, value in expected.items():
+        assert value > 0
+        torch.testing.assert_close(logged[f"val_{term}_loss"], value)

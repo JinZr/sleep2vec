@@ -97,6 +97,8 @@ def validate_checkpoint_channels(checkpoint, model_config) -> None:
 
 def checkpoint_model_config(model_config):
     stored = asdict(model_config)
+    if not stored["backbone"]["channel_film"]:
+        del stored["backbone"]["channel_film"]
     if stored["backbone"]["token_seconds"] == 30:
         del stored["backbone"]["token_seconds"]
     if not stored.get("cross_modal"):
@@ -114,6 +116,7 @@ def _checkpoint_backbone(checkpoint):
         "chunk_tokens": None,
         "hierarchy": None,
         "token_seconds": 30,
+        "channel_film": False,
         **checkpoint["model_config"]["backbone"],
     }
 
@@ -280,7 +283,7 @@ def _load_pretrain_init_state(module, ckpt_path, ckpt, filtered_state_dict, used
     loadable_keys = filtered_state_dict.keys() & target_keys
     missing_rows = []
     unexpected_rows = []
-    for key in (_CHANNEL_EMBEDDING, "predictor.target_channel_embedding.weight"):
+    for key in (_CHANNEL_EMBEDDING, "fusion.channel_film", "predictor.target_channel_embedding.weight"):
         if key not in filtered_state_dict or key not in target_state:
             continue
         # The encoder builds its ModuleDict in config order and stacks channels in that same order.

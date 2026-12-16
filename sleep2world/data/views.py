@@ -3,7 +3,13 @@ import math
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from sleep2world.config import HierarchicalViewsConfig, MaskedViewsConfig, TenSecondViewsConfig, ViewsConfig
+from sleep2world.config import (
+    CLSViewsConfig,
+    HierarchicalViewsConfig,
+    MaskedViewsConfig,
+    TenSecondViewsConfig,
+    ViewsConfig,
+)
 
 
 def _randint(low, high, generator):
@@ -108,7 +114,10 @@ class ViewGenerator:
         crop_ends = []
         hierarchical = isinstance(cfg, HierarchicalViewsConfig)
         ten_seconds = isinstance(cfg, TenSecondViewsConfig)
+        cls = isinstance(cfg, CLSViewsConfig)
         waveform_masks = []
+        cls_pairs = []
+        cls_starts = []
         paired = self.channel_groups is None
         if paired and (available_channel_mask.sum(1) < 2).any():
             raise ValueError("model.cross_modal requires at least two available channels per night.")
@@ -206,11 +215,22 @@ class ViewGenerator:
                 crop_ends.append(end)
             if ten_seconds:
                 # Sample last so local waveform gaps do not change any temporal view.
+                mask_shape = (n, 1)
+                if cls:
+                    pair = present[torch.randperm(len(present), generator=generator)[:2]]
+                    # Keep single-channel nights for reconstruction and flag their repeated pair below.
+                    cls_pairs.append(pair.expand(2))
+                    cls_starts.append(_randint(0, max(0, n - cfg.cls_window_tokens), generator))
+                    # The two channels share a time window but cannot align via identical gaps.
+                    mask_shape = (2, cfg.cls_window_tokens, 1)
                 lo, hi = cfg.waveform_mask_seconds
-                sizes = torch.randint(lo, hi + 1, (n, 1), generator=generator)
-                starts = (torch.rand(n, 1, generator=generator) * (10 - sizes + 1)).long()
+                sizes = torch.randint(lo, hi + 1, mask_shape, generator=generator)
+                starts = (torch.rand(mask_shape, generator=generator) * (10 - sizes + 1)).long()
                 seconds = torch.arange(10)
-                waveform_masks.append((seconds >= starts) & (seconds < starts + sizes))
+                gaps = (seconds >= starts) & (seconds < starts + sizes)
+                if cls:
+                    gaps[:, n:] = False
+                waveform_masks.append(gaps)
 
         view_type = torch.arange(views_per_night).repeat(len(length))
         views = {
@@ -236,6 +256,11 @@ class ViewGenerator:
             views["channel_mask"] = torch.stack(channel_masks)
         if ten_seconds:
             views["waveform_mask"] = pad_sequence(waveform_masks, batch_first=True)
+        if cls:
+            channels = torch.stack(cls_pairs)
+            views["cls_channels"] = channels
+            views["cls_valid"] = channels[:, 0] != channels[:, 1]
+            views["cls_start"] = torch.tensor(cls_starts)
         if hierarchical:
             views["local_mask"] = torch.stack(local_masks)
             views["view_type"] = view_type

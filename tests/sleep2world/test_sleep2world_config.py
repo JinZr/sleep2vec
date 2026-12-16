@@ -18,6 +18,7 @@ from utils.check_configs import check_config_file
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_large_pretrain.yaml"
 TEN_SECOND_PATH = CONFIG_PATH.with_name("sleep2world_cross_modal_10s_pretrain.yaml")
+CLS_PATH = CONFIG_PATH.with_name("sleep2world_cls_10s_pretrain.yaml")
 CODEBOOK_PATH = CONFIG_PATH.with_name("sleep2world_large_codebook.yaml")
 PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_continuous.yaml")
 AR_PREDICTOR_PATH = CONFIG_PATH.with_name("sleep2world_predictor_ar_k256.yaml")
@@ -998,6 +999,62 @@ def test_ten_second_recipe_preserves_recording_schema_and_probe_duration():
     assert cfg.loss.contrastive.guard_band_tokens * seconds == 300
     assert cfg.loss.future.weight == 1 and cfg.loss.masked.weight == cfg.loss.contrastive.weight == 0.25
     assert cfg.loss.waveform.weight == 0.05 and cfg.eval_visualizations.waveform_reconstruction.enabled
+
+
+def test_cls_recipe_keeps_temporal_coverage_and_offline_encoder(tmp_path):
+    check_config_file(CLS_PATH)
+    cfg = load_pretrain_config(CLS_PATH)
+    baseline = load_pretrain_config(TEN_SECOND_PATH)
+    assert cfg.model.projection.name == "cls" and cfg.model.backbone.channel_film
+    assert not cfg.model.cross_modal and not baseline.model.backbone.channel_film
+    assert all(ch.tokenizer.name == "sundial2" for ch in cfg.model.channels)
+    assert cfg.data.views.cls_window_tokens * cfg.model.backbone.token_seconds == 60
+    assert cfg.data.train_window_tokens == baseline.data.train_window_tokens
+    assert all(getattr(cfg.data.views, key) == value for key, value in vars(baseline.data.views).items())
+    assert cfg.probe == baseline.probe
+    assert cfg.loss.alignment.weight == 0.98 and cfg.loss.sigreg.weight == 0.02
+    assert cfg.loss.sigreg.num_projections == 256
+    assert cfg.loss.masked.weight == 1 and cfg.loss.future.weight == 0.25 and cfg.loss.waveform.weight == 0.05
+    for plot in ("cls_alignment", "sigreg", "waveform_reconstruction", "masked_prediction", "future_prediction"):
+        assert getattr(cfg.eval_visualizations, plot).enabled
+    assert not cfg.eval_visualizations.contrastive_heatmap.enabled
+
+    model = yaml.safe_load(CLS_PATH.read_text())["model"]
+    del model["backbone"]["chunk_attention"]
+    raw = yaml.safe_load(FINETUNE_PATH.read_text())
+    raw["model"].update(backbone=model["backbone"], channels=model["channels"])
+    path = tmp_path / "offline.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    assert load_finetune_config(path).model.backbone.channel_film
+
+
+@pytest.mark.parametrize(
+    "setting,value,error",
+    [
+        ("model.backbone.channel_film", "true", "channel_film"),
+        ("model.backbone.channel_film", False, "channel_film"),
+        ("model.cross_modal", True, "cross_modal"),
+        ("data.views.cls_window_tokens", 0, "cls_window_tokens"),
+        ("data.views.cls_window_tokens", 1081, "cls_window_tokens"),
+        ("data.views.single_channel_view_ratio", -0.1, "single_channel_view_ratio"),
+        ("loss.alignment.weight", 0, "loss.alignment.weight"),
+        ("loss.sigreg.num_projections", 0, "num_projections"),
+        ("loss.contrastive", {}, "Unknown key loss.contrastive"),
+        ("loss.rfp", {}, "Unknown key loss.rfp"),
+        ("eval_visualizations.contrastive_heatmap", {"enabled": True}, "contrastive_heatmap"),
+    ],
+)
+def test_cls_recipe_rejects_conflicting_branches_and_invalid_scales(tmp_path, setting, value, error):
+    raw = yaml.safe_load(CLS_PATH.read_text())
+    block = raw
+    *parents, name = setting.split(".")
+    for key in parents:
+        block = block[key]
+    block[name] = value
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    with pytest.raises(ValueError, match=error):
+        load_pretrain_config(path)
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,24 @@ from sleep2world.config import ProjectionConfig
 from sleep2world.registry import get_projection_builder, register_projection
 
 
+@register_projection("cls")
+class CLSProjectionHead(nn.Module):
+    def __init__(self, in_dim, hidden_dim, out_dim):
+        super().__init__()
+        self.query = nn.Parameter(torch.empty(in_dim))
+        nn.init.normal_(self.query, std=in_dim**-0.5)
+        self.mlp = nn.Sequential(nn.Linear(in_dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, out_dim))
+
+    def pool(self, states, valid):
+        # Read the local time states without introducing a token they could attend to.
+        scores = states @ self.query
+        weights = scores.masked_fill(~valid, -torch.inf).softmax(dim=1)
+        return (states * weights.unsqueeze(-1)).sum(dim=1)
+
+    def forward(self, normalized):
+        return self.mlp(normalized)
+
+
 @register_projection("simclr")
 class SimCLRProjectionHead(nn.Module):
     def __init__(self, in_dim: int, hidden_dim: int = 2048, out_dim: int = 128):
@@ -55,4 +73,4 @@ def build_projection_head(cfg: ProjectionConfig, *, in_dim: int) -> nn.Module | 
     return builder(**kwargs)
 
 
-__all__ = ["SimCLRProjectionHead", "build_projection_head"]
+__all__ = ["CLSProjectionHead", "SimCLRProjectionHead", "build_projection_head"]

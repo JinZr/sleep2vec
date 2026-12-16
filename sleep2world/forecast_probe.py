@@ -30,7 +30,7 @@ def sample_targets(ids, lengths, config, *, val_seed, train_epoch):
     return indices
 
 
-def _forecast_history(teacher, inputs, night, target, config, lead):
+def _forecast_history(teacher, inputs, night, target, config, lead, *, channel_mask=None):
     # Only token-local inputs are shared with the full-night pass. Re-encode each history independently.
     h = config.context_tokens
     chunk = 1 if config.attention == "causal" else None
@@ -38,7 +38,11 @@ def _forecast_history(teacher, inputs, night, target, config, lead):
     visible = end + torch.arange(1 - h, 1, device=inputs.device)
     future = end + torch.arange(1, lead + 1, device=inputs.device)
     hidden = teacher.encode_inputs(
-        inputs[night[:, None], visible], visible, torch.ones_like(visible, dtype=torch.bool), chunk
+        inputs[night[:, None], visible],
+        visible,
+        torch.ones_like(visible, dtype=torch.bool),
+        chunk,
+        channel_mask=channel_mask,
     )
     return hidden, visible, torch.full_like(night, h), future, torch.full_like(night, lead)
 
@@ -339,17 +343,19 @@ def clinical_targets(batch, night, target, config):
 
 
 class ClinicalForecastProbe:
-    def __init__(self, probe_config, val_seed, *, plot=False):
+    def __init__(self, probe_config, val_seed, *, plot=False, fused=False):
         self.cfg = probe_config.predictor
         self.tasks = self.cfg.tasks
         self.channels = probe_config.input_channels
+        self.destinations = ["fused"] if fused else self.channels
+        self.fused = fused
         self.val_seed = val_seed
         self.plot = plot
 
     def reset(self, device, hidden_size):
         self.stats = {}
         for source in self.channels:
-            for dest in [None, *self.channels]:
+            for dest in [None, *self.destinations]:
                 for task in self.tasks:
                     gram = torch.zeros(hidden_size + 1, hidden_size + 1, device=device, dtype=torch.float64)
                     self.stats[source, dest, task] = gram, gram.new_zeros(1, hidden_size + 1)
@@ -359,15 +365,23 @@ class ClinicalForecastProbe:
         self.stats.clear()
         self.records = []
 
-    def _features(self, teacher, inputs, night, target):
-        parts = {dest: [] for dest in [None, *self.channels]}
+    def _features(self, teacher, inputs, night, target, *, source=None):
+        parts = {dest: [] for dest in [None, *self.destinations]}
         names = list(teacher.tokenizer_mapping)
         for rows, positions in zip(night.split(128), target.split(128), strict=True):
-            history = _forecast_history(teacher, inputs, rows, positions, self.cfg, self.cfg.window_tokens)
+            mask = None
+            if self.fused:
+                mask = F.one_hot(torch.full_like(rows, names.index(source)), len(names)).bool()
+            history = _forecast_history(
+                teacher, inputs, rows, positions, self.cfg, self.cfg.window_tokens, channel_mask=mask
+            )
             parts[None].append(history[0][:, -1].clone())
-            for dest in self.channels:
-                channel = torch.full_like(rows, names.index(dest))
-                block = teacher.predictor(*history, target_channel=channel)
+            for dest in self.destinations:
+                if self.fused:
+                    block = teacher.predictor(*history)
+                else:
+                    channel = torch.full_like(rows, names.index(dest))
+                    block = teacher.predictor(*history, target_channel=channel)
                 parts[dest].append(block.float().mean(1))
         return {dest: torch.cat(rows) for dest, rows in parts.items()}
 
@@ -379,7 +393,7 @@ class ClinicalForecastProbe:
         night, target, sizes = windows
         labels = clinical_targets(batch, night, target, self.cfg)
         values = dict(labels)
-        for dest, hidden in self._features(teacher, inputs, night, target).items():
+        for dest, hidden in self._features(teacher, inputs, night, target, source=source).items():
             x = F.pad(hidden.double(), (0, 1), value=1)
             for task, y in labels.items():
                 key = source, dest, task
@@ -411,7 +425,7 @@ class ClinicalForecastProbe:
                 prefix = f"val_forecast_{task}_5min_{source}_"
                 metrics[prefix + "windows"] = int(valid.sum())
                 scores = {"copy": data[None, task][valid]}
-                scores.update({f"to_{dest}": data[dest, task][valid] for dest in self.channels})
+                scores.update({f"to_{dest}": data[dest, task][valid] for dest in self.destinations})
                 if task in ("stage_transition", "respiratory_onset"):
                     metrics.update(_event_metrics(truth, scores, nights[valid], prefix, prefix))
                     if task == "respiratory_onset":

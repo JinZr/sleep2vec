@@ -6,7 +6,7 @@ import torch
 
 from sleep2world import hierarchy_diagnostics
 from sleep2world.hierarchy_diagnostics import SlotDiagnostics, WaveformDiagnostics, gradient_metrics
-from sleep2world.visualization import hierarchy
+from sleep2world.visualization import cls, hierarchy
 
 
 def test_slot_statistics_ignore_padding_and_between_night_offsets(monkeypatch):
@@ -180,3 +180,42 @@ def test_waveform_metrics_keep_channel_order_signed_skill_and_undefined_values(m
     assert [p.get_width() for p in diff.patches] == [0.1, 0.3]
     assert [t.get_text() for t in ratio.texts] == ["—", "1.3"]
     assert [t.get_text() for t in skill.texts] == ["-25.0%", "+12.5%"]
+
+
+def test_cls_alignment_plot_keeps_pair_counts_and_distinguishes_exact_matches_from_missing(monkeypatch):
+    monkeypatch.setattr(cls, "_rgb", lambda fig: fig)
+    projected = torch.tensor([[[2, 2], [2, 2]], [[0, 0], [2, 0]], [[0, 0], [2, 2]]], dtype=torch.float32)
+    channels = torch.tensor([[0, 1], [1, 0], [1, 0]])
+    ax = cls.cls_alignment_image(projected, channels, ["breath", "heartbeat"]).axes[0]
+    matrix = ax.images[0].get_array()
+    assert matrix.mask.diagonal().all()
+    assert matrix[0, 1] == 0 and matrix[1, 0] == 0.75
+    assert [t.get_text() for t in ax.texts] == ["—\nn=0", "0\nn=1", "0.75\nn=2", "—\nn=0"]
+
+
+def test_sigreg_plot_uses_both_views_and_keeps_tail_probability(monkeypatch):
+    monkeypatch.setattr(cls, "_rgb", lambda fig: fig)
+    projected = torch.tensor([[[-1, 1], [-6, 1]], [[-1, 1], [1, 6]]], dtype=torch.float32)
+    left, right = cls.sigreg_image(projected).axes
+    assert left.get_title().endswith("0.00")
+    assert right.get_title().endswith("3.00")
+    for ax, mass in ((left, 1), (right, 0.5)):
+        histogram = ax.patches[0].get_data()
+        assert histogram.values @ np.diff(histogram.edges) == pytest.approx(mass)
+        assert ax.lines[0].get_ydata().max() == pytest.approx(1 / math.sqrt(2 * math.pi))
+
+
+def test_prediction_plots_keep_gaps_shared_scale_and_all_feature_errors(monkeypatch):
+    monkeypatch.setattr(cls, "_rgb", lambda fig: fig)
+    target = torch.zeros(2, 33)
+    prediction = target.clone()
+    target[:, 0] = torch.tensor([1, 2])
+    prediction[1, -1] = 31
+    for future, positions, times in ((False, [40, 43], [405, 435]), (True, [40, 41], [5, 15])):
+        axes = cls.prediction_image(prediction, target, torch.tensor(positions), future=future, token_seconds=10).axes
+        teacher, student = (ax.images[0] for ax in axes[:2])
+        assert teacher.get_clim() == student.get_clim() == (-2, 2)
+        np.testing.assert_allclose(teacher.get_array()[0, [0, -1]], [1, 2])
+        if not future:
+            assert student.get_array().mask[:, 1:3].all()
+        np.testing.assert_allclose(axes[2].collections[0].get_offsets(), [[times[0], 1 / 33], [times[1], 1]])

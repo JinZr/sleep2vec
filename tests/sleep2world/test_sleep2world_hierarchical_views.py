@@ -18,6 +18,7 @@ from sleep2world.data.views import ViewGenerator
 
 CONFIG = Path(__file__).resolve().parents[2] / "configs" / "sleep2world" / "sleep2world_hierarchical_pretrain.yaml"
 SINGLE_SLOT = CONFIG.with_name("sleep2world_hierarchical_single_slot_pretrain.yaml")
+CLS_ONLY_PLOTS = {"cls_alignment", "sigreg", "masked_prediction", "future_prediction"}
 
 
 @pytest.mark.parametrize(
@@ -36,10 +37,8 @@ def test_hierarchy_joint_objectives_and_probe_channels(path, slot_width):
     assert cfg.probe.predictor.lead_tokens == [1, 4, 20, 60]
     assert not cfg.data.views.disjoint_history_channels
     assert not cfg.data.views.mixed_alignment_pairs
-    assert all(
-        plot.enabled == (name not in {"waveform_reconstruction", "single_channel_heatmap"})
-        for name, plot in vars(cfg.eval_visualizations).items()
-    )
+    disabled = {name for name, plot in vars(cfg.eval_visualizations).items() if not plot.enabled}
+    assert disabled == CLS_ONLY_PLOTS | {"waveform_reconstruction", "single_channel_heatmap"}
     assert _build_model_config(checkpoint_model_config(cfg.model)) == cfg.model
     assert cfg.loss.waveform is None
     assert {key: value.weight for key, value in vars(cfg.loss).items() if value is not None} == {
@@ -73,7 +72,7 @@ def test_single_slot_adds_waveform_and_changes_whole_night_masking():
     assert cfg.loss.waveform.difference_weight == 0.25
     assert replace(cfg.loss, waveform=None) == large.loss
     assert cfg.probe == large.probe
-    assert all(plot.enabled for plot in vars(cfg.eval_visualizations).values())
+    assert {name for name, plot in vars(cfg.eval_visualizations).items() if not plot.enabled} == CLS_ONLY_PLOTS
 
 
 @pytest.mark.parametrize(

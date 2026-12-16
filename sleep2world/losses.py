@@ -11,24 +11,46 @@ def teacher_sigma(target, length):
 
 
 def latent_prediction_loss(prediction, target, sigma, mask, beta):
-    residual = (prediction[mask] - target[mask]) / sigma.expand_as(prediction)[mask]
+    if sigma is None:
+        residual = prediction[mask].float() - target[mask].float()
+    else:
+        residual = (prediction[mask] - target[mask]) / sigma.expand_as(prediction)[mask]
     if residual.numel() == 0:
         return residual.sum()
     return F.smooth_l1_loss(residual, torch.zeros_like(residual), beta=beta)
 
 
-def masked_and_future_losses(prediction, target, sigma, mask, horizon, horizons, beta):
-    residual = (prediction[mask].float() - target[mask].float()) / sigma.expand_as(prediction)[mask]
+def masked_and_future_losses(prediction, target, sigma, mask, horizon, horizons, beta, *, smooth_masked=False):
+    residual = prediction[mask].float() - target[mask].float()
+    if sigma is not None:
+        residual = residual / sigma.expand_as(prediction)[mask]
     blocks = horizon[mask]
     masked = residual[blocks == 0]
-    mse = masked.square().mean() if masked.numel() else masked.sum()
+    if smooth_masked and masked.numel():
+        infill = F.smooth_l1_loss(masked, torch.zeros_like(masked), beta=beta)
+    else:
+        infill = masked.square().mean() if masked.numel() else masked.sum()
     # Average complete blocks within each sampled horizon, then give each active horizon one vote.
     future = {}
     for k in horizons:
         errors = residual[blocks == k]
         if errors.numel():
             future[k] = F.smooth_l1_loss(errors, torch.zeros_like(errors), beta=beta)
-    return mse, torch.stack(list(future.values())).mean() if future else residual[:0].sum(), future
+    return infill, torch.stack(list(future.values())).mean() if future else residual[:0].sum(), future
+
+
+def cls_losses(projected, directions):
+    # LingSante-Pulse, Appendix A.4. Compute each side's characteristic function separately.
+    with torch.autocast(device_type=projected.device.type, enabled=False):
+        left, right = projected.float().unbind(1)
+        alignment = (left - right).square().mean() / 4
+        projections = projected.float() @ F.normalize(directions.float(), dim=0)
+        t = torch.linspace(0, 3, 17, device=projected.device)
+        gaussian = (-0.5 * t.square()).exp()
+        phase = projections.unsqueeze(-1) * t
+        error = (phase.cos().mean(0) - gaussian).square() + phase.sin().mean(0).square()
+        sigreg = 2 * 320 * torch.trapezoid(gaussian * error, t, dim=-1).mean()
+    return alignment, sigreg, projections.detach()
 
 
 def hierarchical_prediction_losses(prediction, target, sigma, mask, beta, horizon, bands):

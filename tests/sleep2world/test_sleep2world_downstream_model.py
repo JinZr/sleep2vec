@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sleep2world.checkpoints import load_adapt_init_weights, validate_downstream_checkpoint
+from sleep2world.checkpoints import checkpoint_model_config, load_adapt_init_weights, validate_downstream_checkpoint
 from sleep2world.config import (
     ForecastConfig,
     ForecastProbeConfig,
@@ -117,6 +117,137 @@ def test_pretraining_state_names_survive_encoder_split(models):
         "proj_head",
         "predictor",
     }
+
+
+@pytest.fixture
+def cls_models(models):
+    pretrain, finetune = models
+    channels = [
+        replace(ch, input_dim=120 * i, tokenizer=TokenizerConfig("sundial2", 6))
+        for i, ch in enumerate(pretrain.channels, 1)
+    ]
+    backbone = replace(pretrain.backbone, num_hidden_layers=2, token_seconds=10, channel_film=True)
+    projection = replace(pretrain.projection, name="cls")
+    return (
+        replace(pretrain, channels=channels, backbone=backbone, projection=projection),
+        replace(finetune, channels=channels, backbone=backbone),
+    )
+
+
+def test_local_cls_reads_only_visible_samples_of_its_own_channel(cls_models):
+    model = Sleep2worldPretrainModel(cls_models[0]).eval()
+    mask = torch.zeros(2, 2, 6, 10, dtype=torch.bool)
+    mask[:, 0, :, 1:3] = True
+    mask[:, 1, :, 7:8] = True
+    batch = {
+        "tokens": {"heartbeat": torch.randn(8, 40), "breath": torch.randn(11, 80)},
+        "length": torch.tensor([8, 3]),
+        "available_channel_mask": torch.tensor([[True, True], [False, True]]),
+        "views": {
+            "cls_channels": torch.tensor([[1, 0], [1, 1]]),
+            "cls_start": torch.tensor([1, 0]),
+            "cls_valid": torch.tensor([True, False]),
+            "waveform_mask": mask,
+        },
+    }
+    features, records = model.encode_local_views(batch, 6)
+    assert records[0][4].tolist() == [0] * 6
+    assert records[1][4].tolist() == [0] * 6 + [1] * 3
+    assert not features[1, 1].any()
+    for _, output, _, _, _ in records:
+        grad = torch.autograd.grad(
+            output.square().mean(), model.encoder.encoder.layer[0].output.dense.weight, retain_graph=True
+        )[0]
+        assert grad.abs().sum() > 0
+    grad = torch.autograd.grad(model.proj_head(features).square().mean(), model.proj_head.query)[0]
+    assert grad.abs().sum() > 0
+    with torch.no_grad():
+        batch["tokens"]["heartbeat"][1:7, 28:32] += 5
+        batch["tokens"]["breath"][1:7, 8:24] += 5
+        batch["tokens"]["breath"][7] += torch.randn(80)
+        same, perturbed = model.encode_local_views(batch, 6)
+        assert torch.equal(features, same)
+        for before, after in zip(records, perturbed, strict=True):
+            assert torch.equal(before[1], after[1])
+            assert not torch.equal(before[2], after[2])
+        model.proj_head.query.neg_()
+        changed, decoded = model.encode_local_views(batch, 6)
+        assert not torch.equal(features, changed)
+        assert all(torch.equal(a[1], b[1]) for a, b in zip(records, decoded, strict=True))
+        batch["tokens"]["heartbeat"][2, 0] += 10
+        heartbeat_change, _ = model.encode_local_views(batch, 6)
+        assert torch.equal(changed[:, 0], heartbeat_change[:, 0])
+        assert not torch.equal(changed[0, 1], heartbeat_change[0, 1])
+
+
+def test_forecast_uses_only_selected_film_and_history_under_autocast(cls_models):
+    model = Sleep2worldPretrainModel(cls_models[0]).train()
+    batch = {
+        "tokens": {"heartbeat": torch.randn(8, 40), "breath": torch.randn(8, 80)},
+        "length": torch.tensor([8]),
+        "available_channel_mask": torch.tensor([[True, True]]),
+        "views": {
+            "night": torch.tensor([0]),
+            "is_crop": torch.tensor([True]),
+            "visible_pos": torch.arange(4)[None],
+            "visible_len": torch.tensor([4]),
+            "channel_mask": torch.tensor([[False, True]]),
+            "target_pos": torch.arange(4, 8)[None],
+            "target_len": torch.tensor([4]),
+        },
+    }
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        future = model.predict_views(model.encode_views(batch), batch["views"])
+    future.float().square().mean().backward()
+    grad = model.fusion.channel_film.grad
+    assert not grad[0].any()
+    assert grad[1].isfinite().all() and grad[1].abs().sum((1, 2)).gt(0).all()
+    assert model.proj_head.query.grad is None
+    model.eval()
+    with torch.no_grad():
+        reference = model.predict_views(model.encode_views(batch), batch["views"])
+        model.fusion.channel_film[0].normal_()
+        model.proj_head.query.normal_()
+        batch["tokens"]["heartbeat"].normal_()
+        batch["tokens"]["breath"][4:].normal_()
+        assert torch.equal(reference, model.predict_views(model.encode_views(batch), batch["views"]))
+
+
+@torch.no_grad()
+def test_channel_film_averages_selected_channels_and_transfers_to_downstream(cls_models, tmp_path):
+    pretrain, finetune = cls_models
+    teacher = Sleep2worldPretrainModel(pretrain).eval()
+    batch = {
+        "tokens": {"heartbeat": torch.randn(6, 40), "breath": torch.randn(12, 80)},
+        "length": torch.tensor([6, 6]),
+        "available_channel_mask": torch.tensor([[True, True], [False, True]]),
+    }
+    inputs, positions, valid = teacher.night_inputs(batch)
+    bare = teacher.encoder(inputs_embeds=inputs, position_ids=positions, attention_mask=valid)
+    assert torch.equal(teacher.encode_night(batch), bare.last_hidden_state)
+    film = teacher.fusion.channel_film
+    film.normal_()
+    actual = teacher.encode_night(batch)
+    expected = teacher.encoder(
+        inputs_embeds=inputs,
+        position_ids=positions,
+        attention_mask=valid,
+        channel_film=torch.stack((film.mean(0), film[1])),
+    )
+    assert torch.equal(actual, expected.last_hidden_state)
+    film[0].zero_()
+    changed = teacher.encode_night(batch)
+    assert not torch.equal(actual[0], changed[0])
+    assert torch.equal(actual[1], changed[1])
+
+    path = tmp_path / "cls.ckpt"
+    state = {f"ema_model.{name}": tensor for name, tensor in teacher.state_dict().items()}
+    torch.save({"model_config": checkpoint_model_config(pretrain), "state_dict": state}, path)
+    model = Sleep2worldDownstreamModel(finetune, output_dim=5, is_seq=True).eval()
+    model.load_pretrained_backbone(path)
+    raw = {name: value.reshape(len(value) // 3, -1) for name, value in batch["tokens"].items()}
+    scores = model({**batch, "tokens": raw, "length": batch["length"] // 3})
+    torch.testing.assert_close(scores, model.head(changed.unflatten(1, (-1, 3)).mean(2)))
 
 
 @pytest.fixture

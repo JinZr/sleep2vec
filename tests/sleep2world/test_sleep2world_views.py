@@ -271,3 +271,39 @@ def test_ten_second_waveform_masks_follow_night_without_changing_temporal_views(
     assert (changed["waveform_mask"].sum(-1) == 1).all()
     assert not torch.equal(solo["waveform_mask"], changed["waveform_mask"])
     assert all(torch.equal(value, changed[key]) for key, value in solo.items() if key != "waveform_mask")
+
+
+def test_cls_window_pairs_share_time_but_draw_independent_gaps_without_repeating_the_long_views():
+    path = Path(__file__).resolve().parents[2] / "configs/sleep2world/sleep2world_cls_10s_pretrain.yaml"
+    cfg = load_pretrain_config(path).data.views
+    names = ["breath", "heartbeat", "spo2"]
+    generator = ViewGenerator(cfg, names)
+    nights = [
+        {"id": i, "length": n, "tokens": {ch: torch.ones(n, 120) for ch in channels}}
+        for i, (n, channels) in enumerate([(19, names), (9, names[1:]), (1, names[:1])])
+    ]
+    batch = collate_nights(nights, names, generator, deterministic=True)
+    views = batch["views"]
+    assert "stream" not in views and "pair_channels" not in views
+    assert views["night"].tolist() == [i for i in range(3) for _ in range(1 + cfg.num_crops)]
+    assert not (views["channel_mask"] & ~batch["available_channel_mask"][views["night"]]).any()
+    assert views["cls_valid"].tolist() == [True, True, False]
+    assert len(set(views["cls_channels"][0].tolist())) == 2
+    assert set(views["cls_channels"][1].tolist()) == {1, 2}
+    assert views["cls_channels"][2].tolist() == [0, 0]
+    starts = views["cls_start"]
+    assert (starts >= 0).all() and (starts[:2] + cfg.cls_window_tokens <= batch["length"][:2]).all()
+    assert starts[2] == 0
+    masks = views["waveform_mask"]
+    assert not torch.equal(masks[0, 0], masks[0, 1])
+    assert not masks[2, :, 3:].any()
+    for i, n in enumerate(batch["length"]):
+        seconds = masks[i, :, :n].sum(-1)
+        assert ((seconds >= 1) & (seconds <= 3)).all()
+    solo = collate_nights(nights[1:2], names, generator, deterministic=True)["views"]
+    for key in ("cls_channels", "cls_start", "waveform_mask"):
+        assert torch.equal(solo[key][0], views[key][1])
+    longer = ViewGenerator(replace(cfg, cls_window_tokens=8), names)
+    changed = collate_nights(nights, names, longer, deterministic=True)["views"]
+    for key in ("visible_pos", "target_pos", "channel_mask", "target_horizon"):
+        assert torch.equal(changed[key], views[key])

@@ -73,6 +73,7 @@ class RoFormerEncoderModel(nn.Module):
         token_type_ids: torch.LongTensor | None = None,
         position_ids: torch.LongTensor | None = None,
         kv_cache: list[LayerKVCache] | None = None,
+        channel_film: torch.Tensor | None = None,
     ):
         # PEFT forwards None explicitly; keep the default structured output.
         if return_dict is None:
@@ -105,4 +106,5 @@ class RoFormerEncoderModel(nn.Module):
             return_dict=return_dict,
             position_ids=position_ids,
             kv_cache=kv_cache,
+            channel_film=channel_film,
         )

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 """Core RoFormer encoder modules with no transformers dependency."""
 
+from functools import partial
 import math
 
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .configuration import RoFormerConfig
 from .outputs import RoFormerModelOutput
@@ -326,7 +328,11 @@ class RoFormerLayer(nn.Module):
         rotary_components: tuple[torch.Tensor, torch.Tensor] | None = None,
         output_attentions: bool = False,
         kv_cache: LayerKVCache | None = None,
+        channel_film: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if channel_film is not None:
+            scale, shift = channel_film.to(hidden_states.dtype).chunk(2, dim=1)
+            hidden_states = hidden_states * (1 + scale) + shift
         attention_output, attention_probs = self.attention(
             hidden_states,
             attention_mask=attention_mask,
@@ -358,6 +364,7 @@ class RoFormerEncoder(nn.Module):
         return_dict: bool = True,
         position_ids: torch.LongTensor | None = None,
         kv_cache: list[LayerKVCache] | None = None,
+        channel_film: torch.Tensor | None = None,
     ):
         all_hidden_states = () if output_hidden_states else None
         all_attentions = () if output_attentions else None
@@ -377,12 +384,16 @@ class RoFormerEncoder(nn.Module):
             if output_hidden_states:
                 all_hidden_states = all_hidden_states + (hidden_states,)
 
-            hidden_states, attention_probs = layer_module(
+            run_layer = layer_module
+            if channel_film is not None and self.training and torch.is_grad_enabled():
+                run_layer = partial(checkpoint, layer_module, use_reentrant=False)
+            hidden_states, attention_probs = run_layer(
                 hidden_states,
                 attention_mask=attention_mask,
                 rotary_components=rotary_components,
                 output_attentions=output_attentions,
                 kv_cache=kv_cache[i] if kv_cache is not None else None,
+                channel_film=None if channel_film is None else channel_film[:, i],
             )
 
             if output_attentions:
