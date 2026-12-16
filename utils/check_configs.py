@@ -19,7 +19,7 @@ if str(REPO_ROOT) not in sys.path:
 @dataclass(frozen=True)
 class ConfigVariant:
     config_module: str
-    # None for a variant without signal channels, whose configs have no preset build to check.
+    # None for a variant whose configs have no preset build to check.
     preset_module: str | None
 
 
@@ -38,6 +38,7 @@ BASE_VARIANT = ConfigVariant("sleep2vec.config", "preprocess.save_dataset_preset
 CONFIG_VARIANTS = {
     "sleep2expert": ConfigVariant("sleep2expert.config", "sleep2expert.preprocess.save_dataset_presets"),
     "sleep2vec2": ConfigVariant("sleep2vec2.config", "sleep2vec2.preprocess.save_dataset_presets"),
+    "sleep2world": ConfigVariant("sleep2world.config", None),
     "sex_age_baseline": ConfigVariant("sex_age_baseline.config", None),
 }
 # `CONFIG_VARIANTS` is keyed by the path segment that names a fork, so it has no entry for
@@ -294,9 +295,17 @@ def check_config_file(path: Path, variant: str | None = None) -> None:
         return
     resolved = _resolve_config_variant(path, config_data, variant)
     if resolved.preset_module is None:
-        # Without signal channels the config loader is the whole contract.
         config_module = import_module(resolved.config_module)
-        config_module.validate_model_config(config_module.load_finetune_config(path).model)
+        if resolved == CONFIG_VARIANTS["sleep2world"]:
+            if "codebook" in config_data:
+                config_module.load_codebook_config(path)
+                return
+            data = config_data.get("data")
+            if isinstance(data, dict) and "context_tokens" in data:
+                config_module.load_predictor_config(path)
+                return
+        loader = config_module.load_finetune_config if "finetune" in config_data else config_module.load_pretrain_config
+        config_module.validate_model_config(loader(path).model)
         return
     tools = _load_config_tools(resolved)
     _validate_runtime_loader_contract(path, config_data, tools)

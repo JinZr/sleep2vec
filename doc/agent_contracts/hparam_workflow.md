@@ -43,7 +43,7 @@ explicit user authorization, not an agent inference relabeled as `explicit_recip
   parameter mapping keys does not change run ids or the selected grid prefix. A
   concrete `hparam_search_space` decision replaces the authored search shape,
   including any configurations.
-- For `sleep2vec`, `sleep2vec2`, `sleep2expert`, and `sex_age_baseline`,
+- For `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, and `sex_age_baseline`,
   managed finetune runtime fields and explicit search keys include
   `lr_scheduler`, `lr_decay_floor`, `lr_decay_shape`, `lr_decay_ratio`,
   `lr_plateau_factor`, and `lr_plateau_patience` under `runtime`. They retain the training CLI meanings:

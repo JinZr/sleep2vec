@@ -17,7 +17,11 @@ Confirm checkpoint identity, eval split, averaging policy, external-test unlock,
 The agent must stop and ask the user before continuing if any high-impact decision is missing, ambiguous, conflicting, or marked as `ASK_USER`.
 
 ## Canonical commands
-Use the recipe `variant` to choose the module: `python -m sleep2vec.infer`, `python -m sleep2vec2.infer`, `python -m sleep2expert.infer`, or `python -m sex_age_baseline.infer`. When runtime identity is declared, use its frozen Python. `sex_age_baseline.infer` takes the same options as `sleep2vec.infer`, including checkpoint averaging and `--override-dataset-names`; it fails at launch when `--pretrained-backbone-path` is set.
+Use the recipe `variant` to choose the module: `python -m sleep2vec.infer`, `python -m sleep2vec2.infer`, `python -m sleep2expert.infer`, `python -m sleep2world.infer`, or `python -m sex_age_baseline.infer`. When runtime identity is declared, use its frozen Python. `sex_age_baseline.infer` takes the same options as `sleep2vec.infer`, including checkpoint averaging and `--override-dataset-names`; it fails at launch when `--pretrained-backbone-path` is set.
+
+Sleep2world evaluates whole nights using the sensors in the finetuning config’s `data.input_channels`. The downstream checkpoint supplies the trained head and encoder; optional pretrained initialization reads the sleep2world EMA teacher.
+
+Set `runtime.offline_head: true` in a sleep2world inference recipe to evaluate an offline head with an infill or forecast config. Supply the offline checkpoint in `inputs.ckpt_path` and, when the config uses a predictor, its original pretraining checkpoint in `inputs.pretrained_backbone_path` as required by the inference entrypoint.
 
 For rolling latest-main maintenance, use one existing checkout. Run
 `python -m agent_tools runtime-sync --workdir <checkout>` first;

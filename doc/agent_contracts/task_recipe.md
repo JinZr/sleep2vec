@@ -60,7 +60,7 @@ Materialization follows these rules:
 - Policy-only decisions remain under `decisions` rather than creating inert
   recipe sections.
 - For finetune and hparam tasks, an explicit `required_channels` decision must
-  match `preset_build.required_channels` in the selected config.
+  match `data.input_channels` for sleep2world or `preset_build.required_channels` for variants with a preset builder. Sleep2world label channels follow from the task.
 - For preset preparation, a config `preset_build` block exclusively owns
   `required_channels` and `min_channels`. Matching recipe decisions retain
   provenance, but the effective preset omits the duplicate CLI fields. Without
@@ -68,7 +68,7 @@ Materialization follows these rules:
 - For hparam, `inputs.ckpt_path` is reserved for the selected final-evaluation
   checkpoint and is not rendered into tuning finetune commands.
 - Empty or null rendered decisions remain unresolved instead of falling back
-  to older canonical values. Explicit `pretrained_backbone_path: null` retains
+  to older canonical values. In finetuning, explicit `pretrained_backbone_path: null` retains
   its established train-without-pretraining meaning.
 
 Before config or data reads, the effective recipe and its retained source layers
@@ -186,19 +186,68 @@ canonicalization, step registration, and lifecycle ownership belong to
 
 | task | accepted variant | generated runtime |
 | --- | --- | --- |
+| `build_codebook` | `sleep2world` | `sleep2world.build_codebook` |
+| `train_predictor` | `sleep2world` | `sleep2world.train_predictor` |
 | `sleep2stat` | omitted or `null` | `python -m sleep2stat` |
 | `preset_prepare` | `sleep2vec`, `sleep2vec2`, `sleep2expert` | package-local `preprocess/save_dataset_presets.py` |
-| `finetune`, `hparam_tune` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sex_age_baseline` | `<variant>.finetune` |
-| `infer` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sex_age_baseline` | `<variant>.infer` |
+| `finetune`, `hparam_tune` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | `<variant>.finetune` |
+| `infer` | `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | `<variant>.infer` |
 
 Preset preparation routes each variant to its package-local script. Variant
 scripts reject root-only `manifest_output` and `write_sidecar_manifest` fields
 instead of falling back to the root runtime. `sex_age_baseline` does not own
-preset generation.
+preset generation. Sleep2world reads whole nights from an index or an existing whole-night preset. Its optional pretrained backbone comes from the EMA teacher.
 
 `pretrain` and `adapt` have direct runtime skills and CLIs but are not runnable
 task-recipe values because agent tools have no renderer for them. Missing or
 unsupported routing blocks command generation.
+
+### Sleep2world codebooks
+
+Use `task: build_codebook` with a [codebook config](../../configs/sleep2world/sleep2world_large_codebook.yaml)
+and the selected pretraining checkpoint in `inputs.pretrained_backbone_path`.
+Declare one whole-night input in `inputs.pretrain_preset_path` or
+`inputs.pretrain_data_index`. To fit a new grid on saved features, use
+`inputs.features_dir` alone as the data source. Keep the checkpoint, seed,
+data settings and training token budget unchanged. The plan freezes the
+config, checkpoint and preset, index or feature manifest by SHA-256.
+The runtime checks feature shard hashes against that manifest.
+
+After an interrupted extraction, keep the original preset or index and point
+`inputs.reuse_parts_from` at the previous features directory. The plan freezes
+its `progress.json` by SHA-256 and passes that directory as `--reuse-parts-from`.
+The runtime checks completed parts against the recorded hashes and extracts
+the remaining data into a fresh output. This option excludes `inputs.features_dir`.
+
+Set `runtime.seed` and a fresh `runtime.output_dir`. For parallel extraction
+`runtime.devices` counts local devices and `runtime.batch_size` and
+`runtime.num_workers` apply per process. Run the published `run.sh` once
+inside the authorized allocation. The script owns lifecycle updates.
+Each codebook fits all training shards together and uses validation nights
+for scoring. Test nights are excluded.
+
+### Sleep2world predictor training
+
+Use `task: train_predictor` with `variant: sleep2world` to train a new predictor
+on a frozen EMA encoder. Select the checkpoint in `inputs.pretrained_backbone_path`
+and specify either `inputs.pretrain_preset_path` or `inputs.pretrain_data_index`
+with whole nights split into train and val. For a [codebook objective](../../configs/sleep2world/sleep2world_predictor_k256.yaml),
+set `inputs.codebook_path` to the matching fitted codebook file. Omit this
+field for [continuous prediction](../../configs/sleep2world/sleep2world_predictor_continuous.yaml).
+
+Every predictor YAML must specify `model.generation.mode`. Use `nar` for
+parallel prediction of continuous features or state codes. For
+[autoregressive prediction](../../configs/sleep2world/sleep2world_predictor_ar_k256.yaml),
+use `ar` with `loss.name: codebook` and set `model.generation.num_samples`
+to a positive integer. This is the number of sampled trajectories per probe
+window. Omit it for `nar`. Check the mode in `config-summary` before publication.
+
+Supply a fresh `runtime.output_dir`, `seed`, `epochs`, `lr` and `batch_size`.
+The optional `runtime.encoder_batch_size` groups training nights for the
+frozen encoder. It must be a positive integer multiple of `runtime.batch_size`,
+which still controls the predictor optimizer and probe batches.
+The plan freezes the configuration, checkpoint, data source and any codebook
+by SHA-256. Launch each authorized plan's `run.sh` once on one allocated GPU.
 
 ### Runtime paths and data inputs
 
@@ -232,13 +281,16 @@ substituted.
   columns, so it stays required. `preset_prepare` always validates the sidecar
   files needed to build that preset.
 - Checkpoint and pretrained-backbone inputs must be files.
+- A standalone sleep2world inference recipe can set the boolean
+  `runtime.offline_head` to evaluate its offline checkpoint with an infill or
+  forecast config.
 - Checkpoint averaging rejects AHI. `avg_ckpts` must be a positive integer,
   `best`/`last` aliases require an explicit `avg_ckpt_dir`, and any explicit
   averaging directory is validated from the runtime cwd.
 
 ## Non-hparam runtime identity
 
-`preset_prepare` and `infer` accept `execution.python` and
+`build_codebook`, `train_predictor`, `preset_prepare` and `infer` accept `execution.python` and
 `execution.runtime_commit`. Declaring either turns the otherwise-common
 `execution.workdir` into an all-or-none local/default-local runtime identity.
 Python is one executable name or path without whitespace, arguments, or `~`

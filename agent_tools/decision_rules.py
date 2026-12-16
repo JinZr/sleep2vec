@@ -81,7 +81,7 @@ def variant_structure_issues(task: str, variant: Any, *, source_layer: str) -> l
                 DecisionStatus.NEEDS_USER_INPUT,
                 "variant",
                 "Recipe variant is missing or unsupported.",
-                "Which variant should this task use: sleep2vec, sleep2vec2, sleep2expert, or sex_age_baseline?",
+                f"Which variant should this task use ({', '.join(SUPPORTED_VARIANTS)})?",
                 {
                     "variant": variant,
                     "allowed_values": list(SUPPORTED_VARIANTS),
@@ -142,6 +142,12 @@ def runtime_structure_issues(task: str | None, recipe: dict, *, source_layer: st
                 "runtime.avg_ckpts must be a positive integer.",
                 runtime["avg_ckpts"],
                 source_layer,
+            )
+        )
+    if "offline_head" in allowed_fields and "offline_head" in runtime and type(runtime["offline_head"]) is not bool:
+        issues.append(
+            _contract_issue(
+                "runtime.offline_head", "runtime.offline_head must be a boolean.", runtime["offline_head"], source_layer
             )
         )
     return issues

@@ -18,6 +18,7 @@ from ..decision_paths import (
 )
 from ..models import ConfigSummaryInput, JsonValue, coerce_list
 from ..plan_rendering import (
+    INFER_FORECAST_FIELDS,
     INFER_RUNTIME_FIELDS,
     infer_input_cli_args,
     infer_runtime_cli_args,
@@ -64,6 +65,8 @@ class InferAdapter(TaskAdapter):
     slurm_launch_subcommand = "infer-launch"
 
     def runtime_fields(self, variant: Any) -> frozenset[str]:
+        if variant == "sleep2world":
+            return INFER_RUNTIME_FIELDS.union(INFER_FORECAST_FIELDS, {"offline_head"})
         return INFER_RUNTIME_FIELDS
 
     def bind_effective_recipe(

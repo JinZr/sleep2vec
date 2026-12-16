@@ -18,7 +18,7 @@ follow the consultation and experiment-management policy in
 | Variant embedding extraction | package-local `extract_embeddings` modules | runtime and variant maintainers |
 | Derived analysis | `sleep2stat` | sleep2stat config, pipeline, and bundle writer |
 | Agent planning and experiments | `agent_tools` | agent tooling and managed experiment owners |
-| Standalone variants | `sleep2vec2`, `sleep2expert`, `sex_age_baseline` | package-local maintainers |
+| Standalone variants | `sleep2vec2`, `sleep2expert`, `sleep2world`, `sex_age_baseline` | package-local maintainers |
 
 ## Local Training Metrics
 
@@ -176,6 +176,10 @@ Inference reuses finetune config, model, loader, metric, and prediction owners:
 `--results-root` redirects that complete artifact family without changing its
 schema.
 
+For a sleep2world head trained on whole-night encoder states, [the offline-head
+workflow](../../sleep2world/README.md#evaluate-an-offline-head-on-predicted-embeddings)
+describes how inference combines an offline checkpoint with a pretrained predictor.
+
 For `stage5`, each prediction CSV row includes `prediction_full`, the predicted
 stage for every unpadded epoch in the exported windows, including epochs with
 unknown labels. `token_lengths` gives the length of each window in `token_starts`
@@ -294,6 +298,7 @@ Recipe `variant` determines the package-local runtime:
 - `sleep2vec` uses the root dense implementation;
 - `sleep2vec2` uses its standalone dense/RoFormer namespace;
 - `sleep2expert` uses its standalone MoE namespace;
+- `sleep2world` routes `build_codebook` and `train_predictor` to its frozen-encoder workflows and uses its whole-night finetuning and inference entrypoints for downstream recipes;
 - `sex_age_baseline` uses its covariate-only baseline, which reads the signal run's data inputs;
 - `sleep2stat` is a task and has no model variant.
 

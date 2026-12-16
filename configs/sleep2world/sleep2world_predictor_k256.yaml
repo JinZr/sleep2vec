@@ -1,0 +1,46 @@
+# Purpose:
+#   Train a non-autoregressive predictor to forecast the frozen EMA teacher's state codes.
+# Run with:
+#   Supply this file to sleep2world.train_predictor with --config, --pretrained-backbone-path, --output-dir,
+#   --seed, --batch-size, --epochs, --lr and one of --pretrain-preset-path or --pretrain-data-index.
+#   Pass the matching 256-center L2 codebook with --codebook-path.
+# Fixed by contract:
+#   All fields are required. All durations are in 30-second tokens. The teacher and history encoder use all
+#   available channels. Only the teacher reads the complete night. Probe labels never drive training gradients.
+# Example starting values:
+#   Sample 60-240 history tokens during training. Probe with 240 history tokens and predict the next 60.
+# Resulting checkpoint:
+#   The trained predictor uses the original frozen EMA encoder and this fixed codebook.
+model:
+  generation:
+    mode: nar
+  predictor:
+    hidden_size: 384
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    intermediate_size: 1536
+data:
+  max_tokens: 1535
+  context_tokens: [60, 240]
+  future_tokens: 60
+  windows_per_night: 4
+  val_seed: 0
+loss:
+  name: codebook
+  num_codes: 256
+  normalization: l2
+probe:
+  train_nights: 1024
+  predictor:
+    tasks: [stage5, arousal_coarse, ah_event]
+    context_tokens: 240
+    lead_tokens: [4, 20, 60]
+    attention: full
+    train_targets_per_night: 4
+    val_targets_per_night: 32
+eval_visualizations:
+  probe_forecast: {enabled: true}
+  probe_forecast_timeline: {enabled: true}
+  probe_forecast_events: {enabled: true}
+  probe_codebook_distribution: {enabled: true}
+  probe_codebook_uncertainty: {enabled: true}

@@ -1,0 +1,139 @@
+# Purpose:
+#   Learn local waveforms, anchored observations, aligned views, hidden states and future states jointly.
+# Run with:
+#   Use sleep2world.pretrain with this config, a fresh run name and a whole-night preset or index.
+# Fixed by contract:
+#   The EMA teacher sees all available signals. Each night must include every probe.input_channels signal.
+#   The fourth view independently requires data.views.fixed_channels. Labels are only used for monitoring.
+# Example starting values:
+#   Each 30 s token contains 120 frames pooled into eight observations per channel.
+#   Four slots share the 1024-dimensional state. Future bands cover steps 1–4, 5–20 and 21–60.
+# Resulting checkpoint:
+#   Student and EMA weights include the hierarchy. Record the same hierarchy in downstream configs.
+model:
+  backbone:
+    name: roformer
+    hidden_size: 1024
+    num_hidden_layers: 16
+    num_attention_heads: 16
+    vocab_size: 1
+    attention_backend: sdpa
+    hierarchy:
+      num_slots: 4
+      local_dim: 128
+      frames_per_token: 120
+      observation_tokens: 8
+    chunk_attention:
+      full_attention_ratio: 0.5
+      chunk_tokens: [1, 20]
+  projection:
+    name: simclr
+    enabled: true
+    hidden_dim: 768
+    out_dim: 128
+  predictor:
+    hidden_size: 384
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    intermediate_size: 1536
+  channels:
+    - name: heartbeat
+      alias: psg_heartbeat
+      input_dim: 120
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: breath
+      alias: psg_breath
+      input_dim: 120
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: eeg_original
+      input_dim: 3840
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: ecg_original
+      input_dim: 3840
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: eog_original
+      input_dim: 3840
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: emg_original
+      input_dim: 3840
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: spo2
+      input_dim: 120
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: resp_original
+      input_dim: 120
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: resp_nasal_original
+      input_dim: 120
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: ppg
+      input_dim: 3000
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+    - name: actigraphy
+      input_dim: 960
+      tokenizer: {name: multiscale_cnn, out_dim: 256}
+data:
+  max_tokens: 1535
+  views:
+    whole_night_hidden_ratio: [0.5, 0.75]
+    hidden_block_tokens: [10, 40]
+    local_tokens: 20
+    local_mask_frames: [1, 8]
+    context_tokens: [60, 240]
+    fixed_channels: [breath, heartbeat]
+    future_tokens: [4, 20, 60]
+    channel_groups:
+      wearable: [ppg, actigraphy, spo2, heartbeat]
+      cardio_respiratory: [ecg_original, heartbeat, breath, resp_original, resp_nasal_original, spo2]
+      neuro: [eeg_original, eog_original, emg_original]
+      full:
+        - heartbeat
+        - breath
+        - eeg_original
+        - ecg_original
+        - eog_original
+        - emg_original
+        - spo2
+        - resp_original
+        - resp_nasal_original
+        - ppg
+        - actigraphy
+    val_seed: 0
+loss:
+  local: {weight: 0.25}
+  observation: {weight: 0.25}
+  alignment:
+    weight: 0.1
+    temperature: 0.1
+    anchors_per_night: 64
+    within_night_negatives: 64
+    cross_night_negatives: 64
+    guard_band_tokens: 10
+  state: {weight: 1.0, smooth_l1_beta: 1.0, sigma_floor: 0.05}
+  future: {weight: 1.0}
+model_averaging:
+  name: ema
+  params:
+    enabled: true
+    base_momentum: 0.99
+    final_momentum: 1.0
+    use_for_eval: false
+probe:
+  input_channels: [breath, heartbeat]
+  teacher:
+    tasks: [stage5, arousal_coarse, ah_event]
+    chunk_tokens: 1
+  predictor:
+    tasks: [stage5, arousal_coarse, ah_event]
+    context_tokens: 240
+    lead_tokens: [1, 4, 20, 60]
+    attention: full
+    train_targets_per_night: 4
+    val_targets_per_night: 32
+eval_visualizations:
+  contrastive_heatmap: {enabled: true}
+  probe_feature_planes: {enabled: true}
+  probe_event_curves: {enabled: true}
+  probe_event_timeline: {enabled: true}
+  probe_forecast: {enabled: true}
+  hierarchy: {enabled: true}

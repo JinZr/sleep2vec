@@ -26,7 +26,7 @@ from agent_tools.recipes import load_recipe_with_base, load_yaml_file
 def test_recipe_structure_accepts_minimal_registered_adapter_recipe(task):
     recipe = {"task": task}
     if task != "sleep2stat":
-        recipe["variant"] = "sleep2vec"
+        recipe["variant"] = "sleep2world" if task in ("build_codebook", "train_predictor") else "sleep2vec"
 
     assert decision_rules.recipe_structure_issues(task, recipe, source_layer="unit") == []
 
@@ -38,9 +38,16 @@ def test_recipe_structure_accepts_minimal_registered_adapter_recipe(task):
         ("finetune", {"task": "finetune"}, "variant"),
         ("finetune", {"task": "finetune", "variant": "unknown"}, "variant"),
         ("sleep2stat", {"task": "sleep2stat", "variant": "sleep2vec"}, "variant"),
+        ("build_codebook", {"task": "build_codebook", "variant": "sleep2vec2"}, "variant"),
+        ("train_predictor", {"task": "train_predictor", "variant": "sleep2vec2"}, "variant"),
         (
             "preset_prepare",
             {"task": "preset_prepare", "variant": "sex_age_baseline"},
+            "variant",
+        ),
+        (
+            "preset_prepare",
+            {"task": "preset_prepare", "variant": "sleep2world"},
             "variant",
         ),
         (
@@ -54,6 +61,8 @@ def test_recipe_structure_rejects_static_contract_errors(task, recipe, field):
     issues = decision_rules.recipe_structure_issues(task, recipe, source_layer="unit")
 
     assert any(issue.field == field for issue in issues)
+    if task == "preset_prepare":
+        assert issues[0].message == f"{recipe['variant']} does not support preset_prepare."
 
 
 def _set_path(payload: dict, path: tuple[str, ...], value: object) -> None:
@@ -114,6 +123,19 @@ def _evaluate_payload(recipe: Path, payload: dict):
 def _set_explicit_input(payload: dict, field: str, value: object) -> None:
     payload["inputs"][field] = value
     payload["decisions"][field] = {"value": value, "source": "explicit_recipe"}
+
+
+@pytest.mark.parametrize("task", ["finetune", "infer"])
+@pytest.mark.parametrize(("config", "field"), [("large_codebook", "codebook"), ("predictor_continuous", "predictor")])
+def test_frozen_teacher_config_cannot_drive_downstream_task(tmp_path: Path, task: str, config: str, field: str):
+    recipe = _write_infer_recipe(tmp_path) if task == "infer" else write_finetune_recipe(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    payload["variant"] = "sleep2world"
+    _set_explicit_input(payload, "config", str(REPO_ROOT / f"configs/sleep2world/sleep2world_{config}.yaml"))
+
+    report = _evaluate_payload(recipe, payload)
+
+    assert any(issue.field == "config" and field in issue.message for issue in report.blocking_issues())
 
 
 @pytest.mark.parametrize(

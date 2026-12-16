@@ -699,11 +699,12 @@ def inference_checkpoint_averaging_issue(recipe: dict, ckpt_path: Any) -> Decisi
     avg_ckpts = avg_ckpts_value if type(avg_ckpts_value) is int and avg_ckpts_value > 0 else 1
     if avg_ckpts <= 1:
         return None
-    if inputs.get("label_name") == "ahi":
+    label = inputs.get("label_name")
+    if label == "ahi" or (recipe.get("variant") == "sleep2world" and label == "arousal_coarse"):
         return DecisionIssue(
             DecisionStatus.FAIL,
             "runtime.avg_ckpts",
-            "AHI inference does not support checkpoint averaging.",
+            f"{'AHI' if label == 'ahi' else label} inference does not support checkpoint averaging.",
             None,
             {"avg_ckpts": runtime.get("avg_ckpts")},
         )

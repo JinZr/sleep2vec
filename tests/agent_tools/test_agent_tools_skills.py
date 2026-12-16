@@ -61,7 +61,7 @@ def test_finetuning_skill_scopes_the_tuning_block_to_the_variants_that_parse_it(
     skill = (REPO_ROOT / "skills/finetuning/SKILL.md").read_text()
 
     parses_tuning = _variants_that_parse_finetune_tuning()
-    assert parses_tuning == ["sleep2vec", "sleep2vec2", "sleep2expert"]
+    assert set(parses_tuning) == {"sleep2vec", "sleep2vec2", "sleep2expert", "sleep2world"}
     mentions = [line for line in skill.splitlines() if "finetune.tuning" in line]
     assert mentions
     for line in mentions:
@@ -71,7 +71,7 @@ def test_finetuning_skill_scopes_the_tuning_block_to_the_variants_that_parse_it(
 def test_the_readme_scopes_its_tuning_section_the_way_the_skill_does():
     """The same claim lives in two documents, so scoping one and not the other splits them.
 
-    `skills/finetuning/SKILL.md` names the three variants that parse `finetune.tuning`; the
+    `skills/finetuning/SKILL.md` names the variants that parse `finetune.tuning`; the
     README's trainability section made the requirement unconditional, which for
     `sex_age_baseline` invites a block its loader silently ignores.
     """

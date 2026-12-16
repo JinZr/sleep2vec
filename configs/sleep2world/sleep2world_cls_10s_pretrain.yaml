@@ -1,0 +1,175 @@
+# Purpose:
+#   Align synchronized single-channel CLS readouts and predict 10-second states of a fused EMA teacher.
+# Run with:
+#   Use sleep2world.pretrain with a fresh version name and a whole-night preset or index.
+# Fixed by contract:
+#   Each probe night must contain breath, heartbeat and eeg_original. Each is encoded independently.
+#   data.max_tokens and channel input_dim describe 30-second records. Model token counts use 10 seconds.
+#   The short views share their time interval and draw independent waveform gaps. CLS reads these views only.
+# Example starting values:
+#   Each training night supplies a random three-hour interval or the entire shorter night.
+#   Validation uses whole nights. Sundial2 receives raw 10-second tokens on the long views.
+#   On each short view the visible samples set the local mean and scale before masking.
+# Resulting checkpoint:
+#   The encoder can initialize matching offline finetuning with 30-second labels.
+model:
+  cross_modal: false
+  backbone:
+    name: roformer
+    hidden_size: 1024
+    num_hidden_layers: 16
+    num_attention_heads: 16
+    vocab_size: 1
+    attention_backend: sdpa
+    token_seconds: 10
+    channel_film: true
+    config_overrides:
+      max_position_embeddings: 4608
+      hidden_dropout_prob: 0.0
+      attention_probs_dropout_prob: 0.0
+    chunk_attention:
+      full_attention_ratio: 0.5
+      chunk_tokens: [1, 60]
+  projection:
+    name: cls
+    enabled: true
+    hidden_dim: 512
+    out_dim: 256
+  predictor:
+    hidden_size: 384
+    num_hidden_layers: 4
+    num_attention_heads: 6
+    intermediate_size: 1536
+  channels:
+    - name: heartbeat
+      alias: psg_heartbeat
+      input_dim: 120
+      tokenizer: &tokenizer
+        name: sundial2
+        out_dim: 768
+        kwargs:
+          norm_layer: true
+          pre_norm: false
+          residual_scale: 0.1
+          ff_scale: 1.0
+          clamp_value: null
+          modality_scale: 1.0
+          num_mlp_layers: 3
+    - {name: breath, alias: psg_breath, input_dim: 120, tokenizer: *tokenizer}
+    - {name: eeg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: ecg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: eog_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: emg_original, input_dim: 3840, tokenizer: *tokenizer}
+    - {name: spo2, input_dim: 120, tokenizer: *tokenizer}
+    - {name: resp_original, input_dim: 120, tokenizer: *tokenizer}
+    - {name: resp_nasal_original, input_dim: 120, tokenizer: *tokenizer}
+    - {name: ppg, input_dim: 3000, tokenizer: *tokenizer}
+    - {name: actigraphy, input_dim: 960, tokenizer: *tokenizer}
+data:
+  max_tokens: 1535
+  train_window_tokens: 1080
+  views:
+    cls_window_tokens: 6
+    whole_night_hidden_ratio: [0.15, 0.20]
+    hidden_block_tokens: [1, 6]
+    waveform_mask_seconds: [1, 3]
+    num_crops: 3
+    crop_tokens: [180, 720]
+    crop_start_at_zero_ratio: 0.25
+    crop_hidden_ratio: [0, 0]
+    future_tokens: [3, 6, 12, 30]
+    single_channel_view_ratio: 0.5
+    channel_groups:
+      wearable:
+        - ppg
+        - actigraphy
+        - spo2
+        - heartbeat
+      cardio_respiratory:
+        - ecg_original
+        - heartbeat
+        - breath
+        - resp_original
+        - resp_nasal_original
+        - spo2
+      neuro:
+        - eeg_original
+        - eog_original
+        - emg_original
+      full:
+        - heartbeat
+        - breath
+        - eeg_original
+        - ecg_original
+        - eog_original
+        - emg_original
+        - spo2
+        - resp_original
+        - resp_nasal_original
+        - ppg
+        - actigraphy
+    val_seed: 0
+loss:
+  alignment:
+    weight: 0.98
+  sigreg:
+    weight: 0.002
+    num_projections: 256
+  # Optional. Set both weight and gamma to penalize low within-night variance.
+  temporal_variance:
+    weight: 0.1
+    gamma: 0.2
+  # Optional. Contrast synchronized time tokens using only negatives from the same night.
+  contrastive:
+    weight: 0.05
+    temperature: 0.1
+    anchors_per_night: 32
+    within_night_negatives: 32
+    cross_night_negatives: 0
+    guard_band_tokens: 30
+  masked:
+    weight: 1.0
+  waveform:
+    weight: 0.05
+    difference_weight: 1.0
+  future:
+    weight: 0.25
+    smooth_l1_beta: 1.0
+    # Diagnostic threshold only. Neither temporal loss divides residuals by the temporal standard deviation.
+    sigma_floor: 0.05
+model_averaging:
+  name: ema
+  params:
+    enabled: true
+    base_momentum: 0.99
+    final_momentum: 1.0
+    use_for_eval: false
+probe:
+  input_channels: [breath, heartbeat, eeg_original]
+  teacher:
+    tasks: [stage5, ah_event, arousal_coarse]
+    chunk_tokens: 1
+  predictor:
+    tasks:
+      - stage_transition
+      - respiratory_onset
+      - respiratory_duration
+      - respiratory_burden
+    context_tokens: 180
+    window_tokens: 30
+    attention: full
+    train_targets_per_night: 4
+    val_targets_per_night: 32
+eval_visualizations:
+  cls_alignment: {enabled: true}
+  contrastive_heatmap: {enabled: true}
+  sigreg: {enabled: true}
+  masked_prediction: {enabled: true}
+  future_prediction: {enabled: true}
+  # Optional and independent of loss.temporal_variance. Omission disables this plot.
+  temporal_diagnostics: {enabled: true}
+  probe_feature_planes: {enabled: true}
+  probe_event_curves: {enabled: true}
+  probe_event_timeline: {enabled: true}
+  probe_forecast: {enabled: true}
+  waveform_reconstruction: {enabled: true}

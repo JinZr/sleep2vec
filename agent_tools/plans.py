@@ -562,8 +562,16 @@ def _evaluate_required_channels_decision(
     ):
         required_channels = user_decisions.get("required_channels", recipe_decisions.get("required_channels"))
         required_channels_value = _decision_value(required_channels)
-        preset_build_summary: Any = cfg.get("preset_build") or {}
-        config_required_channels = preset_build_summary.get("required_channels")
+        if cfg.get("authoritative_variant") == "sleep2world":
+            channel_block, channel_key, config_path = "data", "data_channel_names", "data.input_channels"
+        else:
+            channel_block, channel_key, config_path = (
+                "preset_build",
+                "required_channels",
+                "preset_build.required_channels",
+            )
+        channel_summary: Any = cfg.get(channel_block) or {}
+        config_required_channels = channel_summary.get(channel_key)
         if (
             required_channels is not None
             and required_channels_value not in (None, "", "ASK_USER")
@@ -576,7 +584,7 @@ def _evaluate_required_channels_decision(
                     DecisionIssue(
                         DecisionStatus.FAIL,
                         "required_channels",
-                        "required_channels decision differs from config preset_build.required_channels.",
+                        f"required_channels decision differs from config {config_path}.",
                         None,
                         {
                             "decision": required_channels_value,

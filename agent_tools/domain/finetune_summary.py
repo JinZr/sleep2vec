@@ -13,6 +13,7 @@ from ..models import (
     ChannelSummary,
     FinetuneConfigSummary,
     FinetuneTaskSummary,
+    JsonValue,
     load_yaml,
     repo_relative,
     resolve_repo_path,
@@ -28,6 +29,8 @@ def guess_variant(config_path: str | Path) -> str:
         return "sex_age_baseline"
     if "sleep2expert" in parts:
         return "sleep2expert"
+    if "sleep2world" in parts:
+        return "sleep2world"
     if "sleep2vec2" in parts:
         return "sleep2vec2"
     return "sleep2vec"
@@ -45,9 +48,26 @@ def _channel_summary(item: dict[str, Any]) -> ChannelSummary:
     }
 
 
+def _sleep2world_readout_issue(model: dict[str, JsonValue], is_seq: JsonValue) -> str | None:
+    needs_predictor = "forecast" in model
+    if "infill" in model:
+        if needs_predictor:
+            return "model.infill and model.forecast are mutually exclusive."
+        infill = model["infill"]
+        if not isinstance(infill, dict) or infill.get("readout") not in ("predicted", "visible"):
+            return "model.infill.readout must be predicted or visible."
+        if is_seq is True:
+            return "model.infill requires a whole-night task with is_seq=false."
+        needs_predictor = infill["readout"] == "predicted"
+    if needs_predictor != ("predictor" in model):
+        return "model.predictor is required exactly for model.forecast or model.infill.readout=predicted."
+    return None
+
+
 def finetune_summary_body(
     config_path: str | Path,
     *,
+    sleep2world_finetune: bool = False,
     validate_survival_local_paths: bool = True,
     local_path_base: str | Path | None = None,
     validated_sidecar_keys: dict[str, set[str]] | None = None,
@@ -112,7 +132,23 @@ def finetune_summary_body(
     warnings: list[str] = []
     blocking_issues: list[str] = []
 
-    if data_channel_names and model_channel_names and list(data_channel_names) != model_channel_names:
+    if sleep2world_finetune:
+        readout_issue = _sleep2world_readout_issue(model, task.get("is_seq"))
+        if readout_issue:
+            blocking_issues.append(readout_issue)
+        input_channels = data_block.get("input_channels")
+        data_channel_names = []
+        if "input_channels" not in data_block:
+            blocking_issues.append("data.input_channels is missing; the sleep2world config loader requires it.")
+        elif (
+            isinstance(input_channels, list)
+            and input_channels
+            and all(isinstance(name, str) and name in model_channel_names for name in input_channels)
+        ):
+            data_channel_names = input_channels
+        else:
+            blocking_issues.append("data.input_channels must be a non-empty list of sensor names from model.channels.")
+    elif data_channel_names and model_channel_names and list(data_channel_names) != model_channel_names:
         blocking_issues.append("data.data_channel_names differs from model.channels.")
     if backend == "kaldi":
         if not data_block.get("kaldi_data_root"):
@@ -128,6 +164,10 @@ def finetune_summary_body(
         and not data_block.get("finetune_preset_path")
     ):
         blocking_issues.append("data.backend=npz but both finetune_data_index and finetune_preset_path are missing.")
+    if sleep2world_finetune and data_block.get("finetune_data_index") and data_block.get("finetune_preset_path"):
+        blocking_issues.append(
+            "sleep2world requires exactly one of data.finetune_data_index and data.finetune_preset_path."
+        )
     if is_finetune and not isinstance(finetune.get("tuning"), dict):
         # Every variant loader requires this block, and agent_tools cannot call those loaders
         # (enforced forks). Without the check, `plan` emits a command that dies at config load.
@@ -139,7 +179,12 @@ def finetune_summary_body(
         blocking_issues.append("finetune.tuning.preset is missing; the config loader requires it.")
     if is_finetune and task == {}:
         warnings.append("finetune.task is missing; custom label semantics may be ambiguous.")
-    if model_channel_names == ["ppg"] and is_finetune and "required_channels" not in preset_build:
+    if (
+        not sleep2world_finetune
+        and model_channel_names == ["ppg"]
+        and is_finetune
+        and "required_channels" not in preset_build
+    ):
         warnings.append("single-channel PPG finetune config has no preset_build.required_channels.")
 
     finetune_summary: FinetuneTaskSummary = {
@@ -226,4 +271,13 @@ def finetune_summary_body(
         "warnings": warnings,
         "blocking_issues": blocking_issues,
     }
+    if sleep2world_finetune:
+        if "chunk_tokens" in backbone:
+            summary["model"]["backbone_chunk_tokens"] = backbone["chunk_tokens"]
+        if "forecast" in model:
+            summary["model"]["forecast"] = model["forecast"]
+        if isinstance(infill := model.get("infill"), dict):
+            summary["model"]["infill"] = infill
+        if "predictor" in model:
+            summary["model"]["predictor"] = model["predictor"]
     return summary

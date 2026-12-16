@@ -20,6 +20,7 @@ from ..decision_paths import (
 )
 from ..models import ConfigSummaryInput, JsonValue, recipe_name
 from ..plan_rendering import (
+    FINETUNE_FORECAST_FIELDS,
     FINETUNE_RUNTIME_FIELDS,
     finetune_input_cli_args,
     render_command,
@@ -52,7 +53,11 @@ class FinetuneAdapter(TaskAdapter):
     managed_runtime_log_dir = "log-finetune"
 
     def runtime_fields(self, variant: Any) -> frozenset[str]:
-        return FINETUNE_RUNTIME_FIELDS
+        return (
+            FINETUNE_RUNTIME_FIELDS.union(FINETUNE_FORECAST_FIELDS)
+            if variant == "sleep2world"
+            else FINETUNE_RUNTIME_FIELDS
+        )
 
     def frozen_command_prefix(self, recipe: dict[str, Any]) -> tuple[str, ...]:
         return ("python", "-m", variant_module(recipe, "finetune"))

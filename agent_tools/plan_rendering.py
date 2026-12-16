@@ -52,6 +52,7 @@ FINETUNE_RUNTIME_FIELDS = frozenset(
     {"devices", "wandb_mode", *(key for key, _flag, _default in _FINETUNE_RUNTIME_DEFAULTS)}
     | {key for key, _flag in _FINETUNE_RUNTIME_OPTIONS}
 )
+FINETUNE_FORECAST_FIELDS = ("forecast_train_targets", "forecast_window_batch_size")
 
 _INFER_RUNTIME_DEFAULTS = (
     ("precision", "--precision", "bf16-mixed"),
@@ -73,6 +74,7 @@ INFER_RUNTIME_FIELDS = frozenset(
     {"devices", *(key for key, _flag, _default in _INFER_RUNTIME_DEFAULTS)}
     | {key for key, _flag in _INFER_RUNTIME_OPTIONS}
 )
+INFER_FORECAST_FIELDS = ("forecast_context_tokens", "forecast_window_batch_size")
 
 PRESET_FIELDS = frozenset(
     {
@@ -187,6 +189,8 @@ def runtime_cli_args(runtime: dict[str, Any]) -> list[Any]:
         args.extend([flag, runtime.get(key, default)])
     for key, flag in _FINETUNE_RUNTIME_OPTIONS:
         append_option(args, flag, runtime.get(key))
+    for key in FINETUNE_FORECAST_FIELDS:
+        append_option(args, "--" + key.replace("_", "-"), runtime.get(key))
     append_option(args, "--wandb-mode", runtime.get("wandb_mode"))
     return args
 
@@ -200,6 +204,9 @@ def infer_runtime_cli_args(runtime: dict[str, Any]) -> list[Any]:
         args.extend([flag, runtime.get(key, default)])
     for key, flag in _INFER_RUNTIME_OPTIONS:
         append_option(args, flag, runtime.get(key))
+    for key in INFER_FORECAST_FIELDS:
+        append_option(args, "--" + key.replace("_", "-"), runtime.get(key))
+    append_bool_option(args, runtime.get("offline_head"), "--offline-head")
     return args
 
 

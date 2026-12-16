@@ -280,7 +280,7 @@ existed. `sleep2expert` keeps the `age`/`sex` covariate contract.
 
 ### Finetune learning-rate schedules
 
-The `sleep2vec`, `sleep2vec2`, `sleep2expert`, and `sex_age_baseline` finetune
+The `sleep2vec`, `sleep2vec2`, `sleep2expert`, `sleep2world`, and `sex_age_baseline` finetune
 entrypoints accept `--lr-scheduler decay|wsd|plateau`. Managed `finetune` and `hparam_tune`
 recipes use the corresponding `runtime.lr_scheduler`, `runtime.lr_decay_floor`,
 `runtime.lr_decay_shape`, `runtime.lr_decay_ratio`, `runtime.lr_plateau_factor`,
@@ -517,7 +517,9 @@ finetune:
 - W&B logs a heatmap image (`val_pair_acc_matrix`) plus scalar metrics under `val_pair_acc/<pair>`.
 
 **Trainability (`finetune.tuning`)**
-- This section describes `sleep2vec`, `sleep2vec2` and `sleep2expert`. `sex_age_baseline`
+- This section describes `sleep2vec`, `sleep2vec2` and `sleep2expert`.
+  `sleep2world` uses the [whole-night tuning policy](sleep2world/README.md#finetune-on-whole-nights)
+  with `head`, `encoder`, `fusion`, and `tokenizers` groups. `sex_age_baseline`
   trains [the covariate pathway without a backbone](sex_age_baseline/README.md)
   rather than adapting a pretrained backbone. Its config rejects `finetune.tuning`;
   choose covariates in the task block as for the signal variants.

@@ -13,10 +13,11 @@ from pathlib import Path
 import re
 from typing import Any, TypeAlias, TypedDict, TypeGuard, overload
 
+from typing_extensions import NotRequired
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SUPPORTED_VARIANTS = ("sleep2vec", "sleep2vec2", "sleep2expert", "sex_age_baseline")
+SUPPORTED_VARIANTS = ("sleep2vec", "sleep2vec2", "sleep2expert", "sleep2world", "sex_age_baseline")
 VARIANTLESS_TASKS = {"sleep2stat"}
 # libyaml parses the frozen recipes and configs about ten times faster than PyYAML's pure-Python
 # scanner and composes the same node tree. The pinned pyyaml wheels bundle it; an environment
@@ -158,9 +159,13 @@ class NamedComponentSummary(TypedDict):
 
 
 class FinetuneModelSummary(TypedDict):
+    predictor: NotRequired[dict[str, JsonValue]]
+    forecast: NotRequired[dict[str, JsonValue]]
+    infill: NotRequired[dict[str, JsonValue]]
     backbone: JsonValue
     hidden_size: JsonValue
     backbone_depth: JsonValue
+    backbone_chunk_tokens: NotRequired[JsonValue]
     channels: list[ChannelSummary]
     cls: ClsSummary
     head: NamedComponentSummary
@@ -306,7 +311,24 @@ class Sleep2statConfigSummary(ConfigDiagnostics):
     agent_risk_issues: list[str]
 
 
-ConfigSummary = FinetuneConfigSummary | SexAgeConfigSummary | Sleep2statConfigSummary
+class CodebookConfigSummary(ConfigDiagnostics):
+    codebook: dict[str, JsonValue]
+    data: dict[str, JsonValue]
+
+
+class PredictorConfigSummary(ConfigDiagnostics):
+    model: dict[str, JsonValue]
+    loss: dict[str, JsonValue]
+    data: dict[str, JsonValue]
+
+
+ConfigSummary = (
+    FinetuneConfigSummary
+    | SexAgeConfigSummary
+    | Sleep2statConfigSummary
+    | CodebookConfigSummary
+    | PredictorConfigSummary
+)
 ConfigSummaryInput = ConfigSummary | dict[str, Any]
 
 

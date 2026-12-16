@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from importlib import import_module
 import json
 from pathlib import Path
 from shlex import quote as shlex_quote
 import sys
+from unittest.mock import patch
 
 from agent_tool_test_helpers import (
     plan_first_run,
@@ -18,9 +20,16 @@ import yaml
 
 from agent_tools import configs, plan_context, plans
 from agent_tools.adapters.preset_prepare import PRESET_PREPARE_ADAPTER
+from agent_tools.adapters.registry import get_adapter
 from agent_tools.models import REPO_ROOT
 
 pytestmark = pytest.mark.usefixtures("stub_execution_target")
+
+
+def _use_sleep2world_ahi_config(tmp_path: Path):
+    config = yaml.safe_load((REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_ahi_ppg.yaml").read_text())
+    config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
+    return write_yaml(tmp_path / "config.yaml", config)
 
 
 def test_unlock_final_test_required_for_final_external_script(tmp_path: Path):
@@ -265,19 +274,279 @@ def test_direct_test_evaluation_requires_external_test_unlock(tmp_path: Path, ex
         assert not (output_dir / "run.sh").exists()
 
 
-def test_variant_controls_generated_finetune_module(tmp_path: Path):
-    recipe = write_finetune_recipe(tmp_path, variant="sleep2vec2")
+@pytest.mark.parametrize("variant", ["sleep2vec2", "sleep2world"])
+def test_variant_controls_generated_finetune_module(tmp_path: Path, variant: str):
+    recipe = write_finetune_recipe(tmp_path, variant=variant)
+    if variant == "sleep2world":
+        _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    payload["runtime"]["lr_scheduler"] = "plateau"
+    write_yaml(recipe, payload)
     output_dir = tmp_path / "plan"
 
-    result = run_cli("plan", "--recipe", str(recipe), "--output-dir", str(output_dir))
+    common = import_module(f"{variant}.common")
+    schedulers = import_module(f"{variant}.schedulers")
+    with (
+        patch.object(common, "apply_task_flags", wraps=common.apply_task_flags) as task_flags,
+        patch.object(
+            schedulers, "validate_finetune_scheduler_args", wraps=schedulers.validate_finetune_scheduler_args
+        ) as scheduler,
+    ):
+        result = run_cli("plan", "--recipe", str(recipe), "--output-dir", str(output_dir))
 
-    assert result.returncode == 0
+    assert result.returncode == 0, result.stdout or result.stderr
+    assert task_flags.called and scheduler.call_args.args[0].monitor == "val_ahi_pearson"
     script = (output_dir / "run.sh").read_text()
-    assert "python -m sleep2vec2.finetune" in script
+    assert f"python -m {variant}.finetune" in script
     assert "--no-test-after-fit" in script
 
 
-@pytest.mark.parametrize("misleading_dir", ["sleep2vec2", "sex_age_baseline"])
+def test_sleep2world_forecast_consultation_and_runtime_options(tmp_path: Path):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    config = yaml.safe_load(
+        (REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_forecast_stage5_eeg.yaml").read_text()
+    )
+    config["model"]["backbone"]["chunk_tokens"] = 5
+    config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
+    write_yaml(tmp_path / "config.yaml", config)
+    payload = yaml.safe_load(recipe.read_text())
+    payload["inputs"]["label_name"] = "stage5"
+    payload["evaluation_policy"]["selection_metric"] = "val_accuracy"
+    payload["runtime"].update(forecast_train_targets=8, forecast_window_batch_size=32)
+    write_yaml(recipe, payload)
+    resolved, summary, report = plans.evaluate_recipe(recipe)
+    assert report.exit_code == 0, report.issues
+    assert summary["model"]["backbone_chunk_tokens"] == 5
+    assert summary["model"]["forecast"] == config["model"]["forecast"]
+    assert summary["model"]["predictor"] == config["model"]["predictor"]
+    assert yaml.safe_load(summary["_source_config_bytes"]) == config
+    command = get_adapter("finetune").commands(resolved, summary)[0]
+    assert "--forecast-train-targets 8" in command and "--forecast-window-batch-size 32" in command
+
+    payload["task"] = "infer"
+    payload["inputs"].update(ckpt_path="model.ckpt", eval_split="val")
+    payload["runtime"] = {"forecast_context_tokens": 90, "forecast_window_batch_size": 64}
+    command = get_adapter("infer").commands(payload, summary)[0]
+    assert "--forecast-context-tokens 90" in command and "--forecast-window-batch-size 64" in command
+    for task in ("finetune", "infer", "hparam_tune"):
+        adapter = get_adapter(task)
+        assert "forecast_window_batch_size" in adapter.runtime_fields("sleep2world")
+        assert "forecast_window_batch_size" not in adapter.runtime_fields("sleep2vec2")
+
+    del config["model"]["predictor"]
+    write_yaml(tmp_path / "config.yaml", config)
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert report.blocking_issues()
+    assert any("model.predictor is required" in issue for issue in summary["blocking_issues"])
+
+
+def _offline_head_infer_recipe(tmp_path, variant="sleep2world"):
+    recipe = write_finetune_recipe(tmp_path, variant=variant)
+    config_path = tmp_path / "config.yaml"
+    if variant == "sleep2world":
+        example = REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_forecast_ahi_ppg.yaml"
+        config = yaml.safe_load(example.read_text())
+        config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
+        write_yaml(config_path, config)
+    offline, pretrained = tmp_path / "offline.ckpt", tmp_path / "pretrain.ckpt"
+    offline.touch()
+    pretrained.touch()
+    return write_yaml(
+        recipe,
+        {
+            "task": "infer",
+            "variant": variant,
+            "inputs": {
+                "config": str(config_path),
+                "label_name": "ahi",
+                "ckpt_path": str(offline),
+                "pretrained_backbone_path": str(pretrained),
+                "eval_split": "val",
+            },
+            "evaluation_policy": {"external_test_locked": True, "final_test_unlocked": False},
+        },
+    )
+
+
+def test_sleep2world_infer_renders_offline_head_only_when_true(tmp_path):
+    recipe = _offline_head_infer_recipe(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    commands = []
+    for runtime in ({}, {"offline_head": False}, {"offline_head": True}):
+        write_yaml(recipe, {**payload, "runtime": runtime})
+        resolved, summary, report = plans.evaluate_recipe(recipe)
+        assert report.exit_code == 0, report.issues
+        (command,) = get_adapter("infer").commands(resolved, summary)
+        commands.append(command)
+    omitted, disabled, enabled = commands
+    assert omitted == disabled
+    assert "--offline-head" not in omitted
+    assert enabled.split().count("--offline-head") == 1
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_sleep2world_infer_requires_boolean_offline_head(tmp_path, value):
+    recipe = _offline_head_infer_recipe(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    write_yaml(recipe, {**payload, "runtime": {"offline_head": value}})
+    _, _, report = plans.evaluate_recipe(recipe)
+    assert any(
+        issue.field == "runtime.offline_head" and "boolean" in issue.message for issue in report.blocking_issues()
+    )
+
+
+@pytest.mark.parametrize(
+    ("variant", "task"), [("sleep2vec2", "infer"), ("sleep2world", "finetune"), ("sleep2world", "hparam_tune")]
+)
+def test_offline_head_is_unknown_outside_sleep2world_infer(tmp_path, variant, task):
+    if task == "infer":
+        recipe = _offline_head_infer_recipe(tmp_path, variant)
+    else:
+        writer = write_finetune_recipe if task == "finetune" else write_variant_hparam_recipe
+        recipe = writer(tmp_path, variant=variant)
+        _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    payload.setdefault("runtime", {})["offline_head"] = True
+    write_yaml(recipe, payload)
+    _, _, report = plans.evaluate_recipe(recipe)
+    assert any(
+        issue.field == "runtime.offline_head" and "Unknown runtime field" in issue.message
+        for issue in report.blocking_issues()
+    )
+
+
+@pytest.mark.parametrize("readout", ["predicted", "visible"])
+def test_sleep2world_infill_summary_requires_the_matching_predictor(tmp_path: Path, readout: str):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    payload = yaml.safe_load(recipe.read_text())
+    payload["inputs"]["label_name"] = "age"
+    payload["evaluation_policy"].update(selection_metric="val_mae", selection_mode="min")
+    write_yaml(recipe, payload)
+    example = REPO_ROOT / "configs/sleep2world/sleep2world_large_finetune_infill_age_ppg.yaml"
+    config = yaml.safe_load(example.read_text())
+    model = config["model"]
+    predictor = model["predictor"]
+    model["infill"]["readout"] = readout
+    config["data"]["finetune_data_index"] = str(tmp_path / "index.csv")
+    if readout == "visible":
+        del model["predictor"]
+    path = tmp_path / "config.yaml"
+    write_yaml(path, config)
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert report.exit_code == 0, report.issues
+    assert summary["model"]["infill"] == model["infill"]
+    assert summary["model"].get("predictor") == model.get("predictor")
+
+    model["forecast"] = {"readout": "last"}
+    write_yaml(path, config)
+    assert any("mutually exclusive" in issue for issue in configs.config_summary(path)["blocking_issues"])
+    del model["forecast"]
+    config["finetune"]["task"]["is_seq"] = True
+    write_yaml(path, config)
+    assert any("whole-night" in issue for issue in configs.config_summary(path)["blocking_issues"])
+    config["finetune"]["task"]["is_seq"] = False
+    if readout == "visible":
+        model["predictor"] = predictor
+    else:
+        del model["predictor"]
+    write_yaml(path, config)
+    assert any("model.predictor is required" in issue for issue in configs.config_summary(path)["blocking_issues"])
+
+
+def test_sleep2world_consults_sensor_subset_and_detects_config_conflict(tmp_path: Path):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    _use_sleep2world_ahi_config(tmp_path)
+    _, summary, report = plans.evaluate_recipe(recipe)
+    decision = report.decisions["required_channels"]
+    assert decision.value == ["ppg"] and decision.source == "explicit_config"
+    assert summary["data"]["data_channel_names"] == ["ppg"]
+    assert summary["blocking_issues"] == [] and summary["warnings"] == []
+
+    payload = yaml.safe_load(recipe.read_text())
+    payload["decisions"]["required_channels"] = {"value": ["ppg", "ahi", "stage5"], "source": "explicit_user"}
+    write_yaml(recipe, payload)
+    _, _, report = plans.evaluate_recipe(recipe)
+    assert report.exit_code == 1
+    issue = next(issue for issue in report.blocking_issues() if issue.field == "required_channels")
+    assert issue.message == "required_channels decision differs from config data.input_channels."
+    assert issue.evidence["config"] == ["ppg"]
+
+    payload["decisions"]["required_channels"]["value"] = ["ppg"]
+    write_yaml(recipe, payload)
+    assert plans.evaluate_recipe(recipe)[2].exit_code == 0
+
+    payload["variant"] = "sleep2vec2"
+    write_yaml(recipe, payload)
+    _, _, report = plans.evaluate_recipe(recipe)
+    assert report.exit_code == 1
+    assert any(issue.field == "variant" and "requires variant=sleep2world" in issue.message for issue in report.issues)
+
+
+@pytest.mark.parametrize("input_channels", [None, "ppg", [], [7], ["ppg", "unknown"]])
+def test_sleep2world_summary_blocks_invalid_input_channels(tmp_path: Path, input_channels, monkeypatch):
+    config = _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(config.read_text())
+    payload["data"]["input_channels"] = input_channels
+    write_yaml(config, payload)
+    monkeypatch.setitem(sys.modules, "sleep2world.config", None)
+
+    assert any("data.input_channels" in issue for issue in configs.config_summary(config)["blocking_issues"])
+
+
+def test_sleep2world_recipe_variant_requires_input_channels_when_the_marker_is_absent(tmp_path: Path):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    config = _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(config.read_text())
+    del payload["data"]["input_channels"]
+    write_yaml(config, payload)
+
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert "data.input_channels is missing; the sleep2world config loader requires it." in summary["blocking_issues"]
+    assert report.blocking_issues()
+
+
+def test_sleep2world_hparam_cannot_change_consulted_input_channels(tmp_path: Path):
+    recipe = write_variant_hparam_recipe(
+        tmp_path, variant="sleep2world", parameters={"yaml:/data/input_channels": [["ppg"], ["actigraphy"]]}, max_runs=2
+    )
+    _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(recipe.read_text())
+    payload["decisions"]["required_channels"] = {"value": ["ppg"], "source": "explicit_user"}
+    write_yaml(recipe, payload)
+    output_dir = tmp_path / "plan"
+
+    report = plans.build_plan(recipe_path=recipe, output_dir=output_dir)
+
+    assert report.exit_code == 1
+    assert any(issue.field == "required_channels" and "data.input_channels" in issue.message for issue in report.issues)
+    assert not (output_dir / "plan.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("both_set", "blocker"),
+    [
+        (False, "data.backend=npz but both finetune_data_index and finetune_preset_path are missing."),
+        (True, "sleep2world requires exactly one of data.finetune_data_index and data.finetune_preset_path."),
+    ],
+)
+def test_sleep2world_finetune_requires_exactly_one_night_source(tmp_path: Path, both_set: bool, blocker: str):
+    recipe = write_finetune_recipe(tmp_path, variant="sleep2world")
+    config = _use_sleep2world_ahi_config(tmp_path)
+    payload = yaml.safe_load(config.read_text())
+    if both_set:
+        preset_path = tmp_path / "nights.pickle"
+        preset_path.write_bytes(b"preset")
+        payload["data"]["finetune_preset_path"] = str(preset_path)
+    else:
+        payload["data"]["finetune_data_index"] = None
+    write_yaml(config, payload)
+
+    _, summary, report = plans.evaluate_recipe(recipe)
+    assert blocker in summary["blocking_issues"]
+    assert any(issue.field == "config" and issue.message == blocker for issue in report.blocking_issues())
+
+
+@pytest.mark.parametrize("misleading_dir", ["sleep2vec2", "sleep2world", "sex_age_baseline"])
 def test_path_based_variant_guess_does_not_override_recipe_routing(tmp_path: Path, misleading_dir: str):
     work_dir = tmp_path / misleading_dir
     recipe = write_finetune_recipe(work_dir, variant="sleep2vec")
@@ -294,18 +563,35 @@ def test_path_based_variant_guess_does_not_override_recipe_routing(tmp_path: Pat
     assert "python -m sleep2vec.finetune" in (output_dir / "run.sh").read_text()
 
 
-@pytest.mark.parametrize("variant", ["sleep2vec", "sleep2vec2", "sleep2expert"])
-def test_model_variant_controls_generated_hparam_module(tmp_path: Path, variant: str):
-    recipe = write_variant_hparam_recipe(tmp_path, variant=variant)
+@pytest.mark.parametrize("variant", ["sleep2vec", "sleep2vec2", "sleep2expert", "sleep2world"])
+def test_model_variant_controls_generated_hparam_module(tmp_path: Path, variant: str, monkeypatch):
+    recipe = write_variant_hparam_recipe(
+        tmp_path, variant=variant, parameters={"yaml:/data/max_tokens": [3, 4]}, max_runs=2
+    )
+    if variant == "sleep2world":
+        _use_sleep2world_ahi_config(tmp_path)
+    config_module = import_module(f"{variant}.config")
+    load_config = config_module.load_finetune_config
+    validated = set()
+
+    def record_validation(path):
+        bundle = load_config(path)
+        validated.add(Path(path).read_bytes())
+        return bundle
+
+    monkeypatch.setattr(config_module, "load_finetune_config", record_validation)
     output_dir = tmp_path / "plan"
 
     result = run_cli("plan", "--recipe", str(recipe), "--output-dir", str(output_dir))
 
-    assert result.returncode == 0
-    script = Path(plan_first_run(output_dir)["script"]).read_text()
+    assert result.returncode == 0, result.stdout or result.stderr
+    runs = json.loads((output_dir / "plan.json").read_text())["runs"]
+    frozen = {Path(run["config"]).read_bytes() for run in runs}
+    assert len(frozen) == 2 and frozen <= validated
+    assert all(f"python -m {variant}.finetune" in Path(run["script"]).read_text() for run in runs)
+    script = Path(runs[0]["script"]).read_text()
     assert f"cd {shlex_quote(str(REPO_ROOT))}" in script
     assert f"export PYTHONPATH={shlex_quote(str(REPO_ROOT))}" in script
-    assert f"python -m {variant}.finetune" in script
     assert "--no-test-after-fit" in script
     assert "--test-after-fit" not in script
     assert "--test-all-checkpoints-after-fit" not in script
